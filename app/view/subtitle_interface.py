@@ -115,7 +115,7 @@ from app.core.subtitle_processor.translation_state import (
     load_review_subtitle,
     remember_translation_project,
 )
-from app.core.subtitle_workspace import SubtitleWorkspace
+from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
 from app.core.task_factory import TaskFactory, clean_subtitle_stem
 from app.core.subtitle_media import MEDIA_SUFFIXES, find_media, remember_media
 from app.core.utils.cancellation import check_cancelled
@@ -186,7 +186,8 @@ class RetranslateRowsThread(CancellableThread):
 
     def __init__(self, rows: list[int], snapshot: dict, subtitle_config: SubtitleConfig,
                  custom_prompt_text: str | None = None, *, verified_glossary=(),
-                 cast_pairs=(), project_hint: str = "", project_generation: int | None = None):
+                 cast_pairs=(), project_hint: str = "", project_generation: int | None = None,
+                 write_guards: dict[str, AsyncWriteGuard] | None = None):
         super().__init__()
         self.rows = sorted(set(rows))
         self.snapshot = snapshot
@@ -196,6 +197,7 @@ class RetranslateRowsThread(CancellableThread):
         self.cast_pairs = tuple(cast_pairs or ())
         self.project_hint = str(project_hint or "")
         self.project_generation = project_generation
+        self.write_guards: dict[str, AsyncWriteGuard] = dict(write_guards or {})
         self.translator = None
 
     @classmethod
@@ -205,28 +207,50 @@ class RetranslateRowsThread(CancellableThread):
         context, _ = ProjectTranslationContext.load(source, media_path)
         prompt = context.compile_prompt_text() if context.exists_on_disk else workspace.custom_prompt_text
         project_label = context.project_label if context.exists_on_disk else ""
+        write_guards = workspace.capture_write_guards(rows)
         return cls(
             rows, deepcopy(workspace.model._data), subtitle_config, prompt,
             verified_glossary=[(entry.source, entry.target) for entry in context.verified_glossary()],
             cast_pairs=context.effective_cast_pairs() if context.exists_on_disk else (),
             project_hint="\n".join(filter(None, (source, media_path, project_label))),
             project_generation=workspace.project_generation,
+            write_guards=write_guards,
         )
 
-    def apply_result(self, workspace: SubtitleWorkspace, key: str, translated: str) -> None:
+    def apply_result(self, workspace: SubtitleWorkspace, key: str, translated: str) -> bool:
+        if self.cancel_token.event.is_set():
+            return False
+        guard = self.write_guards.get(key)
+        if guard is not None:
+            live_key, _rejection = workspace.validate_write_guard(
+                guard,
+                operation="retranslate",
+                check_translation_revision=True,
+                allow_frozen=False,
+                candidate_text=translated,
+            )
+            if live_key is None:
+                return False
+            workspace.model.update_data(
+                {live_key: translated}, clean_corrections=self.subtitle_config.need_remove_punctuation,
+                target_language=self.subtitle_config.target_language, verified_glossary=self.verified_glossary,
+            )
+            workspace.dirty = True
+            return True
+
         original = self.snapshot.get(key)
         if (
-            self.cancel_token.event.is_set()
-            or workspace.project_generation != self.project_generation
+            workspace.project_generation != self.project_generation
             or original is None
             or workspace.model._data.get(key) != original
         ):
-            return
+            return False
         workspace.model.update_data(
             {key: translated}, clean_corrections=self.subtitle_config.need_remove_punctuation,
             target_language=self.subtitle_config.target_language, verified_glossary=self.verified_glossary,
         )
         workspace.dirty = True
+        return True
 
     @cancellable_run
     def run(self):
@@ -512,10 +536,21 @@ class SubtitleTableModel(QAbstractTableModel):
         self._row_errors: dict[str, dict] = {}
         self.row_error_revision = ""
         self._mono_font = mono_font(12)
+        self._workspace: SubtitleWorkspace | None = None
         if isinstance(data, str):
             self.load_data(data)
         else:
             self._data = data
+
+    def _bump_row_revision(self, segment: dict, *, kind: str) -> None:
+        """Increment workspace-tracked in-memory source/translation revision on live mutations."""
+        if not isinstance(segment, dict) or self._workspace is None:
+            return
+        sid = self._workspace.ensure_row_segment_id(segment)
+        if kind == "source":
+            self._workspace.bump_source_revision(sid, row=segment)
+        else:
+            self._workspace.bump_translation_revision(sid, row=segment)
 
     def load_data(self, data: str):
         """加载字幕数据"""
@@ -655,6 +690,7 @@ class SubtitleTableModel(QAbstractTableModel):
                     seg["basis_text"] = adopted
                     seg["basis_text_hash"] = compute_basis_text_hash(adopted)
                     seg["basis_status"] = BASIS_STATUS_ALIGNED if (seg.get("translated_subtitle") or "").strip() else ""
+                self._bump_row_revision(seg, kind="source")
                 changed.append(row)
         if changed:
             self.dataChanged.emit(
@@ -686,6 +722,7 @@ class SubtitleTableModel(QAbstractTableModel):
                 if alert not in existing:
                     existing.append(alert)
                 seg["translation_note"] = "\n".join(existing)
+            self._bump_row_revision(seg, kind="source")
             changed.append(row)
         if changed:
             self.dataChanged.emit(
@@ -805,6 +842,7 @@ class SubtitleTableModel(QAbstractTableModel):
             return False
         if (start_ms, end_ms) != (segment["start_time"], segment["end_time"]):
             segment.update(start_time=start_ms, end_time=end_ms)
+            self._bump_row_revision(segment, kind="source")
             self.dataChanged.emit(self.index(row, 0), self.index(row, 1), [Qt.DisplayRole, Qt.EditRole])
         return True
 
@@ -853,6 +891,7 @@ class SubtitleTableModel(QAbstractTableModel):
                     else:
                         segment["basis_status"] = BASIS_STATUS_ALIGNED if has_tr else ""
                         segment.pop("translation_note", None)
+                    self._bump_row_revision(segment, kind="source")
                 else:
                     segment["original_subtitle"] = value
             elif col == 3:
@@ -876,7 +915,10 @@ class SubtitleTableModel(QAbstractTableModel):
                         segment.pop("translation_language", None)
                         segment["review_status"] = "pending"
                         segment["basis_status"] = ""
-                segment["translated_subtitle"] = value
+                    segment["translated_subtitle"] = value
+                    self._bump_row_revision(segment, kind="translation")
+                else:
+                    segment["translated_subtitle"] = value
             else:
                 return False
 
@@ -960,6 +1002,7 @@ class SubtitleTableModel(QAbstractTableModel):
                     if notes:
                         self._data[key]["translation_note"] = "\n".join(notes)
                 self._row_errors.pop(key, None)
+                self._bump_row_revision(self._data[key], kind="translation")
                 row = int(key) - 1
                 updated_rows.add(row)
 
@@ -3233,6 +3276,7 @@ class SubtitleInterface(QWidget):
 
         self.stop_audition()
         source_path = self.subtitle_path
+        write_guards = self.workspace.capture_write_guards(rows)
         snapshot = deepcopy(self.model._data)
         rows_payload = []
         for r in rows:
@@ -3268,11 +3312,12 @@ class SubtitleInterface(QWidget):
 
         if not replacements:
             return
-        if self.is_processing or self.subtitle_path != source_path or self.model._data != snapshot:
+        if self.is_processing or self.subtitle_path != source_path:
             InfoBar.warning(self.tr("重听识别"), self.tr("字幕已发生变化，请重新重听"), duration=3000, parent=self)
             return
-        target_rows = self._apply_retranscribed_rows(replacements)
+        target_rows = self._apply_retranscribed_rows(replacements, write_guards=write_guards)
         if not target_rows:
+            InfoBar.warning(self.tr("重听识别"), self.tr("目标字幕行已被修改或删除，已安全放弃过期写回"), duration=3000, parent=self)
             return
         if should_retranslate:
             self.retranslate_selected_rows(target_rows)
@@ -3285,15 +3330,44 @@ class SubtitleInterface(QWidget):
                 parent=self,
             )
 
-    def _apply_retranscribed_rows(self, replacements: list[dict]) -> list[int]:
-        """Apply adopted re-transcription replacements (supporting single rows or merged span)."""
+    def _apply_retranscribed_rows(
+        self,
+        replacements: list[dict],
+        *,
+        write_guards: dict[str, AsyncWriteGuard] | None = None,
+    ) -> list[int]:
+        """Apply adopted re-transcription replacements (supporting single rows or merged span).
+
+        When `write_guards` (or `segment_id`) is supplied, validates each target segment against
+        live workspace revisions and resolves live row positions by `segment_id`.
+        """
         merged_items = [item for item in replacements if item.get("is_merged")]
         single_items = [item for item in replacements if not item.get("is_merged")]
         updated_rows: list[int] = []
+        guards = write_guards or {}
 
         if merged_items:
             merged = merged_items[0]
-            source_rows = sorted(set(int(r) for r in (merged.get("source_rows") or ()) if 0 <= int(r) < self.model.rowCount()))
+            raw_source_rows = sorted(set(int(r) for r in (merged.get("source_rows") or ())))
+            if guards:
+                live_rows: list[int] = []
+                for orig_r in raw_source_rows:
+                    guard = guards.get(str(orig_r + 1))
+                    if guard is None:
+                        return []
+                    live_key, _rej = self.workspace.validate_write_guard(
+                        guard,
+                        operation="retranscribe",
+                        check_translation_revision=False,
+                        allow_frozen=False,
+                        candidate_text=str(merged.get("text") or "").strip(),
+                    )
+                    if live_key is None or not live_key.isdigit():
+                        return []
+                    live_rows.append(int(live_key) - 1)
+                source_rows = sorted(set(live_rows))
+            else:
+                source_rows = sorted(set(r for r in raw_source_rows if 0 <= r < self.model.rowCount()))
             if not source_rows:
                 return []
             data_list = list(self.model._data.values())
@@ -3333,7 +3407,23 @@ class SubtitleInterface(QWidget):
         for item in single_items:
             row = int(item.get("row_index", -1))
             new_text = str(item.get("text") or "").strip()
-            if not (0 <= row < self.model.rowCount()) or not new_text:
+            if not new_text:
+                continue
+            guard = item.get("write_guard") or guards.get(str(row + 1))
+            if guard is not None:
+                live_key, _rej = self.workspace.validate_write_guard(
+                    guard,
+                    operation="retranscribe",
+                    check_translation_revision=False,
+                    allow_frozen=False,
+                    candidate_text=new_text,
+                )
+                if live_key is None or not live_key.isdigit():
+                    continue
+                row = int(live_key) - 1
+            elif item.get("segment_id"):
+                row = self.workspace.row_index_for_segment(str(item["segment_id"]))
+            if not (0 <= row < self.model.rowCount()):
                 continue
             self.model.setData(self.model.index(row, 2), new_text)
             updated_rows.append(row)
@@ -3455,6 +3545,7 @@ class SubtitleInterface(QWidget):
             "end_time": end_time,
             "original_subtitle": "",
             "translated_subtitle": "",
+            "segment_id": new_segment_id(),
         }
         data_list.insert(row + 1, new_item)
         new_data = {str(i): item for i, item in enumerate(data_list, 1)}

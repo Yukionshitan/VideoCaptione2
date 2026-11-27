@@ -2760,6 +2760,7 @@ class SubtitleReviewInterface(QWidget):
 
         self.stop_audition()
         source_path = self.workspace.subtitle_path
+        write_guards = self.workspace.capture_write_guards(rows)
         snapshot = deepcopy(self.model._data)
         rows_payload = []
         for r in rows:
@@ -2793,11 +2794,12 @@ class SubtitleReviewInterface(QWidget):
 
         if not replacements:
             return
-        if self.is_processing or self.workspace.subtitle_path != source_path or self.model._data != snapshot:
+        if self.is_processing or self.workspace.subtitle_path != source_path:
             InfoBar.warning(self.tr("重听识别"), self.tr("字幕已发生变化，请重新重听"), duration=3000, parent=self)
             return
-        target_rows = self._apply_retranscribed_rows(replacements)
+        target_rows = self._apply_retranscribed_rows(replacements, write_guards=write_guards)
         if not target_rows:
+            InfoBar.warning(self.tr("重听识别"), self.tr("目标字幕行已被修改或删除，已安全放弃过期写回"), duration=3000, parent=self)
             return
         if should_retranslate:
             self.retranslate_selected_rows(target_rows)
@@ -2810,16 +2812,33 @@ class SubtitleReviewInterface(QWidget):
                 parent=self,
             )
 
-    def _apply_retranscribed_rows(self, replacements: List[dict]) -> List[int]:
+    def _apply_retranscribed_rows(self, replacements: List[dict], *, write_guards=None) -> List[int]:
         if self.translation_interface is not None:
-            return self.translation_interface._apply_retranscribed_rows(replacements)
+            return self.translation_interface._apply_retranscribed_rows(replacements, write_guards=write_guards)
         updated: List[int] = []
+        guards = write_guards or {}
         for item in replacements:
             if item.get("is_merged"):
                 continue
             row = int(item.get("row_index", -1))
             new_text = str(item.get("text") or "").strip()
-            if 0 <= row < self.model.rowCount() and new_text:
+            if not new_text:
+                continue
+            guard = item.get("write_guard") or guards.get(str(row + 1))
+            if guard is not None:
+                live_key, _rej = self.workspace.validate_write_guard(
+                    guard,
+                    operation="retranscribe",
+                    check_translation_revision=False,
+                    allow_frozen=False,
+                    candidate_text=new_text,
+                )
+                if live_key is None or not live_key.isdigit():
+                    continue
+                row = int(live_key) - 1
+            elif item.get("segment_id"):
+                row = self.workspace.row_index_for_segment(str(item["segment_id"]))
+            if 0 <= row < self.model.rowCount():
                 self.model.setData(self.model.index(row, 2), new_text)
                 updated.append(row)
         return sorted(set(updated))
@@ -2839,7 +2858,16 @@ class SubtitleReviewInterface(QWidget):
             if row + 1 < len(data_list) and data_list[row + 1]["start_time"] > start_time + 200
             else start_time + 1500
         )
-        data_list.insert(row + 1, {"start_time": start_time, "end_time": end_time, "original_subtitle": "", "translated_subtitle": ""})
+        data_list.insert(
+            row + 1,
+            {
+                "start_time": start_time,
+                "end_time": end_time,
+                "original_subtitle": "",
+                "translated_subtitle": "",
+                "segment_id": new_segment_id(),
+            },
+        )
         self.model.beginResetModel()
         self.model._data = {str(i): item for i, item in enumerate(data_list, 1)}
         self.model.endResetModel()

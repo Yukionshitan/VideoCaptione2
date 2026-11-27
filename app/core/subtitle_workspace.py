@@ -2,18 +2,75 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 from PyQt5.QtCore import QObject, pyqtSignal
+
+from app.core.bk_asr.asr_data import compute_row_content_hash
+from app.core.subtitle_processor.segment_identity import new_segment_id
+
+
+@dataclass(frozen=True)
+class SegmentRevision:
+    """In-memory revision snapshot for a single subtitle segment."""
+
+    segment_id: str
+    source_revision: int = 0
+    translation_revision: int = 0
+    row_version: int = 0
+    row_content_hash: str = ""
+
+
+@dataclass(frozen=True)
+class AsyncWriteGuard:
+    """Immutable precondition captured before launching an async subtitle mutation."""
+
+    project_generation: int
+    segment_id: str
+    expected_source_revision: int
+    expected_translation_revision: int
+    expected_row_content_hash: str
+    expected_start_time: Optional[int] = None
+    expected_end_time: Optional[int] = None
+    snapshot_row_key: str = ""
+
+
+@dataclass(frozen=True)
+class StaleWriteRejection:
+    """Diagnostic record emitted when a stale async task result is safely rejected."""
+
+    operation: str
+    segment_id: str
+    reason: str
+    candidate_text: str = ""
+    expected_source_revision: int = 0
+    actual_source_revision: int = 0
+
+
+def row_dict_content_hash(segment: Dict[str, Any]) -> str:
+    """Compute canonical content hash for an in-memory table row dict."""
+    return compute_row_content_hash(
+        text=str(segment.get("original_subtitle") or ""),
+        corrected_text=str(segment.get("corrected_text") or ""),
+        translated_text=str(segment.get("translated_subtitle") or ""),
+        review_status=str(segment.get("review_status") or ""),
+        translation_language=str(segment.get("translation_language") or ""),
+    )
 
 
 class SubtitleWorkspace(QObject):
     """Single source of truth for the active subtitle project shared across Home workflow stages.
 
-    Both `3 字幕翻译` (`SubtitleInterface`) and `4 字幕核查` (`SubtitleReviewInterface`)
-    bind to the same `SubtitleWorkspace` (and its shared `SubtitleTableModel`) when hosted inside
-    `HomeInterface`, eliminating stale in-memory copies and accidental `StateConflictError`s.
+    All subtitle stages bind to the same `SubtitleWorkspace` (and its shared `SubtitleTableModel`)
+    when hosted inside `HomeInterface`, maintaining:
+    - Live `segment_id -> row_key` indexing across inserts, deletes, and merges;
+    - In-memory `source_revision`, `translation_revision`, and `evidence_revision` counters
+      synchronized with `row_version` and `row_content_hash`;
+    - Safe async writeback validation (`AsyncWriteGuard`) so stale retranslate/retranscribe/agent
+      workers never overwrite newer user edits or shifted rows;
+    - Isolated ephemeral ASR diagnostic storage (never persisted into Translation Core v2.2 cache).
     """
 
     project_loaded = pyqtSignal(str)
@@ -22,10 +79,12 @@ class SubtitleWorkspace(QObject):
     shadow_report_changed = pyqtSignal()
     gap_scan_changed = pyqtSignal()
     review_state_changed = pyqtSignal()
+    revisions_changed = pyqtSignal()
+    stale_write_rejected = pyqtSignal(object)  # StaleWriteRejection
 
     def __init__(self, model=None, parent: Optional[QObject] = None):
         super().__init__(parent)
-        self.model = model
+        self._model = None
         self.subtitle_path: Optional[str] = None
         self.task: Any = None
         self.audition_media_path: Optional[str] = None
@@ -42,8 +101,51 @@ class SubtitleWorkspace(QObject):
         self.agent_advisories: dict[str, dict] = {}
         self.agent_undo_snapshot: Optional[dict] = None
         self.project_generation = 0
+        self.evidence_revision = 0
+        self._segment_index: Dict[str, str] = {}
+        self._source_revisions: Dict[str, int] = {}
+        self._translation_revisions: Dict[str, int] = {}
+        self.stale_write_rejections: List[StaleWriteRejection] = []
+        # Strictly ephemeral diagnostic data (e.g., temporary Chinese reference in ASR Review).
+        # Never persisted to TranslationCache or SegmentTranslationCache.
+        self.ephemeral_asr_diagnostics: Dict[str, dict] = {}
         self._dirty: bool = False
         self._processing_owner: Optional[QObject] = None
+        if model is not None:
+            self.bind_model(model)
+
+    @property
+    def model(self):
+        return self._model
+
+    @model.setter
+    def model(self, value) -> None:
+        self.bind_model(value)
+
+    def bind_model(self, model) -> None:
+        """Bind a `SubtitleTableModel` to this workspace and keep its segment index synchronized."""
+        if self._model is model:
+            return
+        if self._model is not None:
+            for sig_name in ("modelReset", "layoutChanged"):
+                sig = getattr(self._model, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(self.sync_segment_index)
+                    except (TypeError, RuntimeError):
+                        pass
+            if getattr(self._model, "_workspace", None) is self:
+                self._model._workspace = None
+        self._model = model
+        if model is not None:
+            model._workspace = self
+            for sig_name in ("modelReset", "layoutChanged"):
+                sig = getattr(model, sig_name, None)
+                if sig is not None:
+                    sig.connect(self.sync_segment_index)
+            self.sync_segment_index()
+        else:
+            self._segment_index.clear()
 
     @property
     def dirty(self) -> bool:
@@ -71,8 +173,219 @@ class SubtitleWorkspace(QObject):
             self._processing_owner = None
             self.processing_changed.emit(False)
 
-    def reset_review_ephemera(self, *, gap_records: Iterable[dict] = (), dismissed_ids: Iterable[str] = ()) -> None:
-        """Clear per-session review scans/dismissals when switching to a different subtitle file."""
+    # ------------------------------------------------------------------ Identity & Revisions
+
+    def ensure_row_segment_id(self, segment: Dict[str, Any]) -> str:
+        """Guarantee that an in-memory subtitle row dict carries a stable `segment_id`."""
+        sid = str(segment.get("segment_id") or "").strip()
+        if not sid:
+            sid = new_segment_id()
+            segment["segment_id"] = sid
+        return sid
+
+    def sync_segment_index(self) -> Dict[str, str]:
+        """Rebuild the live `segment_id -> row_key` map while preserving existing revision counters."""
+        data = getattr(self._model, "_data", None)
+        if not isinstance(data, dict):
+            self._segment_index = {}
+            return {}
+        index: Dict[str, str] = {}
+        seen_ids: Set[str] = set()
+        for row_key, seg in data.items():
+            if not isinstance(seg, dict):
+                continue
+            sid = self.ensure_row_segment_id(seg)
+            if sid in seen_ids:
+                sid = new_segment_id()
+                seg["segment_id"] = sid
+            seen_ids.add(sid)
+            index[sid] = str(row_key)
+            if sid not in self._source_revisions:
+                self._source_revisions[sid] = 0
+            if sid not in self._translation_revisions:
+                self._translation_revisions[sid] = 0
+        self._segment_index = index
+        return dict(index)
+
+    def row_key_for_segment(self, segment_id: str) -> Optional[str]:
+        """Resolve a live 1-based table `row_key` from its stable `segment_id`."""
+        sid = str(segment_id or "").strip()
+        if not sid:
+            return None
+        data = getattr(self._model, "_data", None)
+        if not isinstance(data, dict):
+            return None
+        cached = self._segment_index.get(sid)
+        if cached and isinstance(data.get(cached), dict) and data[cached].get("segment_id") == sid:
+            return cached
+        self.sync_segment_index()
+        return self._segment_index.get(sid)
+
+    def row_index_for_segment(self, segment_id: str) -> int:
+        """Resolve a live 0-based table row index from its stable `segment_id` (-1 if missing)."""
+        key = self.row_key_for_segment(segment_id)
+        if key and key.isdigit():
+            return int(key) - 1
+        return -1
+
+    def segment_id_for_key(self, row_key: str) -> str:
+        """Return (and lazily initialize) the stable `segment_id` for a 1-based `row_key`."""
+        data = getattr(self._model, "_data", None)
+        if not isinstance(data, dict):
+            return ""
+        seg = data.get(str(row_key))
+        if not isinstance(seg, dict):
+            return ""
+        sid = self.ensure_row_segment_id(seg)
+        self._segment_index[sid] = str(row_key)
+        self._source_revisions.setdefault(sid, 0)
+        self._translation_revisions.setdefault(sid, 0)
+        return sid
+
+    def segment_id_for_row(self, row_index: int) -> str:
+        """Return the stable `segment_id` for a 0-based table row index."""
+        if row_index < 0:
+            return ""
+        return self.segment_id_for_key(str(row_index + 1))
+
+    def get_source_revision(self, segment_id: str) -> int:
+        return int(self._source_revisions.get(str(segment_id or ""), 0))
+
+    def get_translation_revision(self, segment_id: str) -> int:
+        return int(self._translation_revisions.get(str(segment_id or ""), 0))
+
+    def get_segment_revision(self, segment_id: str) -> Optional[SegmentRevision]:
+        key = self.row_key_for_segment(segment_id)
+        if not key:
+            return None
+        seg = self._model._data.get(key)
+        if not isinstance(seg, dict):
+            return None
+        sid = str(segment_id)
+        return SegmentRevision(
+            segment_id=sid,
+            source_revision=self.get_source_revision(sid),
+            translation_revision=self.get_translation_revision(sid),
+            row_version=int(seg.get("row_version") or 0),
+            row_content_hash=row_dict_content_hash(seg),
+        )
+
+    def bump_source_revision(self, segment_id: str, *, row: Optional[Dict[str, Any]] = None) -> int:
+        """Increment in-memory `source_revision` after original text/timing edits."""
+        sid = str(segment_id or "").strip()
+        if not sid:
+            return 0
+        rev = self._source_revisions.get(sid, 0) + 1
+        self._source_revisions[sid] = rev
+        self.revisions_changed.emit()
+        return rev
+
+    def bump_translation_revision(self, segment_id: str, *, row: Optional[Dict[str, Any]] = None) -> int:
+        """Increment in-memory `translation_revision` after translation edits."""
+        sid = str(segment_id or "").strip()
+        if not sid:
+            return 0
+        rev = self._translation_revisions.get(sid, 0) + 1
+        self._translation_revisions[sid] = rev
+        self.revisions_changed.emit()
+        return rev
+
+    def bump_evidence_revision(self) -> int:
+        """Increment workspace-wide `evidence_revision` whenever ASR/gap/shadow evidence changes."""
+        self.evidence_revision += 1
+        self.revisions_changed.emit()
+        return self.evidence_revision
+
+    def capture_write_guard(self, row_key_or_index: Any) -> Optional[AsyncWriteGuard]:
+        """Capture an immutable `AsyncWriteGuard` for a 1-based `row_key` (str) or 0-based `row` (int)."""
+        data = getattr(self._model, "_data", None)
+        if not isinstance(data, dict):
+            return None
+        row_key = str(row_key_or_index + 1) if isinstance(row_key_or_index, int) else str(row_key_or_index)
+        seg = data.get(row_key)
+        if not isinstance(seg, dict):
+            return None
+        sid = self.segment_id_for_key(row_key)
+        start_ms = seg.get("start_time")
+        end_ms = seg.get("end_time")
+        return AsyncWriteGuard(
+            project_generation=self.project_generation,
+            segment_id=sid,
+            expected_source_revision=self.get_source_revision(sid),
+            expected_translation_revision=self.get_translation_revision(sid),
+            expected_row_content_hash=row_dict_content_hash(seg),
+            expected_start_time=int(start_ms) if start_ms is not None else None,
+            expected_end_time=int(end_ms) if end_ms is not None else None,
+            snapshot_row_key=row_key,
+        )
+
+    def capture_write_guards(self, rows: Sequence[int]) -> Dict[str, AsyncWriteGuard]:
+        """Capture `AsyncWriteGuard`s keyed by snapshot 1-based `row_key` for selected 0-based rows."""
+        self.sync_segment_index()
+        guards: Dict[str, AsyncWriteGuard] = {}
+        for row in sorted(set(rows)):
+            guard = self.capture_write_guard(int(row))
+            if guard is not None:
+                guards[guard.snapshot_row_key] = guard
+        return guards
+
+    def validate_write_guard(
+        self,
+        guard: AsyncWriteGuard,
+        *,
+        operation: str,
+        check_translation_revision: bool = True,
+        allow_frozen: bool = False,
+        candidate_text: str = "",
+    ) -> Tuple[Optional[str], Optional[StaleWriteRejection]]:
+        """Validate an async writeback precondition and resolve the live `row_key` by `segment_id`.
+
+        Returns `(live_row_key, None)` when safe to write, or `(None, StaleWriteRejection)` when
+        the target segment switched projects, disappeared/merged, became frozen, or advanced in
+        revision/timing/content since launch.
+        """
+        def _reject(reason: str) -> Tuple[None, StaleWriteRejection]:
+            rejection = StaleWriteRejection(
+                operation=operation,
+                segment_id=guard.segment_id,
+                reason=reason,
+                candidate_text=candidate_text,
+                expected_source_revision=guard.expected_source_revision,
+                actual_source_revision=self.get_source_revision(guard.segment_id),
+            )
+            self.stale_write_rejections.append(rejection)
+            self.stale_write_rejected.emit(rejection)
+            return None, rejection
+
+        if self.project_generation != guard.project_generation:
+            return _reject("project_generation_mismatch")
+        live_key = self.row_key_for_segment(guard.segment_id)
+        if not live_key:
+            return _reject("segment_missing")
+        data = getattr(self._model, "_data", None)
+        seg = data.get(live_key) if isinstance(data, dict) else None
+        if not isinstance(seg, dict):
+            return _reject("segment_missing")
+        if not allow_frozen and seg.get("review_status") == "frozen":
+            return _reject("row_frozen")
+        if self.get_source_revision(guard.segment_id) != guard.expected_source_revision:
+            return _reject("source_revision_changed")
+        if check_translation_revision and self.get_translation_revision(guard.segment_id) != guard.expected_translation_revision:
+            return _reject("translation_revision_changed")
+        if guard.expected_start_time is not None and int(seg.get("start_time", -1)) != guard.expected_start_time:
+            return _reject("timing_changed")
+        if guard.expected_end_time is not None and int(seg.get("end_time", -1)) != guard.expected_end_time:
+            return _reject("timing_changed")
+        if guard.expected_row_content_hash and row_dict_content_hash(seg) != guard.expected_row_content_hash:
+            return _reject("row_content_changed")
+        return live_key, None
+
+    # ------------------------------------------------------------------ Ephemeral & Evidence State
+
+    def reset_review_ephemera(
+        self, *, gap_records: Iterable[dict] = (), dismissed_ids: Iterable[str] = ()
+    ) -> None:
+        """Clear per-session review scans/dismissals/revisions when switching subtitle files."""
         self.project_generation += 1
         self.shadow_report = None
         self.dismissed_review_ids = set(dismissed_ids)
@@ -80,12 +393,19 @@ class SubtitleWorkspace(QObject):
         self.agent_session_id = uuid4().hex
         self.agent_advisories.clear()
         self.agent_undo_snapshot = None
+        self._segment_index.clear()
+        self._source_revisions.clear()
+        self._translation_revisions.clear()
+        self.stale_write_rejections.clear()
+        self.ephemeral_asr_diagnostics.clear()
         self.set_gap_review_state(gap_records)
         self.shadow_report_changed.emit()
 
     def set_shadow_report(self, report: Any) -> None:
         self.shadow_report = report
+        self.evidence_revision += 1
         self.shadow_report_changed.emit()
+        self.revisions_changed.emit()
 
     @property
     def gap_records(self) -> List[dict]:
@@ -99,7 +419,9 @@ class SubtitleWorkspace(QObject):
         self._gap_records = list(records)
         self.gap_scan_rows = list(scan_rows)
         self.gap_review_revision += 1
+        self.evidence_revision += 1
         self.gap_scan_changed.emit()
+        self.revisions_changed.emit()
 
     def set_gap_scan_rows(self, rows: List[Any]) -> None:
         self.set_gap_review_state(self._gap_records, scan_rows=rows)
