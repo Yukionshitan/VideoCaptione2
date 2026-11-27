@@ -25,6 +25,7 @@ from .gap_review import (
     new_gap_id,
 )
 from .hallucination_phrases import normalize
+from .qwen_runner import QwenLocalRunner
 
 logger = logging.getLogger(__name__)
 MODEL_FOLDER = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
@@ -554,36 +555,21 @@ def _whisper_clips(engine, clips, progress):
 
 
 def _qwen_clips(engine, clips, folder, progress):
-    roots = (Path(engine.model_dir or MODEL_PATH), MODEL_PATH)
-    model = next((root / MODEL_FOLDER for root in roots if (root / MODEL_FOLDER / "decoder.int8.onnx").is_file()), None)
-    if not model or not clips:
+    runner = QwenLocalRunner(extra_roots=(engine.model_dir or MODEL_PATH, MODEL_PATH))
+    if not runner.available or not clips:
         return {}
-    python = ROOT_PATH.parent / "runtime" / "python.exe"
-    manifest, output = folder / "clips.json", folder / "results.jsonl"
-    manifest_payload = [
-        {"index": clip["index"], "path": clip["path"], "whisper": clip.get("whisper", "")}
-        for clip in clips
-    ]
-    manifest.write_text(json.dumps(manifest_payload, ensure_ascii=False), encoding="utf-8")
+
     def status(elapsed):
         if progress:
             progress(99, f"Qwen3-ASR 正在独立复听 {len(clips)} 段原声（{int(elapsed)} 秒）")
-    try:
-        run_process([str(python if python.is_file() else sys.executable),
-                     str(Path(__file__).with_name("qwen_gap_worker.py")), str(model), str(manifest), str(output)],
-                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    timeout=90 + len(clips) * 45, creationflags=HIDDEN, heartbeat=status)
-    except (OSError, subprocess.SubprocessError) as error:
-        logger.warning("第二模型复听未完成：%s %s", error, (getattr(error, "stderr", b"") or b"")[-350:])
-    results = {}
-    if output.is_file():
-        for line in output.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-                results[row["index"]] = row
-            except (ValueError, KeyError):
-                continue
-    return results
+
+    return runner.run_manifest(
+        clips,
+        folder,
+        timeout_base=90,
+        timeout_per_clip=45,
+        heartbeat=status,
+    )
 
 
 def review_japanese_gaps(

@@ -1,0 +1,580 @@
+# -*- coding: utf-8 -*-
+"""Pure-Python subtitle stage pipeline runner (Split -> Optimize -> Translate -> Evidence bind -> Save).
+
+Responsibilities:
+- Orchestrate subtitle processing stages, resume checkpoints, DP-segmented skip protection,
+  project state/evidence binding, and output persistence without any Qt / QThread dependency.
+
+Non-responsibilities:
+- Qt widgets, QThread lifecycle, InfoBar notifications, or altering frozen Translation Core v2.2.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+import datetime
+from itertools import groupby
+import os
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from app.core.bk_asr.asr_data import ASRData
+from app.core.bk_asr.asr_evidence import load_project_evidence
+from app.core.bk_asr.segmentation_router import is_dp_segmented_track
+from app.core.entities import SubtitleConfig, SubtitleTask, TranslatorServiceEnum
+from app.core.subtitle_media import remember_media
+from app.core.subtitle_processor.errors import (
+    RowFailure,
+    SubtitleProcessError,
+    stage_display_name,
+)
+from app.core.subtitle_processor.optimize import SubtitleOptimizer
+from app.core.subtitle_processor.segment_identity import ensure_segment_ids
+from app.core.subtitle_processor.split import SubtitleSplitter
+from app.core.subtitle_processor.subtitle_cleaner import (
+    classify_for_translation,
+    clean_repeated_cues,
+)
+from app.core.subtitle_processor.translate import TranslatorFactory, TranslatorType
+from app.core.subtitle_processor.translation_alignment import apply_sequence_risk_notes
+from app.core.subtitle_processor.translation_context import ProjectTranslationContext
+from app.core.subtitle_processor.translation_state import (
+    ProjectTranslationState,
+    StateConflictError,
+    remember_translation_project,
+)
+from app.core.task_factory import clean_subtitle_stem
+from app.core.utils.cancellation import check_cancelled
+from app.core.utils.logger import setup_logger
+from app.core.utils.performance import measure_stage
+
+logger = setup_logger("subtitle_pipeline_runner")
+
+
+@dataclass
+class SubtitleStageCheckpoint:
+    stage: str
+    path: str
+    config: SubtitleConfig
+    source_rows: tuple
+    skipped: list
+    auto_skip: bool
+
+    @staticmethod
+    def row_signature(data):
+        return tuple(
+            (key, row["start_time"], row["end_time"], row["original_subtitle"])
+            for key, row in data.items()
+        )
+
+    def matches(self, task, config=None):
+        return (
+            self.path == task.subtitle_path
+            and self.config == (config or task.subtitle_config)
+            and task.subtitle_data is not None
+            and self.source_rows == self.row_signature(task.subtitle_data)
+        )
+
+
+@dataclass
+class PipelineDeps:
+    """Injectable stage factories so both headless callers and Qt threads stay decoupled & testable."""
+
+    splitter_cls: Any = SubtitleSplitter
+    optimizer_cls: Any = SubtitleOptimizer
+    translator_factory: Any = TranslatorFactory
+    remember_media_fn: Callable[..., Any] = remember_media
+    setup_api_config_fn: Optional[Callable[[], SubtitleConfig]] = None
+    hallucination_enabled: Optional[bool] = None
+
+
+@dataclass
+class PipelineCallbacks:
+    """Pure Python callbacks used by UI threads or CLI runners to observe stage progress."""
+
+    on_progress: Optional[Callable[[int, str], None]] = None
+    on_begin_stage: Optional[Callable[[ASRData, str], None]] = None
+    on_stage_progress: Optional[Callable[[int, int, str], None]] = None
+    on_row_callback: Optional[Callable[..., None]] = None
+    on_update_all: Optional[Callable[[dict], None]] = None
+    on_processor_created: Optional[Callable[[Any], None]] = None
+    on_checkpoint: Optional[Callable[[Optional[SubtitleStageCheckpoint]], None]] = None
+    on_stage_count: Optional[Callable[[int], None]] = None
+    on_switching_language: Optional[Callable[[bool], None]] = None
+
+
+@dataclass
+class PipelineRunResult:
+    video_path: Optional[str]
+    output_path: str
+    asr_data: ASRData
+    saved_state_snapshot: Optional[Tuple[Path, int]] = None
+    skipped_items: List[dict] = field(default_factory=list)
+
+
+class SubtitlePipelineRunner:
+    """Headless, pure-Python orchestrator for subtitle split/optimize/translate/save stages."""
+
+    def __init__(
+        self,
+        *,
+        deps: Optional[PipelineDeps] = None,
+        callbacks: Optional[PipelineCallbacks] = None,
+    ):
+        self.deps = deps or PipelineDeps()
+        self.callbacks = callbacks or PipelineCallbacks()
+
+    def _emit_progress(self, pct: int, msg: str) -> None:
+        if self.callbacks.on_progress is not None:
+            self.callbacks.on_progress(int(pct), str(msg))
+
+    def _emit_update_all(self, data: dict) -> None:
+        if self.callbacks.on_update_all is not None:
+            self.callbacks.on_update_all(data)
+
+    def _begin_stage(self, asr_data: ASRData, status: str) -> None:
+        if self.callbacks.on_begin_stage is not None:
+            self.callbacks.on_begin_stage(asr_data, status)
+
+    def _set_checkpoint(self, checkpoint: Optional[SubtitleStageCheckpoint]) -> None:
+        if self.callbacks.on_checkpoint is not None:
+            self.callbacks.on_checkpoint(checkpoint)
+
+    def _stage_skips(self, task: SubtitleTask, processor: Any, data: ASRData, stage: str, automatic: bool) -> list:
+        rows = [
+            item.to_dict() if hasattr(item, "to_dict") else dict(item)
+            for item in (getattr(processor, "skipped_rows", ()) or ())
+        ]
+        failed_keys = {item["row_key"] for item in rows}
+        explicit = task.skip_optimize_keys if stage == "optimize" else task.skip_translate_keys
+        eligible = {str(i) for i, seg in enumerate(data, 1) if seg.review_status != "ignored"}
+        if automatic and eligible and eligible <= failed_keys and failed_keys.difference(explicit):
+            raise SubtitleProcessError(
+                f"{stage_display_name(stage)}全部失败：{rows[0]['reason']}",
+                stage=stage,
+                failed_rows=[RowFailure(**item) for item in rows],
+                suggestion="请检查服务后继续，也可选择跳过失败行并继续。",
+            )
+        return rows
+
+    def run(
+        self,
+        task: SubtitleTask,
+        *,
+        checkpoint: Optional[SubtitleStageCheckpoint] = None,
+        custom_prompt_text: Optional[str] = None,
+        state_snapshot: Optional[Tuple[Path, int]] = None,
+        project_media_path: Optional[str] = None,
+    ) -> PipelineRunResult:
+        """Execute subtitle pipeline synchronously; raises `TaskCancelled` or domain errors on failure."""
+        current_stage = "init"
+        requested_config = deepcopy(task.subtitle_config)
+        if custom_prompt_text is not None:
+            requested_config.custom_prompt_text = custom_prompt_text
+        resume = checkpoint if checkpoint and checkpoint.matches(task, requested_config) else None
+        self._set_checkpoint(resume)
+        skipped_items = list(resume.skipped) if resume else []
+        created_processors: List[Any] = []
+        split_created = False
+        media_path = project_media_path if project_media_path is not None else task.video_path
+        switching_language = False
+
+        try:
+            logger.info("\n===========字幕处理任务开始===========")
+            logger.info("时间：%s", datetime.datetime.now())
+
+            subtitle_path = task.subtitle_path
+            assert subtitle_path is not None, "字幕文件路径为空"
+            output_name = clean_subtitle_stem(subtitle_path, task.video_path)
+            split_path = str(Path(subtitle_path).parent / f"{output_name}.split.srt")
+
+            subtitle_config = task.subtitle_config
+            need_split = subtitle_config.need_split and resume is None
+            service = subtitle_config.translator_service or TranslatorServiceEnum.OPENAI
+            llm_translation = subtitle_config.need_translate and service == TranslatorServiceEnum.OPENAI
+            need_optimize = (
+                subtitle_config.need_optimize
+                and not llm_translation
+                and not (resume and resume.stage == "translate")
+            )
+
+            asr_data = (
+                ASRData.from_json(task.subtitle_data)
+                if task.subtitle_data is not None
+                else ASRData.from_subtitle_file(subtitle_path, include_ignored=True)
+            )
+            if not asr_data.segments:
+                raise ValueError("字幕文件中没有有效字幕")
+
+            project_evidence_track, _pre_ev_path = load_project_evidence(subtitle_path, media_path)
+            if (
+                need_split
+                and is_dp_segmented_track(project_evidence_track)
+                and project_evidence_track.subtitle_projection.matches_segments(asr_data.segments)
+            ):
+                logger.info(
+                    "当前字幕已由 DP 实验后端 (%s) 完成全局分句，自动跳过 LLM split.py 再次自动分句",
+                    project_evidence_track.subtitle_projection.projection_version,
+                )
+                need_split = False
+
+            project_state, state_path = ProjectTranslationState.load(subtitle_path, media_path)
+            if state_snapshot is not None and state_snapshot != (state_path, project_state.state_revision):
+                raise StateConflictError("项目已更改，请重新打开字幕并核对后处理")
+            if task.subtitle_data is None:
+                project_state.restore_into_segments(asr_data.segments)
+            else:
+                ensure_segment_ids(asr_data.segments)
+
+            protected_ids = {
+                sid
+                for sid, record in project_state.segments.items()
+                if any(
+                    track.get("review_status") == "frozen"
+                    or track.get("edit_origin") in ("user_edited", "user_requested")
+                    for track in (record, *(record.get("other_translations") or {}).values())
+                )
+            }
+            if subtitle_config.need_translate:
+                switching_language = any(
+                    seg.translated_text
+                    and seg.translation_language
+                    and seg.translation_language != subtitle_config.target_language
+                    for seg in asr_data.segments
+                )
+                if self.callbacks.on_switching_language is not None:
+                    self.callbacks.on_switching_language(switching_language)
+                project_state.prepare_language(asr_data.segments, subtitle_config.target_language)
+
+            project_ctx, _ctx_path = ProjectTranslationContext.load(subtitle_path, media_path)
+            glossary_version = project_ctx.glossary_version() if project_ctx.exists_on_disk else ""
+
+            if self.deps.hallucination_enabled is not None:
+                clean_hallucinations = bool(self.deps.hallucination_enabled)
+            else:
+                from app.common.config import cfg
+
+                clean_hallucinations = bool(cfg.hallucination_enabled.value)
+            if not resume and clean_hallucinations:
+                asr_data = ASRData(clean_repeated_cues(asr_data.segments, protected_ids))
+            if subtitle_config.need_translate:
+                classify_for_translation(
+                    asr_data.segments,
+                    subtitle_config.skip_nonverbal_translation,
+                    subtitle_config.target_language,
+                    word_timed=need_split and asr_data.is_word_timestamp(),
+                )
+            elif not subtitle_config.skip_nonverbal_translation:
+                classify_for_translation(asr_data.segments, False, None)
+
+            # 1. Word-level split prep
+            split_groups = []
+            if need_split:
+                def preserve_boundary(seg):
+                    return (
+                        seg.segment_id in protected_ids
+                        or seg.review_status in ("ignored", "frozen")
+                        or seg.edit_origin in ("user_edited", "user_requested")
+                    )
+
+                for preserve, group in groupby(asr_data.segments, key=preserve_boundary):
+                    part = ASRData(list(group))
+                    if not preserve and not part.is_word_timestamp():
+                        part.split_to_word_segments()
+                    split_groups.append((not preserve and part.is_word_timestamp(), part))
+
+            need_split = any(should_split for should_split, _part in split_groups)
+            has_targets = any(seg.review_status != "ignored" for seg in asr_data)
+            need_optimize = need_optimize and has_targets
+            need_translate = subtitle_config.need_translate and has_targets
+            stage_count = max(1, sum(map(bool, (need_split, need_optimize, need_translate))))
+            if self.callbacks.on_stage_count is not None:
+                self.callbacks.on_stage_count(stage_count)
+
+            if need_optimize or need_split or (need_translate and llm_translation):
+                self._emit_progress(0, "正在检查 API 配置")
+                if self.deps.setup_api_config_fn is not None:
+                    subtitle_config = self.deps.setup_api_config_fn()
+                check_cancelled()
+
+            # 2. Split stage
+            if need_split:
+                current_stage = "split"
+                self._begin_stage(asr_data, "正在断句")
+                logger.info("正在字幕断句...")
+                splitter = self.deps.splitter_cls(
+                    thread_num=subtitle_config.thread_num,
+                    model=subtitle_config.llm_model,
+                    temperature=0.3,
+                    timeout=60,
+                    retry_times=1,
+                    split_type=subtitle_config.split_type,
+                    progress_callback=self.callbacks.on_stage_progress,
+                    max_word_count_cjk=subtitle_config.max_word_count_cjk,
+                    max_word_count_english=subtitle_config.max_word_count_english,
+                    use_cache=subtitle_config.use_cache,
+                    base_url=subtitle_config.base_url,
+                    api_key=subtitle_config.api_key,
+                )
+                if self.callbacks.on_processor_created is not None:
+                    self.callbacks.on_processor_created(splitter)
+                created_processors.append(splitter)
+                check_cancelled()
+                with measure_stage(logger, "subtitle_split"):
+                    segments = []
+                    for should_split, part in split_groups:
+                        check_cancelled()
+                        result = splitter.split_subtitle(part) if should_split else part
+                        segments.extend(result.segments)
+                    asr_data = ASRData(segments)
+                check_cancelled()
+                if Path(split_path).resolve() != Path(subtitle_path).resolve():
+                    asr_data.save(save_path=split_path)
+                    split_created = True
+                    self.deps.remember_media_fn(split_path, task.video_path)
+                if clean_hallucinations:
+                    asr_data = ASRData(clean_repeated_cues(asr_data.segments, protected_ids))
+                if subtitle_config.need_translate:
+                    classify_for_translation(
+                        asr_data.segments,
+                        subtitle_config.skip_nonverbal_translation,
+                        subtitle_config.target_language,
+                    )
+                has_targets = any(seg.review_status != "ignored" for seg in asr_data)
+                need_translate = need_translate and has_targets
+                need_optimize = need_optimize and has_targets
+
+            ensure_segment_ids(asr_data.segments)
+            evidence_source_texts = {}
+            if project_evidence_track is not None:
+                evidence_source_texts = {
+                    seg.segment_id: (
+                        project_state.segments.get(seg.segment_id, {}).get("original_asr_text")
+                        or seg.text
+                    )
+                    for seg in asr_data.segments
+                }
+            if not switching_language:
+                self._emit_update_all(asr_data.to_json())
+
+            # 3. Optimize stage
+            if project_ctx.exists_on_disk:
+                custom_prompt = project_ctx.compile_prompt_text()
+            else:
+                custom_prompt = requested_config.custom_prompt_text
+            if custom_prompt_text:
+                custom_prompt = custom_prompt_text
+            automatic = bool(task.need_next_task and task.video_path and not task.skip_failed_rows)
+            skip_failed_rows = bool(automatic or task.skip_failed_rows or (resume and resume.auto_skip))
+
+            if need_optimize:
+                current_stage = "optimize"
+                self._set_checkpoint(
+                    SubtitleStageCheckpoint(
+                        current_stage,
+                        subtitle_path,
+                        requested_config,
+                        SubtitleStageCheckpoint.row_signature(asr_data.to_json()),
+                        [],
+                        skip_failed_rows,
+                    )
+                )
+                self._begin_stage(asr_data, "正在校正字幕")
+                logger.info("正在优化字幕...")
+                opt_cb = (
+                    (lambda result: self.callbacks.on_row_callback(result, publish=False))
+                    if self.callbacks.on_row_callback is not None
+                    else None
+                )
+                optimizer = self.deps.optimizer_cls(
+                    custom_prompt=custom_prompt,
+                    model=subtitle_config.llm_model,
+                    batch_num=subtitle_config.batch_size,
+                    thread_num=subtitle_config.thread_num,
+                    update_callback=opt_cb,
+                    skip_keys=getattr(task, "skip_optimize_keys", ()),
+                    skip_failed=skip_failed_rows,
+                    use_cache=subtitle_config.use_cache,
+                    base_url=subtitle_config.base_url,
+                    api_key=subtitle_config.api_key,
+                )
+                if self.callbacks.on_processor_created is not None:
+                    self.callbacks.on_processor_created(optimizer)
+                created_processors.append(optimizer)
+                check_cancelled()
+                with measure_stage(logger, "subtitle_optimization") as timing:
+                    asr_data = optimizer.optimize_subtitle(asr_data)
+                    check_cancelled()
+                    timing["skipped_rows"] = len(getattr(optimizer, "skipped_rows", ()) or ())
+                    skipped_items.extend(
+                        self._stage_skips(task, optimizer, asr_data, current_stage, automatic)
+                    )
+                if not switching_language:
+                    self._emit_update_all(asr_data.to_json())
+
+            # 4. Translate stage (delegates cleanly to frozen Translation Core v2.2)
+            translator_map = {
+                TranslatorServiceEnum.OPENAI: TranslatorType.OPENAI,
+                TranslatorServiceEnum.DEEPLX: TranslatorType.DEEPLX,
+                TranslatorServiceEnum.BING: TranslatorType.BING,
+                TranslatorServiceEnum.GOOGLE: TranslatorType.GOOGLE,
+            }
+            if need_translate:
+                current_stage = "translate"
+                self._set_checkpoint(
+                    SubtitleStageCheckpoint(
+                        current_stage,
+                        subtitle_path,
+                        requested_config,
+                        SubtitleStageCheckpoint.row_signature(asr_data.to_json()),
+                        list(skipped_items),
+                        skip_failed_rows,
+                    )
+                )
+                self._begin_stage(asr_data, "正在翻译字幕")
+                logger.info("正在翻译字幕...")
+                os.environ["DEEPLX_ENDPOINT"] = subtitle_config.deeplx_endpoint or ""
+                project_hint = "\n".join(
+                    p
+                    for p in (
+                        subtitle_path,
+                        media_path or "",
+                        project_ctx.project_label if project_ctx.exists_on_disk else "",
+                    )
+                    if p
+                )
+                translator = self.deps.translator_factory.create_translator(
+                    translator_type=translator_map[service],
+                    thread_num=subtitle_config.thread_num,
+                    batch_num=subtitle_config.batch_size,
+                    target_language=subtitle_config.target_language,
+                    model=subtitle_config.llm_model,
+                    custom_prompt=custom_prompt,
+                    is_reflect=subtitle_config.need_reflect,
+                    update_callback=self.callbacks.on_row_callback,
+                    skip_keys=getattr(task, "skip_translate_keys", ()),
+                    skip_failed=skip_failed_rows,
+                    use_cache=subtitle_config.use_cache,
+                    base_url=subtitle_config.base_url,
+                    api_key=subtitle_config.api_key,
+                    deeplx_endpoint=subtitle_config.deeplx_endpoint,
+                    glossary_version=glossary_version,
+                    verified_glossary=[
+                        (e.source, e.target) for e in project_ctx.verified_glossary()
+                    ]
+                    if project_ctx.exists_on_disk
+                    else None,
+                    cast_pairs=project_ctx.effective_cast_pairs() if project_ctx.exists_on_disk else None,
+                    project_hint=project_hint,
+                )
+                if self.callbacks.on_processor_created is not None:
+                    self.callbacks.on_processor_created(translator)
+                created_processors.append(translator)
+                check_cancelled()
+                with measure_stage(logger, "translation") as timing:
+                    asr_data = translator.translate_subtitle(asr_data)
+                    check_cancelled()
+                    timing["skipped_rows"] = len(getattr(translator, "skipped_rows", ()) or ())
+                    skipped_items.extend(
+                        self._stage_skips(task, translator, asr_data, current_stage, automatic)
+                    )
+            else:
+                apply_sequence_risk_notes(asr_data.segments)
+
+            if subtitle_config.need_remove_punctuation:
+                asr_data.remove_punctuation(clean_monolingual_source=not subtitle_config.need_translate)
+            if not switching_language and (
+                subtitle_config.need_translate or subtitle_config.need_remove_punctuation
+            ):
+                self._emit_update_all(asr_data.to_json())
+
+            # 5. Save primary subtitle + atomic state/evidence binding
+            current_stage = "save"
+            check_cancelled()
+            self._emit_progress(99, "正在保存字幕")
+            project_state.sync_from_segments(asr_data.segments, action="translate")
+            bound_evidence = None
+
+            def save_bound_evidence():
+                if bound_evidence is None:
+                    return
+                track, path = bound_evidence
+                try:
+                    track.save(path)
+                except OSError as exc:
+                    logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
+
+            with project_state.saving(state_path, on_saved=save_bound_evidence):
+                asr_data.save(
+                    save_path=task.output_path,
+                    ass_style=subtitle_config.subtitle_style,
+                    layout=subtitle_config.subtitle_layout,
+                )
+                try:
+                    evidence_track, ev_path = load_project_evidence(subtitle_path, media_path)
+                    if (
+                        evidence_track is not None
+                        and project_evidence_track is not None
+                        and evidence_track.asr_run_id == project_evidence_track.asr_run_id
+                    ):
+                        if evidence_track.audio_sha256 and not project_state.audio_sha256:
+                            project_state.audio_sha256 = evidence_track.audio_sha256
+                        if evidence_track.bind_segment_ids(
+                            asr_data.segments, source_texts=evidence_source_texts
+                        ):
+                            bound_evidence = (evidence_track, ev_path)
+                except OSError as exc:
+                    logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
+
+            saved_snapshot = (state_path, project_state.state_revision)
+            if switching_language:
+                self._emit_update_all(asr_data.to_json())
+            logger.info("字幕保存到 %s", task.output_path)
+            self.deps.remember_media_fn(task.output_path, media_path)
+            remember_translation_project(task.output_path, subtitle_path, media_path)
+
+            if subtitle_config.need_translate and subtitle_config.export_all_layouts:
+                export_dir = Path(task.output_path).parent
+                primary_resolved = Path(task.output_path).resolve()
+                for subtitle_layout in ("原文在上", "译文在上", "仅原文", "仅译文"):
+                    check_cancelled()
+                    extra_path = export_dir / f"{output_name}-{subtitle_layout}.srt"
+                    if extra_path.resolve() == primary_resolved:
+                        continue
+                    asr_data.save(
+                        save_path=str(extra_path),
+                        ass_style=subtitle_config.subtitle_style,
+                        layout=subtitle_layout,
+                    )
+                    logger.info("字幕保存到 %s", extra_path)
+                    self.deps.remember_media_fn(str(extra_path), media_path)
+                    remember_translation_project(extra_path, subtitle_path, media_path)
+
+            # 6. Cleanup temp split file
+            check_cancelled()
+            if split_created and os.path.exists(split_path):
+                try:
+                    os.remove(split_path)
+                except OSError as exc:
+                    logger.warning("清理临时断句文件失败 %s: %s", split_path, exc)
+
+            check_cancelled()
+            self._emit_progress(100, "优化完成")
+            logger.info("优化完成")
+            return PipelineRunResult(
+                video_path=task.video_path,
+                output_path=task.output_path,
+                asr_data=asr_data,
+                saved_state_snapshot=saved_snapshot,
+                skipped_items=skipped_items,
+            )
+        except Exception as exc:
+            exc._pipeline_stage = current_stage  # type: ignore[attr-defined]
+            raise
+        finally:
+            for proc in created_processors:
+                try:
+                    proc.stop()
+                except Exception:
+                    pass

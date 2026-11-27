@@ -61,6 +61,12 @@ from app.core.subtitle_processor.translation_state import (
     resolve_project_source,
     resolve_project_store_dir,
 )
+from app.core.bk_asr.qwen_runner import (
+    QwenLocalRunner,
+    normalize_pcm16_bounded,
+    resolve_qwen_model_dir,
+)
+from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("asr_verifier")
@@ -639,23 +645,15 @@ class AnomalyDetector:
 
 
 class Qwen3ASRLocalVerifier:
-    """Stage 2 built-in local Qwen3-ASR batch verifier reusing `qwen_gap_worker.py`."""
+    """Stage 2 built-in local Qwen3-ASR batch verifier powered by unified `QwenLocalRunner`."""
 
     def __init__(self, model_dir: Optional[str | Path] = None):
-        self.model_dir = self._resolve_model_dir(model_dir)
+        self._runner = QwenLocalRunner(model_dir=model_dir)
+        self.model_dir = self._runner.model_dir
 
     @staticmethod
     def _resolve_model_dir(model_dir: Optional[str | Path]) -> Optional[Path]:
-        candidates = []
-        if model_dir is not None:
-            p = Path(model_dir)
-            candidates.extend([p, p / QWEN_MODEL_FOLDER])
-        candidates.append(Path(MODEL_PATH) / QWEN_MODEL_FOLDER)
-        candidates.append(Path(APPDATA_PATH) / "models" / QWEN_MODEL_FOLDER)
-        for cand in candidates:
-            if (cand / "decoder.int8.onnx").is_file():
-                return cand
-        return None
+        return resolve_qwen_model_dir(model_dir)
 
     @property
     def available(self) -> bool:
@@ -667,6 +665,7 @@ class Qwen3ASRLocalVerifier:
         wav_path: Optional[Path],
         config: ASRVerifierConfig,
     ) -> Dict[str, SecondaryVerificationResult]:
+        check_cancelled()
         if not self.available or wav_path is None or not wav_path.is_file():
             return {}
 
@@ -687,6 +686,7 @@ class Qwen3ASRLocalVerifier:
                 total_frames = audio.getnframes()
 
                 for idx, cand in enumerate(targets):
+                    check_cancelled()
                     pad = config.clip_pad_ms
                     s_ms = max(0, cand.start_ms - pad)
                     e_ms = max(s_ms + 300, cand.end_ms + pad)
@@ -701,12 +701,7 @@ class Qwen3ASRLocalVerifier:
                         pcm.byteswap()
                     if not pcm:
                         continue
-                    # Bounded gain normalization matching gap_verifier practice (<= 6x gain)
-                    peak = max((abs(x) for x in pcm), default=0)
-                    if 0 < peak < 26000:
-                        gain = min(6.0, 26000.0 / peak)
-                        if gain > 1.05:
-                            pcm = array("h", (max(-32768, min(32767, int(round(x * gain)))) for x in pcm))
+                    pcm = normalize_pcm16_bounded(pcm, target_peak=26000, max_gain=6.0)
                     clip_path = folder / f"clip_{idx:04d}.wav"
                     with wave.open(str(clip_path), "wb") as out:
                         out.setnchannels(1)
@@ -723,59 +718,34 @@ class Qwen3ASRLocalVerifier:
             if not manifest_rows:
                 return {}
 
-            manifest_path = folder / "clips.json"
-            output_path = folder / "results.jsonl"
-            manifest_path.write_text(json.dumps(manifest_rows, ensure_ascii=False), encoding="utf-8")
-
-            runtime_py = ROOT_PATH / "runtime" / "python.exe"
-            if not runtime_py.is_file():
-                runtime_py = ROOT_PATH.parent / "runtime" / "python.exe"
-            python_exe = str(runtime_py if runtime_py.is_file() else sys.executable)
-            worker_script = str(Path(__file__).with_name("qwen_gap_worker.py"))
-
-            cmd = [python_exe, worker_script, str(self.model_dir), str(manifest_path), str(output_path)]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    timeout=120 + len(manifest_rows) * 35,
-                    creationflags=_HIDDEN,
-                    check=True,
+            self._runner.model_dir = self.model_dir
+            raw_rows = self._runner.run_manifest(
+                manifest_rows,
+                folder,
+                timeout_base=120,
+                timeout_per_clip=35,
+            )
+            for idx, row in raw_rows.items():
+                cand = idx_to_cand.get(idx)
+                if cand is None:
+                    continue
+                sec_text = str(row.get("text") or "").strip()
+                sec_kana = str(row.get("qwen_kana") or "")
+                pri_kana = str(row.get("whisper_kana") or "")
+                sim = (
+                    compute_kana_similarity(cand.primary_text, sec_text, kana_a=pri_kana, kana_b=sec_kana)
+                    if cand.primary_text and sec_text
+                    else None
                 )
-                _ = proc
-            except (OSError, subprocess.SubprocessError) as exc:
-                err_tail = (getattr(exc, "stderr", b"") or b"")[-300:].decode("utf-8", errors="ignore")
-                logger.warning("Qwen3ASRLocalVerifier 批处理执行失败: %s %s", exc, err_tail)
-                return {}
-
-            if output_path.is_file():
-                for line in output_path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        row = json.loads(line)
-                        idx = int(row["index"])
-                    except (ValueError, KeyError, TypeError):
-                        continue
-                    cand = idx_to_cand.get(idx)
-                    if cand is None:
-                        continue
-                    sec_text = str(row.get("text") or "").strip()
-                    sec_kana = str(row.get("qwen_kana") or "")
-                    pri_kana = str(row.get("whisper_kana") or "")
-                    sim = (
-                        compute_kana_similarity(cand.primary_text, sec_text, kana_a=pri_kana, kana_b=sec_kana)
-                        if cand.primary_text and sec_text
-                        else None
-                    )
-                    results[cand.candidate_id] = SecondaryVerificationResult(
-                        candidate_id=cand.candidate_id,
-                        secondary_text=sec_text,
-                        secondary_kana=sec_kana,
-                        primary_kana=pri_kana,
-                        secondary_language=str(row.get("language") or ""),
-                        reading_similarity=sim,
-                        backend="qwen3-asr-local",
-                    )
+                results[cand.candidate_id] = SecondaryVerificationResult(
+                    candidate_id=cand.candidate_id,
+                    secondary_text=sec_text,
+                    secondary_kana=sec_kana,
+                    primary_kana=pri_kana,
+                    secondary_language=str(row.get("language") or ""),
+                    reading_similarity=sim,
+                    backend="qwen3-asr-local",
+                )
         return results
 
 
