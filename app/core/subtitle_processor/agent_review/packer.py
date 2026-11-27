@@ -1,0 +1,515 @@
+# -*- coding: utf-8 -*-
+"""Review item selection, audio slicing, prompt generation, and manifest validation."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from uuid import uuid4
+
+from app.config import CACHE_PATH
+from app.core.bk_asr.row_retranscriber import MultiPassRowResult, _extract_row_clip
+from app.core.subtitle_processor.agent_review.models import (
+    AGENT_AUDIO_PADDING_MS,
+    AGENT_DECISIONS_JSON_SCHEMA,
+    AGENT_PACK_SCHEMA_VERSION,
+    _SAFE_FILENAME_RE,
+    AgentPackItem,
+    AgentReviewPackInfo,
+    _gap_content_hash,
+    agent_project_id,
+    is_row_protected_from_agent,
+    row_content_hash_from_dict,
+)
+from app.core.subtitle_processor.review_assistant import (
+    CATEGORY_RECOGNITION,
+    PRIORITY_HIGH,
+    PRIORITY_MEDIUM,
+    ReviewQueueItem,
+    effective_char_count,
+)
+from app.core.subtitle_processor.translation_state import atomic_write_json
+from app.core.utils.cancellation import check_cancelled
+from app.core.utils.logger import setup_logger
+
+logger = setup_logger("agent_reviewer")
+
+
+def _context_window(
+    model_data: dict,
+    keys: Sequence[str],
+    *,
+    row_index: int,
+    start_ms: int,
+    window: int = 3,
+) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+    if not keys:
+        return [], []
+    if 0 <= row_index < len(keys):
+        before_idxs = list(range(max(0, row_index - window), row_index))
+        after_idxs = list(range(row_index + 1, min(len(keys), row_index + 1 + window)))
+    else:
+        before_idxs = []
+        after_idxs = []
+        for idx, k in enumerate(keys):
+            seg = model_data[k]
+            if int(seg.get("start_time", 0)) <= start_ms:
+                before_idxs.append(idx)
+            elif len(after_idxs) < window:
+                after_idxs.append(idx)
+        before_idxs = before_idxs[-window:]
+        after_idxs = after_idxs[:window]
+
+    def _pack(indices: Sequence[int]) -> List[Dict[str, str]]:
+        out = []
+        for idx in indices:
+            seg = model_data[keys[idx]]
+            out.append(
+                {
+                    "row_key": keys[idx],
+                    "original": str(seg.get("original_subtitle") or "").strip(),
+                    "translation": str(seg.get("translated_subtitle") or "").strip(),
+                }
+            )
+        return out
+
+    return _pack(before_idxs), _pack(after_idxs)
+
+
+def select_agent_review_items(
+    model_data: dict,
+    all_items: Sequence[ReviewQueueItem],
+    *,
+    selected_rows: Sequence[int] = (),
+    multipass_cache: Optional[Dict[Tuple[int, int, str], MultiPassRowResult]] = None,
+    project_generation: int = 0,
+    max_items: Optional[int] = None,
+) -> Tuple[List[AgentPackItem], int]:
+    """Select items for Agent adjudication while respecting protected/frozen rows."""
+    keys = list(model_data.keys())
+    explicit_rows = sorted(set(int(r) for r in selected_rows if 0 <= int(r) < len(keys)))
+    explicit_mode = len(explicit_rows) >= 2
+    protected_rows = set()
+
+    raw_queue_items: List[Tuple[ReviewQueueItem, bool]] = []
+    if explicit_mode:
+        by_row: Dict[int, List[ReviewQueueItem]] = {}
+        for it in all_items:
+            if not it.is_dismissed and it.row_index >= 0:
+                by_row.setdefault(it.row_index, []).append(it)
+        for r in explicit_rows:
+            seg = model_data[keys[r]]
+            if is_row_protected_from_agent(seg, explicitly_selected=True):
+                protected_rows.add(r)
+                continue
+            existing = by_row.get(r)
+            if existing:
+                raw_queue_items.extend((item, True) for item in existing)
+            else:
+                orig = str(seg.get("original_subtitle") or "").strip()
+                trans = str(seg.get("translated_subtitle") or "").strip()
+                start_ms = int(seg.get("start_time", 0))
+                end_ms = int(seg.get("end_time", start_ms))
+                dur_s = max(0, end_ms - start_ms) / 1000.0
+                sid = str(seg.get("segment_id") or "")
+                raw_queue_items.append(
+                    (
+                        ReviewQueueItem(
+                            item_id=f"manual-row:{sid or keys[r]}",
+                            source="manual",
+                            category=CATEGORY_RECOGNITION,
+                            priority=PRIORITY_MEDIUM,
+                            title=f"第 {r + 1} 行 · 手动选中 ({dur_s:.1f}s / {effective_char_count(orig)}字)",
+                            plain_reason="用户手动多选并提交给 Agent 核查。",
+                            start_ms=start_ms,
+                            end_ms=end_ms,
+                            row_index=r,
+                            segment_id=sid,
+                            official_text=orig,
+                            translated_text=trans,
+                        ),
+                        True,
+                    )
+                )
+    else:
+        for it in all_items:
+            if it.is_dismissed or it.priority not in (PRIORITY_HIGH, PRIORITY_MEDIUM):
+                continue
+            if 0 <= it.row_index < len(keys):
+                seg = model_data[keys[it.row_index]]
+                if is_row_protected_from_agent(seg, explicitly_selected=False):
+                    protected_rows.add(it.row_index)
+                    continue
+            raw_queue_items.append((it, False))
+
+    pack_items: List[AgentPackItem] = []
+    seen_row_map: Dict[int, AgentPackItem] = {}
+    seen_ids: Set[str] = set()
+
+    def _add_candidate(target_list: List[Dict[str, str]], label: str, text: str, extra: str = "") -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        for existing in target_list:
+            if existing.get("text") == cleaned:
+                if label and label not in existing.get("label", ""):
+                    existing["label"] = f"{existing['label']} / {label}".strip(" /")
+                return
+        entry = {"label": label or "候选", "text": cleaned}
+        if extra:
+            entry["note"] = extra
+        target_list.append(entry)
+
+    for q_item, is_explicit in raw_queue_items:
+        if q_item.item_id in seen_ids:
+            continue
+        is_row_bound = q_item.source != "gap" and 0 <= q_item.row_index < len(keys)
+        if is_row_bound and q_item.row_index in seen_row_map:
+            existing_pack = seen_row_map[q_item.row_index]
+            seen_ids.add(q_item.item_id)
+            existing_pack.alert_ids.append(q_item.item_id)
+            existing_pack.alert_keys[q_item.item_id] = q_item.dismissal_key or q_item.item_id
+            existing_pack.alert_spans[q_item.item_id] = (q_item.start_ms, q_item.end_ms)
+            if q_item.plain_reason and q_item.plain_reason not in existing_pack.plain_reason:
+                existing_pack.plain_reason = f"{existing_pack.plain_reason}；{q_item.plain_reason}"
+            _add_candidate(existing_pack.candidates, q_item.candidate_a_label, q_item.candidate_a_text)
+            _add_candidate(existing_pack.candidates, q_item.candidate_b_label, q_item.candidate_b_text)
+            continue
+
+        if max_items is not None and len(pack_items) >= max_items:
+            continue
+
+        seg = model_data[keys[q_item.row_index]] if is_row_bound else None
+        row_key = keys[q_item.row_index] if is_row_bound else ""
+        orig = str(seg.get("original_subtitle") or "").strip() if seg else q_item.official_text
+        trans = str(seg.get("translated_subtitle") or "").strip() if seg else q_item.translated_text
+        corr = str(seg.get("corrected_text") or "").strip() if seg else ""
+        note = str(seg.get("translation_note") or "").strip() if seg else ""
+        sid = str(seg.get("segment_id") or "") if seg else ""
+        rhash = row_content_hash_from_dict(seg) if seg else ""
+
+        candidates: List[Dict[str, str]] = []
+        if corr and corr != orig:
+            _add_candidate(candidates, "翻译校正建议", corr)
+        _add_candidate(candidates, q_item.candidate_a_label, q_item.candidate_a_text)
+        _add_candidate(candidates, q_item.candidate_b_label, q_item.candidate_b_text)
+
+        if is_row_bound and multipass_cache:
+            mp = multipass_cache.get((project_generation, q_item.row_index, orig))
+            if mp is not None:
+                for cand in mp.candidates:
+                    extra = cand.chinese_gloss + (f" ({cand.fit_note})" if cand.fit_note else "")
+                    _add_candidate(candidates, cand.source_label, cand.text, extra=extra)
+
+        before_ctx, after_ctx = _context_window(
+            model_data,
+            keys,
+            row_index=q_item.row_index if is_row_bound else -1,
+            start_ms=q_item.start_ms,
+            window=3,
+        )
+
+        p_item = AgentPackItem(
+            item_id=q_item.item_id,
+            source=q_item.source,
+            category=q_item.category,
+            priority=q_item.priority,
+            title=q_item.title,
+            plain_reason=q_item.plain_reason,
+            start_ms=int(q_item.start_ms),
+            end_ms=int(q_item.end_ms),
+            row_index=q_item.row_index if is_row_bound else -1,
+            row_key=row_key,
+            segment_id=sid,
+            gap_id=q_item.gap_id,
+            row_content_hash=rhash,
+            row_start_ms=seg["start_time"] if seg else None,
+            row_end_ms=seg["end_time"] if seg else None,
+            gap_content_hash=(
+                _gap_content_hash(q_item.raw_ref.to_record())
+                if q_item.source == "gap" and hasattr(q_item.raw_ref, "to_record")
+                else ""
+            ),
+            alert_ids=[q_item.item_id],
+            alert_keys={q_item.item_id: q_item.dismissal_key or q_item.item_id},
+            alert_spans={q_item.item_id: (q_item.start_ms, q_item.end_ms)},
+            current_original=orig,
+            current_translation=trans,
+            corrected_text=corr,
+            translation_note=note,
+            candidates=candidates,
+            before_context=before_ctx,
+            after_context=after_ctx,
+            explicitly_selected=is_explicit,
+        )
+        pack_items.append(p_item)
+        seen_ids.add(q_item.item_id)
+        if is_row_bound:
+            seen_row_map[q_item.row_index] = p_item
+
+    return pack_items, len(protected_rows)
+
+
+def _safe_clip_filename(index: int, item_id: str) -> str:
+    stem = _SAFE_FILENAME_RE.sub("_", item_id).strip("_")[:48] or f"item_{index:03d}"
+    return f"{index:03d}_{stem}.wav"
+
+
+def default_agent_pack_dir(subtitle_path: Optional[str]) -> Path:
+    if subtitle_path:
+        sub = Path(subtitle_path)
+        return sub.parent / f"{sub.stem}_agent_review"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Path(CACHE_PATH) / "agent_review_packs" / f"review_{ts}"
+
+
+def _build_prompt_markdown(
+    pack_dir: Path,
+    decisions_path: Path,
+    *,
+    target_language: str,
+    batch_id: str,
+    item_count: int,
+    audio_clip_count: int,
+) -> str:
+    audio_rule = (
+        f"本包包含 **{audio_clip_count} 段原声音频切片**（位于 `clips/`，每段含前后约 1 秒语境）。"
+        "如果你具备音频多模态能力（如 Antigravity），**请务必逐条试听 `audio_clip` 对应的原声**，以原声实际说话内容和前后剧情为准做出裁决。"
+        if audio_clip_count > 0
+        else "本包未附带音频切片，请严格依据 `manifest.json` 中的前后中文语境、多路 ASR 候选、时长与幻觉特征做出保守裁决；无法确定的条目请标为 `needs_human` 或低把握。"
+    )
+    return f"""# VideoCaptioner 字幕 Agent 裁判任务说明
+
+你正在协助一位**不懂外语（例如不懂日语）**的用户核查字幕。本目录包含待裁判的 **{item_count}** 条疑难/异常字幕项。
+
+## 1. 请先阅读的文件
+- `manifest.json`：包含作品背景提示词（`custom_prompt`）、目标语言（`{target_language}`）及每条待核查项的上下文、双模型候选和音频路径。
+- {audio_rule}
+- `audio_start_ms` 和 `audio_end_ms` 标出需要裁决的完整时段，音频文件额外含首尾语境。`alert_spans` 保留各条原始告警的时间段。
+
+## 2. 可选裁决动作（`action`）
+每条必须对应 `manifest.json` 中的精确 `item_id`，`action` 只能取以下 6 个值之一：
+1. `keep`：当前原文与译文基本准确或差异可忽略，保持现状并标记已复核。
+2. `replace`：替换当前行原文或译文，至少填写 `new_original` 或 `new_translation` 之一。提供译文时使用目标语言「{target_language}」。
+3. `delete`：确认该行属于片尾套话、静音/BGM 幻觉、无意义复读或完全无人声，直接删除此行。
+4. `mark_ignored`：纯拟声词/叹词/背景杂声，应标为免译（成品字幕中自动隐去）。
+5. `insert_gap`：仅适用于 `source == "gap"` 的漏句候选；确认该空档有真实重要对白，必须提供 `new_original`（强烈建议同时提供 `new_translation`）。若空档实为幻觉或噪音，对 gap 项返回 `keep`（忽略该漏句）即可。
+6. `needs_human`：即使结合原声和上下文仍无法把握，留给用户手动确认。
+
+## 3. 置信度分级规则（重要！）
+VideoCaptioner 将根据你标注的 `confidence` 决定是否自动落表：
+- **`high`（高把握）**：**系统会自动写入正式字幕表**（用户支持一键撤销）。只有在证据充分（例如听清原声、明显幻觉/套话、或前后语境+多模型候选高度吻合）时才标 `high`。
+- **`medium` / `low`（中/低把握）**：**绝不自动改写正式字幕**，系统会把你的建议展示在右侧核查栏，由用户一键采纳或忽略。拿不准时宁可标 `medium` / `low` 或 `needs_human`，**严禁脑补或编造不存在的台词**。
+
+## 4. 输出文件要求
+仅当你确实听过本批次原声时，才把 `audio_listened` 设为 true。请将最终结果写成合法 UTF-8 JSON 保存到：
+`{decisions_path.name}`（完整路径：`{decisions_path}`）
+
+JSON 格式必须严格遵循：
+```json
+{{
+  "schema_version": {AGENT_PACK_SCHEMA_VERSION},
+  "batch_id": "{batch_id}",
+  "agent_name": "antigravity 或 codex 或 claude",
+  "audio_listened": false,
+  "decisions": [
+    {{
+      "item_id": "原样抄录 manifest.json 中的 item_id",
+      "action": "keep | replace | delete | mark_ignored | insert_gap | needs_human",
+      "new_original": "需要替换原文或补漏时填写，否则空字符串",
+      "new_translation": "需要提供{target_language}译文时填写，否则空字符串",
+      "confidence": "high | medium | low",
+      "reason": "用 1 句直白中文说明判断依据，方便不懂外语的用户一眼看懂"
+    }}
+  ]
+}}
+```
+"""
+
+
+def validate_agent_manifest_items(items: Any) -> None:
+    """Validate the exported fields consumed by both the model and the inspector before applying."""
+    if not isinstance(items, list):
+        raise ValueError("manifest.json 缺少核查条目列表。")
+    seen = set()
+    for item in items:
+        strings = (
+            "item_id",
+            "source",
+            "title",
+            "category",
+            "segment_id",
+            "gap_id",
+            "row_content_hash",
+            "gap_content_hash",
+            "current_original",
+            "current_translation",
+            "translation_note",
+        )
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in strings):
+            raise ValueError("manifest.json 的核查条目缺少有效标识或文本字段。")
+        iid = item["item_id"]
+        aliases = item.get("alert_ids")
+        if (
+            not iid
+            or iid in seen
+            or not isinstance(aliases, list)
+            or iid not in aliases
+            or not all(isinstance(alias, str) and alias for alias in aliases)
+        ):
+            raise ValueError("manifest.json 中的条目标识重复或告警标识无效。")
+        alert_keys = item.get("alert_keys", {})
+        if not isinstance(alert_keys, dict) or any(
+            alias not in aliases or not isinstance(key, str) or key.split("@", 1)[0] != alias
+            for alias, key in alert_keys.items()
+        ):
+            raise ValueError("manifest.json 中的告警版本标识无效。")
+        seen.add(iid)
+        if not all(type(item.get(k)) is int for k in ("row_index", "start_ms", "end_ms")):
+            raise ValueError("manifest.json 中的行号和证据时间必须为整数。")
+        if item["row_index"] >= 0:
+            if (
+                not item["segment_id"]
+                or not item["row_content_hash"]
+                or item["source"] == "gap"
+                or not all(type(item.get(k)) is int for k in ("row_start_ms", "row_end_ms"))
+            ):
+                raise ValueError("manifest.json 中的字幕行缺少身份、内容指纹或原时间段。")
+        elif (
+            item["row_index"] != -1
+            or item["source"] not in ("gap", "verifier")
+            or (item["source"] == "gap" and not (item["gap_id"] and item["gap_content_hash"]))
+        ):
+            raise ValueError("manifest.json 中的漏句或独立诊断条目无效。")
+
+
+def export_agent_review_pack(
+    model_data: dict,
+    all_items: Sequence[ReviewQueueItem],
+    *,
+    subtitle_path: Optional[str] = None,
+    media_path: Optional[str] = None,
+    pack_dir: Optional[Path] = None,
+    selected_rows: Sequence[int] = (),
+    multipass_cache: Optional[Dict[Tuple[int, int, str], MultiPassRowResult]] = None,
+    project_generation: int = 0,
+    session_id: str = "",
+    custom_prompt: str = "",
+    target_language: str = "简体中文",
+    slice_audio: bool = True,
+    boost_audio: bool = False,
+    cli_run: bool = False,
+    max_items: Optional[int] = None,
+    progress: Optional[Callable[[int, str], None]] = None,
+    extract_clip_fn: Callable = _extract_row_clip,
+) -> AgentReviewPackInfo:
+    """Export a self-contained Agent review pack (`manifest.json`, `PROMPT.md`, `clips/*.wav`)."""
+    check_cancelled()
+    items, skipped_protected = select_agent_review_items(
+        model_data,
+        all_items,
+        selected_rows=selected_rows,
+        multipass_cache=multipass_cache,
+        project_generation=project_generation,
+        max_items=max_items,
+    )
+    batch_id = uuid4().hex
+    project_id = agent_project_id(subtitle_path, media_path, session_id)
+    pack_root = Path(pack_dir) if pack_dir is not None else default_agent_pack_dir(subtitle_path)
+    target_dir = pack_root.resolve() / f"batch-{datetime.now():%Y%m%d-%H%M%S-%f}-{batch_id}"
+    clips_dir = target_dir / "clips"
+    clips_dir.mkdir(parents=True)
+    decisions_path = target_dir / "decisions.json"
+
+    has_media = bool(slice_audio and media_path and Path(media_path).is_file())
+    clip_count = 0
+    total = len(items)
+    for idx, item in enumerate(items, 1):
+        check_cancelled()
+        if progress:
+            pct = 5 + int(55 * idx / max(1, total))
+            progress(pct, f"正在打包第 {idx}/{total} 项核查素材…")
+        audio_start, audio_end = item.audio_span
+        if has_media and audio_end > audio_start:
+            clip_name = _safe_clip_filename(idx, item.item_id)
+            wav_path = clips_dir / clip_name
+            try:
+                metrics = extract_clip_fn(
+                    str(media_path),
+                    audio_start,
+                    audio_end,
+                    wav_path,
+                    pad_ms=AGENT_AUDIO_PADDING_MS,
+                    boost_audio=boost_audio,
+                )
+                if wav_path.is_file():
+                    clip_duration = (metrics or {}).get("clip_duration_ms")
+                    clip_start = max(0, audio_start - AGENT_AUDIO_PADDING_MS)
+                    if clip_duration is not None and clip_start + clip_duration + 1 < audio_end:
+                        raise ValueError("原声切片在核查时段结束前已到达媒体末尾。")
+                    item.audio_clip = f"clips/{clip_name}"
+                    item.audio_metrics = metrics or {}
+                    clip_count += 1
+            except Exception as exc:
+                item.audio_error = str(exc)[:160]
+                wav_path.unlink(missing_ok=True)
+                logger.warning("切分 Agent 音频片段失败 (%s): %s", item.item_id, exc)
+
+    manifest_path = target_dir / "manifest.json"
+    manifest_payload = {
+        "schema_version": AGENT_PACK_SCHEMA_VERSION,
+        "batch_id": batch_id,
+        "cli_run": cli_run,
+        "project_id": project_id,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "subtitle_path": str(subtitle_path or ""),
+        "media_path": str(media_path or ""),
+        "project_generation": int(project_generation),
+        "target_language": str(target_language or "简体中文"),
+        "custom_prompt": str(custom_prompt or "")[:2000],
+        "item_count": len(items),
+        "skipped_protected_count": skipped_protected,
+        "audio_clips_included": clip_count,
+        "items": [it.to_manifest_dict() for it in items],
+    }
+
+    prompt_path = target_dir / "PROMPT.md"
+    prompt_text = _build_prompt_markdown(
+        target_dir,
+        decisions_path,
+        target_language=target_language,
+        batch_id=batch_id,
+        item_count=len(items),
+        audio_clip_count=clip_count,
+    )
+    prompt_path.write_text(prompt_text, encoding="utf-8")
+
+    schema_path = target_dir / "decisions.schema.json"
+    schema_path.write_text(
+        json.dumps(AGENT_DECISIONS_JSON_SCHEMA, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    check_cancelled()
+    atomic_write_json(manifest_path, manifest_payload, keep_backup=False)
+
+    audio_hint = "并逐条试听 clips/*.wav 原声片段，" if clip_count > 0 else ""
+    clipboard_prompt = (
+        f'请审核字幕核查包 "{target_dir}"：先阅读 PROMPT.md 和 manifest.json，'
+        f'{audio_hint}按规则将最终裁决 JSON 写入 "{decisions_path}"。'
+    )
+    return AgentReviewPackInfo(
+        pack_dir=target_dir,
+        manifest_path=manifest_path,
+        prompt_path=prompt_path,
+        decisions_path=decisions_path,
+        item_count=len(items),
+        audio_clip_count=clip_count,
+        clipboard_prompt=clipboard_prompt,
+        batch_id=batch_id,
+        project_id=project_id,
+        target_language=manifest_payload["target_language"],
+        items=items,
+        skipped_protected_count=skipped_protected,
+    )
