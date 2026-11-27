@@ -79,6 +79,18 @@ class SettingInterface(ScrollArea):
             cfg.use_asr_cache,
             self.transcribeGroup,
         )
+        self.asrReviewModeCard = ComboBoxSettingCard(
+            cfg.asr_review_mode,
+            FIF.ROBOT,
+            self.tr("ASR 核查模式"),
+            self.tr("语音转录完成后的自动核查策略（智能核查为推荐默认，无需人工逐句确认）"),
+            texts=[
+                self.tr("快速模式"),
+                self.tr("智能核查（推荐）"),
+                self.tr("专业核查"),
+            ],
+            parent=self.transcribeGroup,
+        )
 
         # LLM配置卡片
         self.__createLLMServiceCards()
@@ -149,8 +161,8 @@ class SettingInterface(ScrollArea):
         )
         self.reviewBeforeSynthesisCard = SwitchSettingCard(
             FIF.ACCEPT,
-            self.tr("翻译后进入字幕核查"),
-            self.tr("字幕翻译完成后自动进入「4 字幕核查」复核修改，确认后再进入视频合成"),
+            self.tr("翻译后进入字幕审校"),
+            self.tr("字幕翻译完成后自动进入「5 字幕审校」复核修改，确认后再进入视频合成"),
             cfg.review_before_synthesis,
             self.subtitleGroup,
         )
@@ -524,6 +536,7 @@ class SettingInterface(ScrollArea):
 
         self.transcribeGroup.addSettingCard(self.transcribeModelCard)
         self.transcribeGroup.addSettingCard(self.useAsrCacheCard)
+        self.transcribeGroup.addSettingCard(self.asrReviewModeCard)
 
         self.llmGroup.addSettingCard(self.llmServiceCard)
         self.llmGroup.addSettingCard(self.openaiOfficialApiCard)

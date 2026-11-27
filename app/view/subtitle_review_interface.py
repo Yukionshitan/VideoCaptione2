@@ -251,8 +251,8 @@ class SubtitleReviewInterface(QWidget):
         self.main_layout.setSpacing(10)
 
         self.page_header = PageHeader(
-            self.tr("字幕核查"),
-            self.tr("结合中文译文、原声试听与双模型参考逐项核查 · 确认无误后合成视频"),
+            self.tr("字幕审校"),
+            self.tr("复核中文译文质量、专名一致性与 Agent 审校 · 确认无误后导出或合成视频"),
             self,
         )
         self._setup_header_actions()

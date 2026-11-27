@@ -549,14 +549,17 @@ class FiveStepWorkflowUITests(_IsolatedCase):
         home = HomeInterface()
         self._widgets.append(home)
 
-        self.assertEqual(home.stackedWidget.count(), 5)
+        self.assertEqual(home.stackedWidget.count(), 6)
         self.assertIs(home.stackedWidget.widget(0), home.task_creation_interface)
         self.assertIs(home.stackedWidget.widget(1), home.transcription_interface)
-        self.assertIs(home.stackedWidget.widget(2), home.subtitle_optimization_interface)
-        self.assertIs(home.stackedWidget.widget(3), home.subtitle_review_interface)
-        self.assertIs(home.stackedWidget.widget(4), home.video_synthesis_interface)
+        self.assertIs(home.stackedWidget.widget(2), home.asr_review_interface)
+        self.assertIs(home.stackedWidget.widget(3), home.subtitle_optimization_interface)
+        self.assertIs(home.stackedWidget.widget(4), home.subtitle_review_interface)
+        self.assertIs(home.stackedWidget.widget(5), home.video_synthesis_interface)
 
-        # Shared workspace & shared SubtitleTableModel between steps 3 and 4
+        # Shared workspace & shared SubtitleTableModel across steps 3, 4, and 5
+        self.assertIs(home.asr_review_interface.workspace, home.subtitle_optimization_interface.workspace)
+        self.assertIs(home.asr_review_interface.model, home.subtitle_optimization_interface.model)
         self.assertIs(home.subtitle_optimization_interface.workspace, home.subtitle_review_interface.workspace)
         self.assertIs(home.subtitle_optimization_interface.model, home.subtitle_review_interface.model)
 

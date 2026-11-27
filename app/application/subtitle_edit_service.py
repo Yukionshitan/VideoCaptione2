@@ -189,6 +189,41 @@ class SubtitleEditService:
             self.workspace.dirty = True
         return ok
 
+    def auto_fix_timing_anomalies(self) -> int:
+        """Deterministically repair unambiguous negative, inverted, or overlapping cue timings.
+
+        Strictly repairs only provable timeline geometry defects (never alters uncertain ASR text).
+        Returns the number of rows repaired.
+        """
+        if self.workspace.is_processing or self.model is None or self.model.rowCount() == 0:
+            return 0
+        keys = list(self.model._data.keys())
+        repaired = 0
+        for idx, key in enumerate(keys):
+            seg = self.model._data.get(key)
+            if not isinstance(seg, dict):
+                continue
+            start_ms = int(seg.get("start_time", 0))
+            end_ms = int(seg.get("end_time", start_ms))
+            new_start = max(0, start_ms)
+            new_end = end_ms
+            next_start: Optional[int] = None
+            if idx + 1 < len(keys):
+                nxt = self.model._data.get(keys[idx + 1])
+                if isinstance(nxt, dict):
+                    next_start = max(0, int(nxt.get("start_time", 0)))
+            if new_end <= new_start:
+                target_end = new_start + 500
+                if next_start is not None and next_start > new_start:
+                    target_end = min(target_end, next_start)
+                new_end = max(new_start + 1, target_end)
+            if next_start is not None and new_end > next_start and next_start > new_start:
+                new_end = next_start
+            if new_start != start_ms or new_end != end_ms:
+                if self.update_timing(idx, new_start, new_end):
+                    repaired += 1
+        return repaired
+
     def apply_retranscribed_rows(
         self,
         replacements: Sequence[dict],

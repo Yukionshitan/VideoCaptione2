@@ -2,11 +2,13 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import InfoBar, SegmentedWidget, SingleDirectionScrollArea
 
+from app.common.config import cfg
 from app.components.current_page_stack import CurrentPageStack
 from app.components.page_style import FONT_STYLE, PAGE_MARGINS, PAGE_SPACING
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory
+from app.view.asr_review_interface import ASRReviewInterface
 from app.view.subtitle_interface import SubtitleInterface
 from app.view.subtitle_review_interface import SubtitleReviewInterface
 from app.view.task_creation_interface import TaskCreationInterface
@@ -39,12 +41,16 @@ class HomeInterface(QWidget):
         self.stackedWidget.setAutoFillBackground(False)
         self.vBoxLayout = QVBoxLayout(self)
 
-        # 共享字幕工作区（让「3 字幕翻译」与「4 字幕核查」共享同一份数据与状态，消除切页冲突）
+        # 共享字幕工作区（让「3 ASR 核查」「4 字幕翻译」「5 字幕审校」共享单一状态源）
         self.subtitle_workspace = SubtitleWorkspace(model=SubtitleTableModel(""), parent=self)
 
-        # 添加子界面
+        # 添加 6 步子界面
         self.task_creation_interface = TaskCreationInterface(self)
         self.transcription_interface = TranscriptionInterface(self)
+        self.asr_review_interface = ASRReviewInterface(
+            self,
+            workspace=self.subtitle_workspace,
+        )
         self.subtitle_optimization_interface = SubtitleInterface(
             self,
             workspace=self.subtitle_workspace,
@@ -63,19 +69,22 @@ class HomeInterface(QWidget):
             self.transcription_interface, "TranscriptionInterface", self.tr("2  语音转录")
         )
         self.addSubInterface(
+            self.asr_review_interface, "ASRReviewInterface", self.tr("3  ASR 核查")
+        )
+        self.addSubInterface(
             self.subtitle_optimization_interface,
             "SubtitleInterface",
-            self.tr("3  字幕翻译"),
+            self.tr("4  字幕翻译"),
         )
         self.addSubInterface(
             self.subtitle_review_interface,
             "SubtitleReviewInterface",
-            self.tr("4  字幕核查"),
+            self.tr("5  字幕审校"),
         )
         self.addSubInterface(
             self.video_synthesis_interface,
             "VideoSynthesisInterface",
-            self.tr("5  视频合成"),
+            self.tr("6  视频合成"),
         )
 
         self.vBoxLayout.addWidget(self.pivot)
@@ -88,7 +97,8 @@ class HomeInterface(QWidget):
         self.pivot.setCurrentItem("TaskCreationInterface")
 
         self.task_creation_interface.finished.connect(self.switch_to_transcription)
-        self.transcription_interface.finished.connect(
+        self.transcription_interface.finished.connect(self.switch_to_asr_review)
+        self.asr_review_interface.proceed_to_translation.connect(
             self.switch_to_subtitle_optimization
         )
         self.subtitle_optimization_interface.review_requested.connect(
@@ -107,6 +117,7 @@ class HomeInterface(QWidget):
     def switch_to_transcription(self, file_path):
         pages = (
             self.transcription_interface,
+            self.asr_review_interface,
             self.subtitle_optimization_interface,
             self.subtitle_review_interface,
             self.video_synthesis_interface,
@@ -116,11 +127,28 @@ class HomeInterface(QWidget):
             return
         self._start_stage(self.transcription_interface, TaskFactory.create_transcribe_task, file_path)
 
+    def switch_to_asr_review(self, file_path, video_path):
+        """Enter `3 ASR 核查` after transcription; auto-advances in `fast`/`smart` modes, pauses in `pro`."""
+        pages = (
+            self.asr_review_interface,
+            self.subtitle_optimization_interface,
+            self.subtitle_review_interface,
+            self.video_synthesis_interface,
+        )
+        if any(page.is_processing for page in pages):
+            self._show_busy_message()
+            return
+        self.stackedWidget.setCurrentWidget(self.asr_review_interface)
+        self.pivot.setCurrentItem(self.asr_review_interface.objectName())
+        self.asr_review_interface.enter_from_transcription(
+            file_path, video_path, mode=cfg.asr_review_mode.value
+        )
+
     def switch_to_subtitle_optimization(self, file_path, video_path):
         self._start_stage(self.subtitle_optimization_interface, TaskFactory.create_subtitle_task, file_path, video_path)
 
     def switch_to_subtitle_review(self, video_path, subtitle_path):
-        """Transition seamlessly from `3 字幕翻译` into `4 字幕核查` with shared live state."""
+        """Transition seamlessly from `4 字幕翻译` into `5 字幕审校` with shared live state."""
         self.subtitle_workspace.pending_synthesis = (video_path, subtitle_path)
         self.open_subtitle_review()
 
@@ -179,20 +207,24 @@ class HomeInterface(QWidget):
         )
 
     def onCurrentIndexChanged(self, index):
-        # 切换页面时自动停止试听，避免跨页音频串播；进入核查页时同步刷新核查状态
+        # 切换页面时自动停止试听，避免跨页音频串播；进入核查/审校页时同步刷新状态
+        self.asr_review_interface.stop_audition()
         self.subtitle_optimization_interface.stop_audition()
         self.subtitle_review_interface.stop_audition()
         widget = self.stackedWidget.widget(index)
         if widget:
             self.page_scroll.verticalScrollBar().setValue(0)
             self.pivot.setCurrentItem(widget.objectName())
-            if widget is self.subtitle_review_interface:
+            if widget is self.asr_review_interface:
+                self.asr_review_interface.on_activated()
+            elif widget is self.subtitle_review_interface:
                 self.subtitle_review_interface.on_activated()
 
     def closeEvent(self, event):
         # 关闭事件，关闭所有子界面
         self.task_creation_interface.close()
         self.transcription_interface.close()
+        self.asr_review_interface.close()
         self.subtitle_optimization_interface.close()
         self.subtitle_review_interface.close()
         self.video_synthesis_interface.close()

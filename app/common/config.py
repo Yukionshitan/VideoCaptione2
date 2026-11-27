@@ -298,6 +298,12 @@ class Config(QConfig):
     review_before_synthesis = ConfigItem(
         "Subtitle", "ReviewBeforeSynthesis", True, BoolValidator()
     )
+    asr_review_mode = OptionsConfigItem(
+        "Subtitle",
+        "ASRReviewMode",
+        "smart",
+        OptionsValidator(["fast", "smart", "pro"]),
+    )
     export_all_layouts = ConfigItem(
         "Subtitle", "ExportAllLayouts", False, BoolValidator()
     )
