@@ -56,8 +56,9 @@ from qfluentwidgets import (
 
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
-from app.components.audio_segment_player import AudioSegmentPlayer
+from app.components.audition_controller import AuditionController
 from app.components.gap_review_dialog import GapReviewThread
+from app.components.review_dialog_coordinator import ReviewDialogCoordinator
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -223,7 +224,13 @@ class SubtitleReviewInterface(QWidget):
         self._operation_generation = -1
         self._compare_worker: Optional[CompareCandidatesThread] = None
         self._loaded_verifier_path: Optional[str] = None
-        self._audio_player = AudioSegmentPlayer(self, prefix="caption-review-audition-")
+        self.audition_controller = AuditionController(
+            self.workspace, self, prefix="caption-review-audition-"
+        )
+        self._audio_player = self.audition_controller.player
+        self.dialog_coordinator = ReviewDialogCoordinator(
+            self, self.workspace, self.audition_controller
+        )
 
         self._init_ui()
         self._setup_signals()
@@ -904,8 +911,9 @@ class SubtitleReviewInterface(QWidget):
         cfg.soft_subtitle.valueChanged.connect(self._refresh_confirm_action_text)
         cfg.need_video.valueChanged.connect(self._refresh_confirm_action_text)
 
-        self._audio_player.state_changed.connect(self._on_audition_state_changed)
-        self._audio_player.playback_error.connect(self._on_audition_error)
+        self.audition_controller.state_changed.connect(self._on_audition_state_changed)
+        self.audition_controller.playback_error.connect(self._on_audition_error)
+        self.audition_controller.missing_audio.connect(self._show_missing_audio)
 
         self._audition_shortcut = QShortcut(QKeySequence("Alt+P"), self)
         self._audition_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
@@ -1835,18 +1843,12 @@ class SubtitleReviewInterface(QWidget):
             return
         if self.workspace.shadow_report is None:
             self.refresh_shadow_diagnostics(notify_if_missing=True)
-        report = self.workspace.shadow_report
-        if report is None:
+        if self.workspace.shadow_report is None:
             return
-        from app.components.shadow_verifier_dialog import ShadowVerifierDialog
-
-        self.stop_audition()
-        dialog = ShadowVerifierDialog(report, media_path=self._resolve_audition_media(), parent=self)
-        dialog.locate_requested.connect(self.locate_subtitle_at)
-        try:
-            dialog.exec_()
-        finally:
-            dialog.deleteLater()
+        self.dialog_coordinator.open_shadow_verifier_dialog(
+            on_locate=self.locate_subtitle_at,
+            refresh_if_missing=False,
+        )
 
     # ------------------------------------------------------------------ Row operations
 
@@ -2644,75 +2646,13 @@ class SubtitleReviewInterface(QWidget):
             else:
                 cur = self._current_row()
                 rows = [cur] if cur >= 0 else []
-        rows = sorted(set(r for r in (rows or ()) if 0 <= r < self.model.rowCount()))
-        if not rows:
-            InfoBar.warning(self.tr("重听识别"), self.tr("请先选中需要重听的字幕行"), duration=2500, parent=self)
-            return
-        media = self._resolve_audition_media()
-        if not media:
-            self._show_missing_audio()
-            InfoBar.warning(
-                self.tr("找不到原音视频"),
-                self.tr("请先右键字幕行选择「关联原音视频」后再使用重听功能"),
-                duration=4000,
-                parent=self,
-            )
-            return
-        from app.components.row_retranscribe_dialog import RowRetranscribeDialog
-
-        self.stop_audition()
-        source_path = self.workspace.subtitle_path
-        write_guards = self.workspace.capture_write_guards(rows)
-        snapshot = deepcopy(self.model._data)
-        rows_payload = []
-        for r in rows:
-            key = str(r + 1)
-            seg = snapshot.get(key)
-            if seg:
-                rows_payload.append((r, key, int(seg["start_time"]), int(seg["end_time"]), str(seg.get("original_subtitle") or "")))
-        if not rows_payload:
-            return
-        config = TaskFactory.create_transcribe_task(media).transcribe_config
-        sub_cfg = TaskFactory.create_subtitle_task(file_path=source_path or "subtitle.srt").subtitle_config
-        dialog = RowRetranscribeDialog(
-            media,
-            rows_payload,
-            config,
-            self,
-            subtitle_rows=snapshot,
-            subtitle_config=sub_cfg,
-            custom_prompt=self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
+        outcome = self.dialog_coordinator.open_row_retranscribe_dialog(
+            rows or (),
             multipass_mode=multipass_mode,
             auto_chinese_gloss=auto_chinese_gloss,
         )
-        replacements = []
-        should_retranslate = False
-        try:
-            if dialog.exec_():
-                replacements = dialog.selected_replacements()
-                should_retranslate = bool(getattr(dialog, "retranslate_after_accept", False))
-        finally:
-            dialog.deleteLater()
-
-        if not replacements:
-            return
-        if self.is_processing or self.workspace.subtitle_path != source_path:
-            InfoBar.warning(self.tr("重听识别"), self.tr("字幕已发生变化，请重新重听"), duration=3000, parent=self)
-            return
-        target_rows = self._apply_retranscribed_rows(replacements, write_guards=write_guards)
-        if not target_rows:
-            InfoBar.warning(self.tr("重听识别"), self.tr("目标字幕行已被修改或删除，已安全放弃过期写回"), duration=3000, parent=self)
-            return
-        if should_retranslate:
-            self.retranslate_selected_rows(target_rows)
-        else:
-            InfoBar.success(
-                self.tr("已更新重听原文"),
-                self.tr(f"已替换 {len(target_rows)} 行原声识别文本，可按 Ctrl+R 重新翻译"),
-                duration=3000,
-                position=InfoBarPosition.BOTTOM,
-                parent=self,
-            )
+        if outcome.should_retranslate and outcome.applied_rows:
+            self.retranslate_selected_rows(outcome.applied_rows)
 
     def _apply_retranscribed_rows(self, replacements: List[dict], *, write_guards=None) -> List[int]:
         return self.edit_service.apply_retranscribed_rows(replacements, write_guards=write_guards)
@@ -2755,48 +2695,28 @@ class SubtitleReviewInterface(QWidget):
     # ------------------------------------------------------------------ Audio & Shortcuts
 
     def _resolve_audition_media(self) -> Optional[str]:
-        return self.project_service.resolve_media_path()
+        return self.audition_controller.resolve_media()
 
     def _link_audition_media(self) -> None:
-        if self.is_processing or not self.workspace.subtitle_path:
-            return
-        extensions = " ".join("*" + ext for ext in sorted(MEDIA_SUFFIXES))
-        media, _ = QFileDialog.getOpenFileName(
-            self,
-            self.tr("关联原音视频"),
-            str(Path(self.workspace.subtitle_path).parent),
-            self.tr("音视频文件") + f" ({extensions})",
-        )
-        if not media or not Path(media).is_file():
-            return
         self._commit_subtitle_editor()
-        self.stop_audition()
-        try:
-            self.project_service.link_media(media)
-        except Exception as error:
-            InfoBar.error(self.tr("关联原音视频失败"), str(error), duration=8000, parent=self)
-            return
-        InfoBar.success(
-            self.tr("已关联原音视频"),
-            self.tr("点击「试听」播放当前行原声，或点击「重听」重新识别"),
-            duration=2500,
-            parent=self,
-        )
+        self.dialog_coordinator.link_media_interactive()
 
     def _show_missing_audio(self) -> None:
         self.shortcut_hint_label.setText(self.tr("找不到对应的原声，可右键字幕行选择「关联原音视频」"))
 
     def audition_span(self, start_ms: int, end_ms: int, *, row: int = -1) -> bool:
-        media = self._resolve_audition_media()
-        if not media:
-            self.stop_audition()
-            self._show_missing_audio()
-            return False
         pad_ms = 1500 if self.context_preview_checkbox.isChecked() else 300
         boost = self.boost_audio_checkbox.isChecked()
-        self._audition_row = row
-        signalBus.play_video_segment(start_ms, end_ms)
-        return bool(self._audio_player.play_segment(media, start_ms, end_ms, pad_ms=pad_ms, boost_audio=boost))
+        started = self.audition_controller.play_span(
+            start_ms,
+            end_ms,
+            row=row,
+            pad_ms=pad_ms,
+            boost_audio=boost,
+            prompt_if_missing=True,
+        )
+        self._audition_row = self.audition_controller.active_row
+        return started
 
     def _audition_selected_item(self) -> None:
         item = self._selected_item
@@ -2810,18 +2730,20 @@ class SubtitleReviewInterface(QWidget):
             self._commit_subtitle_editor()
         if row is None:
             row = self._current_row()
-        if row < 0 and self.model.rowCount() > 0:
-            row = 0
-        seg = self.model._data.get(str(row + 1)) if row >= 0 else None
-        if not seg:
-            return False
-        if toggle and self._audio_player.state != "idle" and self._audition_row == row:
-            self.stop_audition()
-            return False
-        return self.audition_span(int(seg["start_time"]), int(seg["end_time"]), row=row)
+        pad_ms = 1500 if self.context_preview_checkbox.isChecked() else 300
+        boost = self.boost_audio_checkbox.isChecked()
+        started = self.audition_controller.play_row(
+            row,
+            pad_ms=pad_ms,
+            boost_audio=boost,
+            toggle=toggle,
+            prompt_if_missing=True,
+        )
+        self._audition_row = self.audition_controller.active_row
+        return started
 
     def stop_audition(self) -> None:
-        self._audio_player.stop()
+        self.audition_controller.stop()
 
     def _on_audition_state_changed(self, state: str) -> None:
         active = state != "idle"

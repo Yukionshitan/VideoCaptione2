@@ -1,0 +1,299 @@
+# -*- coding: utf-8 -*-
+"""Coordinator for creating, executing, and wiring review-related dialogs.
+
+Responsibilities:
+- Construct and run `ShadowVerifierDialog`, `RowRetranscribeDialog`, `GapReviewDialog`,
+  `AgentReviewConfigDialog`, and the media-link file picker.
+- Hand accepted payloads back to `SubtitleEditService`, `ProjectService`, and `ReviewService`.
+
+Non-responsibilities:
+- Contains no verification heuristics, revision rules, or direct `model._data` mutations.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, List, Optional, Sequence
+
+from PyQt5.QtWidgets import QFileDialog, QWidget
+from qfluentwidgets import InfoBar, InfoBarPosition
+
+from app.common.config import cfg
+from app.components.audition_controller import AuditionController
+from app.core.bk_asr.asr_data import ASRData
+from app.core.bk_asr.gap_review import replace_gap_scan_records
+from app.core.subtitle_media import MEDIA_SUFFIXES
+from app.core.subtitle_workspace import SubtitleWorkspace
+from app.core.task_factory import TaskFactory
+
+
+@dataclass
+class RetranscribeDialogOutcome:
+    applied_rows: List[int] = field(default_factory=list)
+    should_retranslate: bool = False
+    stale_rejected: bool = False
+
+
+@dataclass
+class GapDialogOutcome:
+    inserted_rows: List[int] = field(default_factory=list)
+    should_translate: bool = False
+    stale_rejected: bool = False
+
+
+class ReviewDialogCoordinator:
+    """Thin UI dialog orchestrator shared across ASR Review, Translation, and Subtitle Review pages."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        workspace: SubtitleWorkspace,
+        audition: AuditionController,
+    ):
+        self.parent = parent
+        self.workspace = workspace
+        self.audition = audition
+
+    def open_shadow_verifier_dialog(
+        self,
+        *,
+        on_locate: Callable[..., object],
+        refresh_if_missing: bool = True,
+    ) -> bool:
+        """Open read-only `ShadowVerifierDialog` for the active project."""
+        if not self.workspace.subtitle_path:
+            InfoBar.warning(
+                self.parent.tr("异常核查"),
+                self.parent.tr("请先加载对应的字幕文件"),
+                parent=self.parent,
+            )
+            return False
+        report = self.workspace.shadow_report
+        if report is None or refresh_if_missing:
+            shadow = self.workspace.project_service.load_or_run_shadow_verifier()
+            if not shadow.has_reliable_evidence or shadow.report is None:
+                InfoBar.info(
+                    self.parent.tr("异常核查"),
+                    self.parent.tr("当前项目尚无可核对的词级 ASR 证据"),
+                    parent=self.parent,
+                )
+                return False
+            report = shadow.report
+
+        from app.components.shadow_verifier_dialog import ShadowVerifierDialog
+
+        self.audition.stop()
+        dialog = ShadowVerifierDialog(
+            report,
+            media_path=self.audition.resolve_media(),
+            parent=self.parent,
+        )
+        dialog.locate_requested.connect(on_locate)
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
+        return True
+
+    def open_row_retranscribe_dialog(
+        self,
+        rows: Sequence[int],
+        *,
+        multipass_mode: bool = False,
+        auto_chinese_gloss: bool = True,
+    ) -> RetranscribeDialogOutcome:
+        """Run `RowRetranscribeDialog` and apply accepted replacements via `SubtitleEditService`."""
+        model = self.workspace.model
+        if self.workspace.is_processing or model is None or not model._data:
+            return RetranscribeDialogOutcome()
+        valid_rows = sorted({int(r) for r in rows if 0 <= int(r) < model.rowCount()})
+        if not valid_rows:
+            InfoBar.warning(
+                self.parent.tr("重听识别"),
+                self.parent.tr("请先选中需要重听的字幕行"),
+                duration=2500,
+                parent=self.parent,
+            )
+            return RetranscribeDialogOutcome()
+        media = self.audition.resolve_media()
+        if not media:
+            self.audition.missing_audio.emit()
+            InfoBar.warning(
+                self.parent.tr("找不到原音视频"),
+                self.parent.tr("请先右键字幕行选择「关联原音视频」后再使用重听功能"),
+                duration=4000,
+                parent=self.parent,
+            )
+            return RetranscribeDialogOutcome()
+
+        from app.components.row_retranscribe_dialog import RowRetranscribeDialog
+
+        self.audition.stop()
+        source_path = self.workspace.subtitle_path
+        write_guards = self.workspace.capture_write_guards(valid_rows)
+        snapshot = deepcopy(model._data)
+        rows_payload = []
+        for r in valid_rows:
+            key = str(r + 1)
+            seg = snapshot.get(key)
+            if seg:
+                rows_payload.append(
+                    (r, key, int(seg["start_time"]), int(seg["end_time"]), str(seg.get("original_subtitle") or ""))
+                )
+        if not rows_payload:
+            return RetranscribeDialogOutcome()
+
+        config = TaskFactory.create_transcribe_task(media).transcribe_config
+        sub_cfg = TaskFactory.create_subtitle_task(file_path=source_path or "subtitle.srt").subtitle_config
+        dialog = RowRetranscribeDialog(
+            media,
+            rows_payload,
+            config,
+            self.parent,
+            subtitle_rows=snapshot,
+            subtitle_config=sub_cfg,
+            custom_prompt=self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
+            multipass_mode=multipass_mode,
+            auto_chinese_gloss=auto_chinese_gloss,
+        )
+        replacements: List[dict] = []
+        should_retranslate = False
+        try:
+            if dialog.exec_():
+                replacements = dialog.selected_replacements()
+                should_retranslate = bool(getattr(dialog, "retranslate_after_accept", False))
+        finally:
+            dialog.deleteLater()
+
+        if not replacements:
+            return RetranscribeDialogOutcome()
+        if self.workspace.is_processing or self.workspace.subtitle_path != source_path:
+            InfoBar.warning(
+                self.parent.tr("重听识别"),
+                self.parent.tr("字幕已发生变化，请重新重听"),
+                duration=3000,
+                parent=self.parent,
+            )
+            return RetranscribeDialogOutcome(stale_rejected=True)
+
+        applied_rows = self.workspace.edit_service.apply_retranscribed_rows(
+            replacements, write_guards=write_guards
+        )
+        if not applied_rows:
+            InfoBar.warning(
+                self.parent.tr("重听识别"),
+                self.parent.tr("目标字幕行已被修改或删除，已安全放弃过期写回"),
+                duration=3000,
+                parent=self.parent,
+            )
+            return RetranscribeDialogOutcome(stale_rejected=True)
+        if not should_retranslate:
+            InfoBar.success(
+                self.parent.tr("已更新重听原文"),
+                self.parent.tr(f"已替换 {len(applied_rows)} 行原声识别文本，可按 Ctrl+R 重新翻译"),
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+                parent=self.parent,
+            )
+        return RetranscribeDialogOutcome(
+            applied_rows=applied_rows,
+            should_retranslate=should_retranslate,
+        )
+
+    def open_gap_review_dialog(self) -> GapDialogOutcome:
+        """Run `GapReviewDialog` and commit accepted cues via `SubtitleEditService`."""
+        if not self.workspace.subtitle_path:
+            InfoBar.warning(
+                self.parent.tr("漏句复查"),
+                self.parent.tr("请先加载对应的字幕文件"),
+                parent=self.parent,
+            )
+            return GapDialogOutcome()
+        if self.workspace.is_processing or self.workspace.model is None:
+            return GapDialogOutcome()
+        media = self.audition.resolve_media()
+        if not media:
+            self.audition.missing_audio.emit()
+            return GapDialogOutcome()
+
+        from app.components.gap_review_dialog import GapReviewDialog
+
+        self.audition.stop()
+        source_path = self.workspace.subtitle_path
+        snapshot = deepcopy(self.workspace.model._data)
+        data = ASRData.from_json(snapshot)
+        config = TaskFactory.create_transcribe_task(media).transcribe_config
+        previous_records = self.workspace.gap_records
+        gap_revision = self.workspace.gap_review_revision
+        dialog = GapReviewDialog(
+            media, data.segments, config, self.parent, previous_records=previous_records
+        )
+        inserted_rows: List[int] = []
+        should_translate = False
+        try:
+            accepted = bool(dialog.exec_())
+            additions = dialog.selected_cues() if accepted else []
+            should_translate = accepted and getattr(dialog, "translate_after_accept", False) is True
+            records = dialog.gap_records()
+            if (
+                self.workspace.is_processing
+                or self.workspace.subtitle_path != source_path
+                or self.workspace.model._data != snapshot
+                or self.workspace.gap_review_revision != gap_revision
+            ):
+                InfoBar.warning(
+                    self.parent.tr("漏句复查"),
+                    self.parent.tr("字幕已更新，请重新复查"),
+                    parent=self.parent,
+                )
+                return GapDialogOutcome(stale_rejected=True)
+            if additions:
+                inserted_rows = self.workspace.edit_service.insert_gap_cues(
+                    additions, base_snapshot=snapshot
+                )
+            if records or dialog.scan_completed is True:
+                current = ASRData.from_json(self.workspace.model._data).segments
+                updated_records = replace_gap_scan_records(previous_records, records, current)
+                self.workspace.gap_records = updated_records
+                if updated_records != previous_records:
+                    self.workspace.dirty = True
+        except (OSError, ValueError) as error:
+            InfoBar.error(self.parent.tr("漏句记录保存失败"), str(error), parent=self.parent)
+            return GapDialogOutcome()
+        finally:
+            dialog.deleteLater()
+        return GapDialogOutcome(inserted_rows=inserted_rows, should_translate=should_translate)
+
+    def link_media_interactive(self) -> bool:
+        """Open file picker and link selected audio/video via `ProjectService`."""
+        if self.workspace.is_processing or not self.workspace.subtitle_path:
+            return False
+        extensions = " ".join("*" + ext for ext in sorted(MEDIA_SUFFIXES))
+        media, _ = QFileDialog.getOpenFileName(
+            self.parent,
+            self.parent.tr("关联原音视频"),
+            str(Path(self.workspace.subtitle_path).parent),
+            self.parent.tr("音视频文件") + f" ({extensions})",
+        )
+        if not media or not Path(media).is_file():
+            return False
+        self.audition.stop()
+        try:
+            self.workspace.project_service.link_media(media)
+        except Exception as error:
+            InfoBar.error(
+                self.parent.tr("关联原音视频失败"),
+                str(error),
+                duration=8000,
+                parent=self.parent,
+            )
+            return False
+        InfoBar.success(
+            self.parent.tr("已关联原音视频"),
+            self.parent.tr("点击「试听」播放当前行原声，或点击「重听」重新识别"),
+            duration=2500,
+            parent=self.parent,
+        )
+        return True
