@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "language": "en",
+  "phrases": ["Thank you for watching", "Thanks for watching", "Please subscribe to my channel"],
+  "patterns": ["(?:thankyou|thanks)forwatching", "(?:please)?subscribe(?:tomy|tothe)?channel"]
+}

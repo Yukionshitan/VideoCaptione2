@@ -1,0 +1,249 @@
+"""Qt background threads for subtitle review assistance and agent adjudication.
+
+Extracted from `app/core/subtitle_processor/` so core modules stay decoupled from
+`PyQt5` and `app.thread`.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from PyQt5.QtCore import pyqtSignal
+
+from app.core.entities import SubtitleConfig
+from app.core.subtitle_processor import agent_reviewer, review_assistant
+from app.core.utils.cancellation import check_cancelled
+from app.thread.cancellable_thread import CancellableThread, cancellable_run
+
+
+class AgentPackExportThread(CancellableThread):
+    """Background thread exporting an `agent_review_pack` (with FFmpeg audio slicing)."""
+
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(object)  # AgentReviewPackInfo
+    error = pyqtSignal(str)
+
+    def __init__(self, kwargs: Dict[str, Any]):
+        super().__init__()
+        self._kwargs = dict(kwargs)
+
+    @cancellable_run
+    def run(self):
+        try:
+            pack_info = agent_reviewer.export_agent_review_pack(
+                **self._kwargs,
+                progress=lambda pct, msg: self.progress.emit(pct, msg),
+            )
+            check_cancelled()
+            self.progress.emit(100, f"核查包已导出（共 {pack_info.item_count} 项）")
+            self.finished.emit(pack_info)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))
+
+
+class AgentCliReviewThread(CancellableThread):
+    """Background thread: export review pack -> invoke CLI agent -> parse `decisions.json`."""
+
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(object)  # Tuple[AgentReviewPackInfo, AgentDecisionBundle]
+    error = pyqtSignal(str)
+
+    def __init__(
+        self,
+        *,
+        backend: str,
+        custom_template: str,
+        export_kwargs: Dict[str, Any],
+        timeout: int = 600,
+    ):
+        super().__init__()
+        self.backend = backend
+        self.custom_template = custom_template
+        self.export_kwargs = dict(export_kwargs)
+        self.timeout = int(timeout)
+
+    @cancellable_run
+    def run(self):
+        try:
+            pack_info = agent_reviewer.export_agent_review_pack(
+                **self.export_kwargs,
+                cli_run=True,
+                progress=lambda pct, msg: self.progress.emit(min(55, pct), msg),
+            )
+            check_cancelled()
+            if pack_info.item_count == 0:
+                self.finished.emit(
+                    (pack_info, agent_reviewer.AgentDecisionBundle(batch_id=pack_info.batch_id))
+                )
+                return
+            bundle = agent_reviewer.run_agent_cli(
+                self.backend,
+                pack_info,
+                custom_template=self.custom_template,
+                timeout=self.timeout,
+                progress=lambda pct, msg: self.progress.emit(pct, msg),
+            )
+            check_cancelled()
+            agent_reviewer._publish_agent_cli_result(pack_info, bundle)
+            self.progress.emit(100, f"Agent 裁判完成，共返回 {len(bundle.decisions)} 条裁决")
+            self.finished.emit((pack_info, bundle))
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))
+
+
+class CompareCandidatesThread(CancellableThread):
+    """Background thread running read-only Chinese context comparison."""
+
+    ready = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, kwargs: Dict[str, Any]):
+        super().__init__()
+        self._kwargs = dict(kwargs)
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        super().stop()
+        self._stop_event.set()
+
+    @cancellable_run
+    def run(self):
+        try:
+            result = review_assistant.compare_candidates_in_chinese(
+                **self._kwargs, stop_event=self._stop_event
+            )
+            check_cancelled()
+            self.ready.emit(result)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))
+
+
+class MultiPassRetranscribeThread(CancellableThread):
+    """Run local multi-pass re-transcription + automatic read-only Chinese gloss in one background task."""
+
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(list)
+    error = pyqtSignal(str)
+
+    def __init__(
+        self,
+        media_path: str,
+        rows_payload: Sequence[Tuple[int, str, int, int, str]],
+        transcribe_config,
+        *,
+        subtitle_rows: Optional[dict] = None,
+        subtitle_config: Optional[SubtitleConfig] = None,
+        custom_prompt: str = "",
+        include_merged: bool = True,
+        include_wide: bool = True,
+        auto_chinese_gloss: bool = True,
+    ):
+        super().__init__()
+        self.media_path = media_path
+        self.rows_payload = list(rows_payload)
+        self.transcribe_config = transcribe_config
+        self.subtitle_rows = dict(subtitle_rows or {})
+        self.subtitle_config = subtitle_config
+        self.custom_prompt = str(custom_prompt or "")
+        self.include_merged = bool(include_merged)
+        self.include_wide = bool(include_wide)
+        self.auto_chinese_gloss = bool(auto_chinese_gloss)
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        super().stop()
+        self._stop_event.set()
+
+    def _context_for_rows(self, source_rows: Sequence[int], window: int = 2):
+        if not self.subtitle_rows or not source_rows:
+            return [], [], ""
+        keys = list(self.subtitle_rows.keys())
+        first_idx, last_idx = min(source_rows), max(source_rows)
+        before = [
+            (
+                self.subtitle_rows[keys[i]].get("original_subtitle") or "",
+                self.subtitle_rows[keys[i]].get("translated_subtitle") or "",
+            )
+            for i in range(max(0, first_idx - window), first_idx)
+            if 0 <= i < len(keys)
+        ]
+        after = [
+            (
+                self.subtitle_rows[keys[i]].get("original_subtitle") or "",
+                self.subtitle_rows[keys[i]].get("translated_subtitle") or "",
+            )
+            for i in range(last_idx + 1, min(len(keys), last_idx + 1 + window))
+            if 0 <= i < len(keys)
+        ]
+        cur_tr = " ".join(
+            (self.subtitle_rows[keys[i]].get("translated_subtitle") or "").strip()
+            for i in sorted(source_rows)
+            if 0 <= i < len(keys)
+        ).strip()
+        return before, after, cur_tr
+
+    @cancellable_run
+    def run(self):
+        from app.core.bk_asr.row_retranscriber import multipass_retranscribe_rows
+
+        try:
+            mp_results = multipass_retranscribe_rows(
+                self.media_path,
+                self.rows_payload,
+                self.transcribe_config,
+                progress=lambda pct, msg: self.progress.emit(min(85, int(pct * 0.85)), msg),
+                include_merged=self.include_merged,
+                include_wide=self.include_wide,
+            )
+            check_cancelled()
+            if self.auto_chinese_gloss and mp_results and self.subtitle_config is not None:
+                reqs = []
+                for idx, item in enumerate(mp_results):
+                    cand_texts = [c.text for c in item.candidates if c.text][:4]
+                    if not cand_texts:
+                        continue
+                    before, after, cur_tr = self._context_for_rows(
+                        item.source_rows or ([item.row_index] if item.row_index >= 0 else [])
+                    )
+                    reqs.append(
+                        {
+                            "id": str(idx),
+                            "before": before,
+                            "after": after,
+                            "current_text": item.current_text,
+                            "current_translation": cur_tr,
+                            "candidates": cand_texts,
+                        }
+                    )
+                if reqs:
+                    self.progress.emit(88, f"正在为 {len(reqs)} 项重听候选生成中文语境参考…")
+                    gloss_by_id = review_assistant.gloss_candidates_batch_in_chinese(
+                        reqs,
+                        subtitle_config=self.subtitle_config,
+                        custom_prompt=self.custom_prompt,
+                        stop_event=self._stop_event,
+                    )
+                    for idx, item in enumerate(mp_results):
+                        gmap = gloss_by_id.get(str(idx)) or {}
+                        for cand in item.candidates:
+                            entry = gmap.get(cand.text)
+                            if entry:
+                                cand.chinese_gloss = entry.get("chinese", "")
+                                fit = entry.get("fit", "")
+                                note = entry.get("note", "")
+                                fit_zh = {
+                                    "good": "契合剧情",
+                                    "possible": "可能",
+                                    "unlikely": "不太通顺/疑幻觉",
+                                }.get(fit, "")
+                                cand.fit_note = " · ".join(p for p in (fit_zh, note) if p)
+            check_cancelled()
+            self.progress.emit(100, f"多路重听完成（共 {len(mp_results)} 项）")
+            self.finished.emit(mp_results)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))

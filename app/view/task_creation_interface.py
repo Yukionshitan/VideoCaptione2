@@ -1,0 +1,1001 @@
+# -*- coding: utf-8 -*-
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.parse import urlparse
+
+from PyQt5.QtCore import QSize, QStandardPaths, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    Action,
+    BodyLabel,
+    CaptionLabel,
+    FluentIcon,
+    HyperlinkButton,
+    IconWidget,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    PrimaryPushButton,
+    ProgressBar,
+    RoundMenu,
+    SingleDirectionScrollArea,
+    TitleLabel,
+    TransparentDropDownPushButton,
+    TransparentPushButton,
+    TransparentToolButton,
+    setFont,
+)
+
+from app.common.config import cfg
+from app.common.signal_bus import signalBus
+from app.components.DonateDialog import DonateDialog
+from app.components.LanguageSettingDialog import LanguageSettingDialog
+from app.components.page_style import (
+    COMPACT_CONTROL_HEIGHT,
+    CONTROL_HEIGHT,
+    DesignTokens,
+    RADIUS_LG,
+    RADIUS_MD,
+    RADIUS_SM,
+    SurfaceCard,
+    VerticalSeparator,
+    _connect_theme_listener,
+    apply_page_font,
+    mono_font,
+    rgba_css,
+)
+from app.config import APPDATA_PATH, ASSETS_PATH, VERSION
+from app.core.entities import (
+    LLMServiceEnum,
+    SupportedAudioFormats,
+    SupportedVideoFormats,
+    TranscribeModelEnum,
+    TranslatorServiceEnum,
+)
+from app.core.utils.faster_whisper_runtime import PRESETS as FASTER_WHISPER_PRESETS
+from app.thread.video_download_thread import VideoDownloadThread
+from app.view.log_window import LogWindow
+
+LOGO_PATH = ASSETS_PATH / "logo.png"
+RECENT_TASKS_PATH = APPDATA_PATH / "recent_tasks.json"
+MAX_RECENT_TASKS = 5
+
+
+def _load_recent_tasks(path: Path | None = None) -> list[dict]:
+    store_path = path or RECENT_TASKS_PATH
+    try:
+        if not store_path.is_file():
+            return []
+        data = json.loads(store_path.read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            return []
+        cleaned = []
+        seen = set()
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            target = str(entry.get("path", "")).strip()
+            if not target or target in seen:
+                continue
+            seen.add(target)
+            cleaned.append(
+                {
+                    "path": target,
+                    "name": str(entry.get("name") or Path(target).name or target),
+                    "kind": str(entry.get("kind") or "video"),
+                    "timestamp": str(entry.get("timestamp") or ""),
+                }
+            )
+            if len(cleaned) >= MAX_RECENT_TASKS:
+                break
+        return cleaned
+    except (OSError, ValueError):
+        return []
+
+
+def _save_recent_tasks(entries: list[dict], path: Path | None = None) -> None:
+    store_path = path or RECENT_TASKS_PATH
+    try:
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        store_path.write_text(
+            json.dumps(entries[:MAX_RECENT_TASKS], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _current_llm_model_label(service: LLMServiceEnum) -> str:
+    mapping = {
+        LLMServiceEnum.OPENAI: cfg.openai_model.value,
+        LLMServiceEnum.SILICON_CLOUD: cfg.silicon_cloud_model.value,
+        LLMServiceEnum.DEEPSEEK: cfg.deepseek_model.value,
+        LLMServiceEnum.OLLAMA: cfg.ollama_model.value,
+        LLMServiceEnum.LM_STUDIO: cfg.lm_studio_model.value,
+        LLMServiceEnum.GEMINI: cfg.gemini_model.value,
+        LLMServiceEnum.CHATGLM: cfg.chatglm_model.value,
+        LLMServiceEnum.PUBLIC: cfg.public_model.value,
+    }
+    return str(mapping.get(service, "")).strip()
+
+
+class DropZoneCard(QFrame):
+    """Card-style large drag-and-drop hero with dashed border and active drag feedback."""
+
+    browse_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._drag_active = False
+        self._hovered = False
+        self.setObjectName("HomeDropZoneCard")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self._apply_style()
+        _connect_theme_listener(self, self._apply_style)
+
+    def set_drag_active(self, active: bool):
+        if self._drag_active != active:
+            self._drag_active = active
+            self._apply_style()
+
+    def _apply_style(self):
+        if self._drag_active:
+            bg = DesignTokens.accent_soft_bg()
+            border_color = DesignTokens.accent()
+            border_style = "solid"
+        elif self._hovered:
+            bg = DesignTokens.surface_hover()
+            border_color = DesignTokens.accent_soft_border()
+            border_style = "dashed"
+        else:
+            bg = DesignTokens.surface_card()
+            border_color = DesignTokens.border_strong()
+            border_style = "dashed"
+        self.setStyleSheet(
+            f"#HomeDropZoneCard {{"
+            f"  background-color: {rgba_css(bg)};"
+            f"  border: 1.5px {border_style} {rgba_css(border_color)};"
+            f"  border-radius: {RADIUS_LG}px;"
+            f"}}"
+        )
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._apply_style()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._apply_style()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if not isinstance(child, (LineEdit, PrimaryPushButton, TransparentPushButton)):
+                self.browse_requested.emit()
+        super().mouseReleaseEvent(event)
+
+
+class _RecentScrollArea(SingleDirectionScrollArea):
+    """Fluent scroll area that expands to full content height when space allows, yet shrinks cleanly."""
+
+    def __init__(self, parent=None):
+        super().__init__(orient=Qt.Vertical, parent=parent)
+        self._preferred_height = 0
+
+    def set_preferred_height(self, height: int):
+        self._preferred_height = max(0, int(height))
+        self.setMaximumHeight(self._preferred_height)
+        self.updateGeometry()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QSize(hint.width(), self._preferred_height)
+
+    def minimumSizeHint(self):
+        return QSize(0, 0)
+
+
+class RecentTaskRow(QFrame):
+    """Single compact clickable row in the recent tasks list."""
+
+    selected = pyqtSignal(str)
+    run_requested = pyqtSignal(str)
+    removed = pyqtSignal(str)
+
+    def __init__(self, entry: dict, parent=None):
+        super().__init__(parent)
+        self.entry = entry
+        self.target_path = entry["path"]
+        self._is_url = entry.get("kind") == "url"
+        self._exists = self._is_url or os.path.isfile(self.target_path)
+
+        self.setObjectName("RecentTaskRow")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedHeight(36)
+        self.setCursor(Qt.PointingHandCursor)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 8, 4)
+        layout.setSpacing(10)
+
+        icon_kind = (
+            FluentIcon.LINK if self._is_url
+            else (FluentIcon.MUSIC if entry.get("kind") == "audio" else FluentIcon.VIDEO)
+        )
+        self.icon_widget = IconWidget(icon_kind, self)
+        self.icon_widget.setFixedSize(16, 16)
+        layout.addWidget(self.icon_widget)
+
+        self.name_label = BodyLabel(entry.get("name") or Path(self.target_path).name, self)
+        setFont(self.name_label, 12, QFont.Medium)
+        self.name_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.name_label.setToolTip(self.target_path)
+        layout.addWidget(self.name_label, 2)
+
+        subtitle = (
+            "在线链接" if self._is_url
+            else (str(Path(self.target_path).parent) if self._exists else "文件已移动或不存在")
+        )
+        self.meta_label = CaptionLabel(subtitle, self)
+        self.meta_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.meta_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.meta_label.setToolTip(self.target_path)
+        layout.addWidget(self.meta_label, 2)
+
+        self.run_btn = TransparentToolButton(FluentIcon.PLAY, self)
+        self.run_btn.setFixedSize(26, 26)
+        self.run_btn.setIconSize(QSize(12, 12))
+        self.run_btn.setToolTip("直接开始处理")
+        self.run_btn.setEnabled(self._exists)
+        self.run_btn.clicked.connect(lambda: self.run_requested.emit(self.target_path))
+        layout.addWidget(self.run_btn)
+
+        self.remove_btn = TransparentToolButton(FluentIcon.CLOSE, self)
+        self.remove_btn.setFixedSize(24, 24)
+        self.remove_btn.setIconSize(QSize(10, 10))
+        self.remove_btn.setToolTip("从最近记录中移除")
+        self.remove_btn.clicked.connect(lambda: self.removed.emit(self.target_path))
+        layout.addWidget(self.remove_btn)
+
+        self._apply_style()
+        _connect_theme_listener(self, self._apply_style)
+
+    def _apply_style(self):
+        hover = rgba_css(DesignTokens.surface_hover())
+        name_col = rgba_css(DesignTokens.text_primary() if self._exists else DesignTokens.text_muted())
+        meta_col = rgba_css(DesignTokens.text_muted())
+        self.setStyleSheet(
+            f"#RecentTaskRow {{ background-color: transparent; border-radius: {RADIUS_SM}px; }}"
+            f"#RecentTaskRow:hover {{ background-color: {hover}; }}"
+        )
+        self.name_label.setStyleSheet(f"color: {name_col};")
+        self.meta_label.setStyleSheet(f"color: {meta_col}; font-size: 11px;")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if child not in (self.run_btn, self.remove_btn):
+                self.selected.emit(self.target_path)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and self._exists:
+            self.run_requested.emit(self.target_path)
+        super().mouseDoubleClickEvent(event)
+
+
+class TaskCreationInterface(QWidget):
+    """任务创建首页：卡片式大拖拽区 + 场景预设快速切换条 + 最近打开记录。"""
+
+    finished = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.task = None
+        self.log_window = None
+        self._recent_entries: list[dict] = []
+
+        self.setObjectName("TaskCreationInterface")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAcceptDrops(True)
+
+        self.setup_ui()
+        self.setup_values()
+        self.setup_signals()
+        self._refresh_preset_bar()
+        self._reload_recent_tasks()
+        apply_page_font(self)
+
+    def setup_ui(self):
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setObjectName("main_layout")
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(10)
+
+        # Centered editorial column so wide monitors feel composed and narrow windows fit cleanly
+        center_row = QHBoxLayout()
+        center_row.setContentsMargins(0, 0, 0, 0)
+        center_row.addStretch(1)
+
+        self.center_container = QWidget(self)
+        self.center_container.setMaximumWidth(820)
+        self.center_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.center_layout = QVBoxLayout(self.center_container)
+        self.center_layout.setContentsMargins(0, 4, 0, 0)
+        self.center_layout.setSpacing(12)
+
+        self._setup_dropzone_card()
+        self._setup_preset_quick_bar()
+        self._setup_recent_section()
+
+        center_row.addWidget(self.center_container, 10)
+        center_row.addStretch(1)
+
+        self.main_layout.addStretch(1)
+        self.main_layout.addLayout(center_row)
+        self.main_layout.addStretch(2)
+        self.setup_info_label()
+
+    def _setup_dropzone_card(self):
+        self.drop_card = DropZoneCard(self.center_container)
+        self.drop_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        card_layout = QVBoxLayout(self.drop_card)
+        card_layout.setContentsMargins(24, 20, 24, 18)
+        card_layout.setSpacing(12)
+
+        # Compact brand + hero copy
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(16)
+        hero_row.addStretch(1)
+
+        self.logo_label = QLabel(self.drop_card)
+        self.logo_pixmap = QPixmap(str(LOGO_PATH)).scaled(
+            48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+        self.logo_label.setPixmap(self.logo_pixmap)
+        self.logo_label.setAlignment(Qt.AlignCenter)
+        self.logo_label.setFixedSize(52, 52)
+        hero_row.addWidget(self.logo_label, 0, Qt.AlignVCenter)
+
+        hero_text = QVBoxLayout()
+        hero_text.setSpacing(5)
+        self.hero_title = TitleLabel(self.tr("添加视频或音频"), self.drop_card)
+        setFont(self.hero_title, 20, QFont.DemiBold)
+        self.hero_description = CaptionLabel(
+            self.tr("拖拽本地媒体文件到此处，点击浏览，或直接粘贴在线视频链接"),
+            self.drop_card,
+        )
+        self.formats_caption = CaptionLabel("MP4 · MKV · MOV · AVI · MP3 · WAV · FLAC", self.drop_card)
+        self.formats_caption.setFont(mono_font(11))
+        hero_text.addWidget(self.hero_title)
+        hero_text.addWidget(self.hero_description)
+        hero_text.addWidget(self.formats_caption)
+        hero_row.addLayout(hero_text)
+        hero_row.addStretch(1)
+        card_layout.addLayout(hero_row)
+
+        # Search / input bar + THE single solid Primary button on this screen
+        self.search_layout = QHBoxLayout()
+        self.search_layout.setContentsMargins(0, 4, 0, 0)
+        self.search_layout.setSpacing(10)
+        self.search_input = LineEdit(self.drop_card)
+        self.search_input.setPlaceholderText(self.tr("选择媒体文件，或输入视频链接"))
+        self.search_input.setFixedHeight(38)
+        self.search_input.setClearButtonEnabled(True)
+        self.start_button = PrimaryPushButton(
+            self.tr("选择文件"), self.drop_card, icon=FluentIcon.FOLDER
+        )
+        self.start_button.setFixedHeight(38)
+        self.start_button.setMinimumWidth(116)
+        self.search_layout.addWidget(self.search_input, 1)
+        self.search_layout.addWidget(self.start_button)
+        card_layout.addLayout(self.search_layout)
+
+        # Inline download progress (hidden when idle)
+        self.status_layout = QVBoxLayout()
+        self.status_layout.setContentsMargins(0, 0, 0, 0)
+        self.status_layout.setSpacing(4)
+        self.status_label = CaptionLabel(self.tr("准备就绪"), self.drop_card)
+        self.status_label.setAlignment(Qt.AlignCenter)
+        self.progress_bar = ProgressBar(self.drop_card)
+        self.progress_bar.setFixedWidth(320)
+        self.status_label.hide()
+        self.progress_bar.hide()
+        self.status_layout.addWidget(self.status_label, 0, Qt.AlignCenter)
+        self.status_layout.addWidget(self.progress_bar, 0, Qt.AlignCenter)
+        card_layout.addLayout(self.status_layout)
+
+        self.center_layout.addWidget(self.drop_card)
+
+    def _setup_preset_quick_bar(self):
+        """Scenario preset quick-switch bar exposing live ASR preset & LLM service."""
+        self.preset_bar = SurfaceCard(self.center_container, subtle=True, radius=RADIUS_MD)
+        self.preset_bar.setFixedHeight(46)
+        bar_layout = QHBoxLayout(self.preset_bar)
+        bar_layout.setContentsMargins(12, 6, 8, 6)
+        bar_layout.setSpacing(6)
+
+        self.preset_bar_caption = CaptionLabel(self.tr("当前预设"), self.preset_bar)
+        bar_layout.addWidget(self.preset_bar_caption)
+
+        self.asr_preset_button = TransparentDropDownPushButton(
+            self.tr("ASR 预设"), self.preset_bar, FluentIcon.MICROPHONE
+        )
+        self.asr_preset_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.asr_preset_button, 12)
+        self.asr_preset_button.setToolTip(self.tr("点击快捷切换语音识别引擎或 FasterWhisper 场景预设"))
+        bar_layout.addWidget(self.asr_preset_button)
+
+        bar_layout.addWidget(VerticalSeparator(self.preset_bar, 16))
+
+        self.llm_service_button = TransparentDropDownPushButton(
+            self.tr("LLM 服务"), self.preset_bar, FluentIcon.ROBOT
+        )
+        self.llm_service_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.llm_service_button, 12)
+        self.llm_service_button.setToolTip(self.tr("点击快捷切换大语言模型服务"))
+        bar_layout.addWidget(self.llm_service_button)
+
+        bar_layout.addWidget(VerticalSeparator(self.preset_bar, 16))
+
+        self.translate_quick_button = TransparentDropDownPushButton(
+            self.tr("翻译"), self.preset_bar, FluentIcon.LANGUAGE
+        )
+        self.translate_quick_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.translate_quick_button, 12)
+        self.translate_quick_button.setToolTip(self.tr("点击切换字幕翻译开关或翻译服务"))
+        bar_layout.addWidget(self.translate_quick_button)
+
+        bar_layout.addStretch(1)
+
+        self.open_settings_button = TransparentToolButton(FluentIcon.SETTING, self.preset_bar)
+        self.open_settings_button.setFixedSize(COMPACT_CONTROL_HEIGHT, COMPACT_CONTROL_HEIGHT)
+        self.open_settings_button.setToolTip(self.tr("打开详细设置"))
+        self.open_settings_button.clicked.connect(self._open_settings_page)
+        bar_layout.addWidget(self.open_settings_button)
+
+        self.center_layout.addWidget(self.preset_bar)
+
+    def _setup_recent_section(self):
+        """Compact recent files section; hidden when empty and shrinks cleanly in short windows."""
+        self.recent_section = QWidget(self.center_container)
+        self.recent_section.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        sec_layout = QVBoxLayout(self.recent_section)
+        sec_layout.setContentsMargins(0, 2, 0, 0)
+        sec_layout.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(4, 0, 4, 0)
+        self.recent_title = CaptionLabel(self.tr("最近打开"), self.recent_section)
+        setFont(self.recent_title, 12, QFont.DemiBold)
+        self.clear_recent_button = TransparentPushButton(
+            FluentIcon.DELETE, self.tr("清空"), self.recent_section
+        )
+        self.clear_recent_button.setFixedHeight(24)
+        setFont(self.clear_recent_button, 11)
+        self.clear_recent_button.clicked.connect(self.clear_recent_tasks)
+        header.addWidget(self.recent_title)
+        header.addStretch(1)
+        header.addWidget(self.clear_recent_button)
+        sec_layout.addLayout(header)
+
+        self.recent_card = SurfaceCard(self.recent_section, subtle=True, radius=RADIUS_MD)
+        recent_card_layout = QVBoxLayout(self.recent_card)
+        recent_card_layout.setContentsMargins(6, 6, 6, 6)
+        recent_card_layout.setSpacing(0)
+
+        # Fluent scroll area with minimumHeight=0 lets short 450px windows stay free of outer scrollbars
+        self.recent_scroll = _RecentScrollArea(self.recent_card)
+        self.recent_scroll.setWidgetResizable(True)
+        self.recent_scroll.setFrameShape(QFrame.NoFrame)
+        self.recent_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.recent_scroll.setMinimumHeight(0)
+        self.recent_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.recent_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.recent_scroll.viewport().setStyleSheet("background: transparent;")
+
+        self.recent_list_widget = QWidget(self.recent_scroll)
+        self.recent_list_widget.setStyleSheet("background: transparent;")
+        self.recent_list_layout = QVBoxLayout(self.recent_list_widget)
+        self.recent_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.recent_list_layout.setSpacing(2)
+        self.recent_scroll.setWidget(self.recent_list_widget)
+
+        recent_card_layout.addWidget(self.recent_scroll)
+        sec_layout.addWidget(self.recent_card)
+
+        self.recent_section.hide()
+        self.center_layout.addWidget(self.recent_section)
+
+    def setup_info_label(self):
+        bottom_container = QWidget(self)
+        bottom_container.setFixedHeight(28)
+        bottom_layout = QHBoxLayout(bottom_container)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(6)
+
+        self.log_button = HyperlinkButton(url="", text=self.tr("查看日志"), parent=bottom_container)
+        self.log_button.setFixedHeight(26)
+        setFont(self.log_button, 12)
+
+        self.donate_button = HyperlinkButton(url="", text=self.tr("捐助"), parent=bottom_container)
+        self.donate_button.setFixedHeight(26)
+        setFont(self.donate_button, 12)
+
+        self.info_label = CaptionLabel(
+            self.tr(f"© VideoCaptioner {VERSION} · By Weifeng"), bottom_container
+        )
+        self.info_label.setAlignment(Qt.AlignCenter)
+
+        bottom_layout.addStretch(1)
+        bottom_layout.addWidget(self.info_label)
+        bottom_layout.addWidget(self.log_button)
+        bottom_layout.addWidget(self.donate_button)
+        bottom_layout.addStretch(1)
+
+        self.main_layout.addWidget(bottom_container)
+        self._apply_theme_style()
+        _connect_theme_listener(self, self._apply_theme_style)
+
+    def _apply_theme_style(self):
+        muted = rgba_css(DesignTokens.text_muted())
+        secondary = rgba_css(DesignTokens.text_secondary())
+        self.hero_description.setStyleSheet(f"color: {secondary}; font-size: 12px;")
+        self.formats_caption.setStyleSheet(f"color: {muted};")
+        self.preset_bar_caption.setStyleSheet(f"color: {muted}; font-size: 11px;")
+        self.recent_title.setStyleSheet(f"color: {muted};")
+        self.info_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
+
+    def setup_signals(self):
+        self.drop_card.browse_requested.connect(self._browse_media_file)
+        self.start_button.clicked.connect(self.on_start_clicked)
+        self.search_input.textChanged.connect(self.on_search_input_changed)
+        self.log_button.clicked.connect(self.show_log_window)
+        self.donate_button.clicked.connect(self.show_donate_dialog)
+
+        self._cfg_listeners = [
+            cfg.transcribe_model,
+            cfg.faster_whisper_preset,
+            cfg.faster_whisper_model,
+            cfg.llm_service,
+            cfg.translator_service,
+            cfg.need_translate,
+            cfg.target_language,
+            cfg.custom_prompt_text,
+            cfg.openai_model,
+            cfg.deepseek_model,
+            cfg.gemini_model,
+            cfg.silicon_cloud_model,
+            cfg.ollama_model,
+            cfg.lm_studio_model,
+            cfg.chatglm_model,
+        ]
+        for item in self._cfg_listeners:
+            item.valueChanged.connect(self._refresh_preset_bar)
+
+    def closeEvent(self, event):
+        for item in getattr(self, "_cfg_listeners", ()):
+            try:
+                item.valueChanged.disconnect(self._refresh_preset_bar)
+            except (TypeError, RuntimeError):
+                pass
+        super().closeEvent(event)
+
+    def _refresh_preset_bar(self, *_):
+        # 1. ASR preset & engine summary + dropdown menu
+        model_enum = cfg.transcribe_model.value
+        if model_enum == TranscribeModelEnum.FASTER_WHISPER:
+            preset_name = cfg.faster_whisper_preset.value
+            if preset_name == "自定义":
+                asr_label = f"ASR · {cfg.faster_whisper_model.value.value}"
+            else:
+                asr_label = f"ASR · {preset_name}"
+        else:
+            asr_label = f"ASR · {model_enum.value.replace(' ✨', '')}"
+        self.asr_preset_button.setText(asr_label)
+        self.asr_preset_button.adjustSize()
+
+        asr_menu = RoundMenu(parent=self)
+        for preset_name in FASTER_WHISPER_PRESETS:
+            is_active = (
+                model_enum == TranscribeModelEnum.FASTER_WHISPER
+                and cfg.faster_whisper_preset.value == preset_name
+            )
+            prefix = "✓ " if is_active else "    "
+            action = Action(text=f"{prefix}场景预设 · {preset_name}")
+            action.triggered.connect(lambda _checked=False, p=preset_name: self.select_asr_preset(p))
+            asr_menu.addAction(action)
+        asr_menu.addSeparator()
+        for engine in TranscribeModelEnum:
+            is_active = model_enum == engine
+            prefix = "✓ " if is_active else "    "
+            action = Action(text=f"{prefix}引擎 · {engine.value}")
+            action.triggered.connect(lambda _checked=False, e=engine: self.select_asr_model(e))
+            asr_menu.addAction(action)
+        self.asr_preset_button.setMenu(asr_menu)
+
+        # 2. LLM service summary + dropdown menu
+        llm_service = cfg.llm_service.value
+        llm_model = _current_llm_model_label(llm_service)
+        short_model = llm_model.split("/")[-1] if llm_model else ""
+        if len(short_model) > 18:
+            short_model = short_model[:16] + "…"
+        llm_label = f"{llm_service.value} · {short_model}" if short_model and llm_service != LLMServiceEnum.PUBLIC else llm_service.value
+        self.llm_service_button.setText(llm_label)
+
+        llm_menu = RoundMenu(parent=self)
+        for service in LLMServiceEnum:
+            prefix = "✓ " if service == llm_service else "    "
+            action = Action(text=f"{prefix}{service.value}")
+            action.triggered.connect(lambda _checked=False, s=service: self.select_llm_service(s))
+            llm_menu.addAction(action)
+        self.llm_service_button.setMenu(llm_menu)
+
+        # 3. Translation quick switch summary + dropdown menu
+        need_tr = cfg.need_translate.value
+        tr_service = cfg.translator_service.value
+        if need_tr:
+            tr_short = "LLM 翻译" if tr_service == TranslatorServiceEnum.OPENAI else tr_service.value
+            self.translate_quick_button.setText(f"{tr_short} → {cfg.target_language.value.value}")
+        else:
+            self.translate_quick_button.setText(self.tr("仅保留原文"))
+
+        tr_menu = RoundMenu(parent=self)
+        toggle_action = Action(
+            text=("✓ 开启字幕翻译" if need_tr else "    开启字幕翻译")
+        )
+        toggle_action.triggered.connect(
+            lambda _checked=False: signalBus.subtitle_translation_changed.emit(not cfg.need_translate.value)
+        )
+        tr_menu.addAction(toggle_action)
+        tr_menu.addSeparator()
+        for service in TranslatorServiceEnum:
+            prefix = "✓ " if (need_tr and service == tr_service) else "    "
+            action = Action(text=f"{prefix}{service.value}")
+            action.triggered.connect(lambda _checked=False, s=service: self.select_translator_service(s))
+            tr_menu.addAction(action)
+        if cfg.custom_prompt_text.value.strip():
+            tr_menu.addSeparator()
+            clear_prompt_action = Action(text=self.tr("清空已设文稿提示（避免串用旧片术语）"))
+            clear_prompt_action.triggered.connect(lambda _checked=False: cfg.set(cfg.custom_prompt_text, ""))
+            tr_menu.addAction(clear_prompt_action)
+        self.translate_quick_button.setMenu(tr_menu)
+
+    def select_asr_preset(self, preset_name: str):
+        if preset_name not in FASTER_WHISPER_PRESETS:
+            return
+        cfg.set(cfg.transcribe_model, TranscribeModelEnum.FASTER_WHISPER)
+        signalBus.transcription_model_changed.emit(TranscribeModelEnum.FASTER_WHISPER.value)
+        cfg.set(cfg.faster_whisper_preset, preset_name)
+        self._refresh_preset_bar()
+
+    def select_asr_model(self, model: TranscribeModelEnum):
+        cfg.set(cfg.transcribe_model, model)
+        signalBus.transcription_model_changed.emit(model.value)
+        self._refresh_preset_bar()
+
+    def select_llm_service(self, service: LLMServiceEnum):
+        cfg.set(cfg.llm_service, service)
+        self._refresh_preset_bar()
+
+    def select_translator_service(self, service: TranslatorServiceEnum):
+        cfg.set(cfg.translator_service, service)
+        if not cfg.need_translate.value:
+            cfg.set(cfg.need_translate, True)
+            signalBus.subtitle_translation_changed.emit(True)
+        self._refresh_preset_bar()
+
+    def _open_settings_page(self):
+        win = self.window()
+        if hasattr(win, "settingInterface") and hasattr(win, "switchTo"):
+            win.switchTo(win.settingInterface)
+
+    # ---------------- Recent tasks persistence & rendering ----------------
+
+    def _reload_recent_tasks(self):
+        self._recent_entries = _load_recent_tasks()
+        self._render_recent_tasks()
+
+    def record_recent_task(self, target: str):
+        target = (target or "").strip()
+        if not target:
+            return
+        if self._is_valid_url(target):
+            kind = "url"
+            name = target
+        else:
+            ext = Path(target).suffix.lstrip(".").lower()
+            audio_exts = {fmt.value for fmt in SupportedAudioFormats}
+            kind = "audio" if ext in audio_exts else "video"
+            name = Path(target).name
+        entry = {
+            "path": target,
+            "name": name,
+            "kind": kind,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        updated = [entry] + [e for e in self._recent_entries if e.get("path") != target]
+        self._recent_entries = updated[:MAX_RECENT_TASKS]
+        _save_recent_tasks(self._recent_entries)
+        self._render_recent_tasks()
+
+    def remove_recent_task(self, target: str):
+        self._recent_entries = [e for e in self._recent_entries if e.get("path") != target]
+        _save_recent_tasks(self._recent_entries)
+        self._render_recent_tasks()
+
+    def clear_recent_tasks(self):
+        self._recent_entries = []
+        _save_recent_tasks([])
+        self._render_recent_tasks()
+
+    def _render_recent_tasks(self):
+        while self.recent_list_layout.count():
+            item = self.recent_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+        if not self._recent_entries:
+            self.recent_section.hide()
+            return
+
+        for entry in self._recent_entries:
+            row = RecentTaskRow(entry, self.recent_list_widget)
+            row.selected.connect(self._on_recent_selected)
+            row.run_requested.connect(self._on_recent_run_requested)
+            row.removed.connect(self.remove_recent_task)
+            self.recent_list_layout.addWidget(row)
+
+        content_h = len(self._recent_entries) * 38 + 2
+        self.recent_list_widget.setMinimumHeight(content_h)
+        self.recent_scroll.set_preferred_height(min(196, content_h))
+        self.recent_section.show()
+
+    def _on_recent_selected(self, target: str):
+        self.search_input.setText(target)
+
+    def _on_recent_run_requested(self, target: str):
+        self.search_input.setText(target)
+        self.process()
+
+    # ---------------- Task creation workflow (unchanged backend contracts) ----------------
+
+    def setup_values(self):
+        self.search_input.setText("")
+        current_service = cfg.llm_service.value
+        if current_service == LLMServiceEnum.PUBLIC:
+            InfoBar.warning(
+                self.tr("警告"),
+                self.tr("为确保字幕修正的准确性，建议到设置中配置自己的API"),
+                duration=6000,
+                parent=self,
+                position=InfoBarPosition.BOTTOM_RIGHT,
+            )
+
+    def _browse_media_file(self):
+        desktop_path = QStandardPaths.writableLocation(
+            QStandardPaths.DesktopLocation
+        )
+        file_dialog = QFileDialog()
+        video_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedVideoFormats)
+        audio_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedAudioFormats)
+        filter_str = (
+            f"{self.tr('媒体文件')} ({video_formats} {audio_formats});;"
+            f"{self.tr('视频文件')} ({video_formats});;"
+            f"{self.tr('音频文件')} ({audio_formats})"
+        )
+        file_path, _ = file_dialog.getOpenFileName(
+            self, self.tr("选择媒体文件"), desktop_path, filter_str
+        )
+        if file_path:
+            self.search_input.setText(file_path)
+
+    def on_start_clicked(self):
+        if not self.search_input.text().strip():
+            self._browse_media_file()
+            return
+        self.process()
+
+    def on_search_input_changed(self):
+        if self.search_input.text().strip():
+            self.start_button.setIcon(FluentIcon.PLAY)
+            self.start_button.setText(self.tr("开始处理"))
+        else:
+            self.start_button.setIcon(FluentIcon.FOLDER)
+            self.start_button.setText(self.tr("选择文件"))
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            self.drop_card.set_drag_active(True)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.drop_card.set_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.drop_card.set_drag_active(False)
+        files = [u.toLocalFile() for u in event.mimeData().urls()]
+        for file_path in files:
+            if not os.path.isfile(file_path):
+                continue
+
+            file_ext = os.path.splitext(file_path)[1][1:].lower()
+            supported_formats = {fmt.value for fmt in SupportedVideoFormats} | {
+                fmt.value for fmt in SupportedAudioFormats
+            }
+            if file_ext in supported_formats:
+                self.search_input.setText(file_path)
+                self.status_label.setText(self.tr("导入成功"))
+                InfoBar.success(
+                    self.tr("导入成功"),
+                    self.tr("导入媒体文件成功"),
+                    duration=1500,
+                    parent=self,
+                )
+                break
+            else:
+                InfoBar.error(
+                    self.tr("格式错误") + file_ext,
+                    self.tr("不支持该文件格式"),
+                    duration=3000,
+                    parent=self,
+                )
+
+    def create_task(self):
+        search_input = self.search_input.text()
+        if os.path.isfile(search_input):
+            self._process_file(search_input)
+        elif self._is_valid_url(search_input):
+            self._process_url(search_input)
+        else:
+            InfoBar.error(
+                self.tr("错误"),
+                self.tr("请输入有效的文件路径或视频URL"),
+                duration=3000,
+                parent=self,
+            )
+
+    def _is_valid_url(self, url):
+        try:
+            result = urlparse(url)
+            return result.scheme in ("http", "https") and bool(result.netloc)
+        except ValueError:
+            return False
+
+    def _process_file(self, file_path):
+        self.record_recent_task(file_path)
+        self.finished.emit(file_path)
+
+    def _process_url(self, url):
+        self.record_recent_task(url)
+        cookiefile_path = APPDATA_PATH / "cookies.txt"
+        if not cookiefile_path.exists():
+            InfoBar.warning(
+                self.tr("警告"),
+                self.tr("建议根据文档配置cookies.txt文件，以可以下载高清视频"),
+                duration=5000,
+                parent=self,
+            )
+
+        self.video_download_thread = VideoDownloadThread(url, cfg.work_dir.value)
+        self.video_download_thread.finished.connect(self.on_video_download_finished)
+        self.video_download_thread.progress.connect(self.on_create_task_progress)
+        self.video_download_thread.error.connect(self.on_create_task_error)
+        self.video_download_thread.start()
+
+        InfoBar.info(
+            self.tr("开始下载"), self.tr("开始下载视频..."), duration=3000, parent=self
+        )
+
+    def on_video_download_finished(self, video_file_path):
+        """视频下载完成的回调函数"""
+        if video_file_path:
+            self.record_recent_task(video_file_path)
+            self.finished.emit(video_file_path)
+            InfoBar.success(
+                self.tr("下载成功"),
+                self.tr("视频下载完成，开始自动处理..."),
+                duration=2000,
+                position=InfoBarPosition.BOTTOM,
+                parent=self.parent(),
+            )
+        else:
+            InfoBar.error(
+                self.tr("错误"), self.tr("视频下载失败"), duration=3000, parent=self
+            )
+
+    def on_create_task_progress(self, value, status):
+        self.progress_bar.show()
+        self.status_label.show()
+        self.progress_bar.setValue(value)
+        self.status_label.setText(status)
+
+    def on_create_task_error(self, error):
+        InfoBar.error(self.tr("错误"), self.tr(error), duration=5000, parent=self)
+
+    def set_task(self, task):
+        self.task = task
+        self.update_info()
+
+    def update_info(self):
+        if self.task:
+            self.search_input.setText(self.task.file_path)
+
+    def process(self):
+        search_input = self.search_input.text()
+
+        need_language_settings = cfg.transcribe_model.value in [
+            TranscribeModelEnum.WHISPER_CPP,
+            TranscribeModelEnum.WHISPER_API,
+            TranscribeModelEnum.FASTER_WHISPER,
+        ]
+        if need_language_settings and not self.show_language_settings():
+            return
+
+        if os.path.isfile(search_input):
+            self._process_file(search_input)
+        elif self._is_valid_url(search_input):
+            self._process_url(search_input)
+        else:
+            InfoBar.error(
+                self.tr("错误"),
+                self.tr("请输入音视频文件路径或URL"),
+                duration=3000,
+                parent=self,
+            )
+
+    def show_language_settings(self):
+        """显示语言设置对话框"""
+        dialog = LanguageSettingDialog(self.window())
+        if dialog.exec_():
+            return True
+        return False
+
+    def show_log_window(self):
+        """显示日志窗口"""
+        if self.log_window is None:
+            self.log_window = LogWindow()
+        if self.log_window.isHidden():
+            self.log_window.show()
+        else:
+            self.log_window.activateWindow()
+
+    def show_donate_dialog(self):
+        """显示捐助窗口"""
+        donate_dialog = DonateDialog(self)
+        donate_dialog.exec_()
+
+
+if __name__ == "__main__":
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+
+    app = QApplication(sys.argv)
+    window = TaskCreationInterface()
+    window.show()
+    sys.exit(app.exec_())

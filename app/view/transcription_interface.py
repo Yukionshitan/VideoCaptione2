@@ -1,0 +1,726 @@
+# -*- coding: utf-8 -*-
+
+import datetime
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PyQt5.QtCore import *
+from PyQt5.QtGui import QColor, QFont, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import (
+    Action,
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    FluentIcon,
+    InfoBar,
+    InfoBarPosition,
+    IndeterminateProgressRing,
+    PrimaryPushButton,
+    ProgressRing,
+    PushButton,
+    RoundMenu,
+    TransparentDropDownPushButton,
+    TransparentToolButton,
+    setCustomStyleSheet,
+    setFont,
+)
+
+from app.common.config import cfg
+from app.common.signal_bus import signalBus
+from app.components.LanguageSettingDialog import LanguageSettingDialog
+from app.components.page_style import (
+    CONTROL_HEIGHT,
+    DesignTokens,
+    PageHeader,
+    RADIUS_MD,
+    RADIUS_SM,
+    _connect_theme_listener,
+    apply_page_font,
+    mono_font,
+    rgba_css,
+)
+from app.components.transcription_setting_card import TranscriptionSettingCard
+from app.core.entities import (
+    SupportedAudioFormats,
+    SupportedVideoFormats,
+    TranscribeModelEnum,
+    TranscribeTask,
+    VideoInfo,
+)
+from app.core.task_factory import TaskFactory
+from app.thread.transcript_thread import TranscriptThread
+from app.thread.video_info_thread import VideoInfoThread
+
+
+class VideoInfoCard(CardWidget):
+    """Compact horizontal media bar with thumbnail, metadata, live progress, and inline actions."""
+
+    finished = pyqtSignal(TranscribeTask)
+    processing_changed = pyqtSignal(bool)
+    select_file_requested = pyqtSignal()
+
+    IDLE_HEIGHT = 78
+    ACTIVE_HEIGHT = 110
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.task = None
+        self.video_info = None
+        self.transcription_interface = parent
+        self.setup_ui()
+        self.setup_signals()
+        self._apply_theme_style()
+        _connect_theme_listener(self, self._apply_theme_style)
+
+    def setup_ui(self):
+        self.setFixedHeight(self.IDLE_HEIGHT)
+        self.layout = QHBoxLayout(self)
+        self.layout.setContentsMargins(14, 10, 14, 10)
+        self.layout.setSpacing(14)
+
+        self.setup_thumbnail()
+        self.setup_info_layout()
+        self.setup_button_layout()
+
+    def setup_thumbnail(self):
+        self.video_thumbnail = QLabel(self)
+        self.video_thumbnail.setFixedSize(96, 54)
+        self.video_thumbnail.setAlignment(Qt.AlignCenter)
+        self.video_thumbnail.setCursor(Qt.PointingHandCursor)
+        self.video_thumbnail.setToolTip(self.tr("点击选择视频或音频文件"))
+        self._set_placeholder_thumbnail()
+        self.layout.addWidget(self.video_thumbnail, 0, Qt.AlignVCenter)
+
+    def _set_placeholder_thumbnail(self):
+        self.video_thumbnail.setPixmap(
+            FluentIcon.VIDEO.colored(QColor("#7d8794"), QColor("#98a2b0")).icon().pixmap(26, 26)
+        )
+
+    def setup_info_layout(self):
+        self.info_layout = QVBoxLayout()
+        self.info_layout.setContentsMargins(0, 2, 0, 2)
+        self.info_layout.setSpacing(5)
+
+        self.video_title = BodyLabel(self.tr("选择或拖入音视频文件以开始转录"), self)
+        setFont(self.video_title, 14, QFont.DemiBold)
+        self.video_title.setWordWrap(False)
+        self.video_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.info_layout.addWidget(self.video_title)
+
+        self.details_layout = QHBoxLayout()
+        self.details_layout.setContentsMargins(0, 0, 0, 0)
+        self.details_layout.setSpacing(8)
+
+        self.empty_hint_label = CaptionLabel(
+            self.tr("支持 MP4 · MKV · MOV · MP3 · WAV · FLAC，点击选择或直接拖入"), self
+        )
+        self.empty_hint_label.setFont(mono_font(11))
+        self.details_layout.addWidget(self.empty_hint_label)
+
+        self.resolution_info = self._create_meta_chip(self.tr("画质"))
+        self.file_size_info = self._create_meta_chip(self.tr("文件大小"))
+        self.duration_info = self._create_meta_chip(self.tr("时长"))
+        for chip in (self.resolution_info, self.file_size_info, self.duration_info):
+            chip.hide()
+            self.details_layout.addWidget(chip)
+        self.details_layout.addStretch(1)
+        self.info_layout.addLayout(self.details_layout)
+
+        self.setup_progress_layout()
+        self.layout.addLayout(self.info_layout, 1)
+
+    def _create_meta_chip(self, text: str) -> CaptionLabel:
+        label = CaptionLabel(text, self)
+        label.setFont(mono_font(11))
+        label.setFixedHeight(22)
+        label.setAlignment(Qt.AlignCenter)
+        return label
+
+    def setup_progress_layout(self):
+        self.progress_widget = QWidget(self)
+        progress_layout = QHBoxLayout(self.progress_widget)
+        progress_layout.setContentsMargins(0, 2, 0, 0)
+        progress_layout.setSpacing(8)
+
+        self.progress_ring = ProgressRing(self.progress_widget)
+        self.progress_ring.setFixedSize(18, 18)
+        self.progress_ring.setStrokeWidth(3)
+        self.busy_ring = IndeterminateProgressRing(self.progress_widget, start=False)
+        self.busy_ring.setFixedSize(18, 18)
+        self.busy_ring.setStrokeWidth(3)
+        self.busy_ring.hide()
+
+        self.progress_label = BodyLabel("0%", self.progress_widget)
+        self.progress_label.setFont(mono_font(12, QFont.Medium))
+        self.progress_label.setToolTip(self.tr("语音识别进度；准备和异常片段复查期间显示当前阶段"))
+        self.progress_label.setMinimumWidth(
+            self.progress_label.fontMetrics().horizontalAdvance("100%")
+        )
+        self.progress_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+
+        self.progress_status = BodyLabel("", self.progress_widget)
+        setFont(self.progress_status, 12)
+        self.progress_status.setWordWrap(True)
+        self.progress_status.setMaximumHeight(self.progress_status.fontMetrics().lineSpacing() * 2)
+        self.progress_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+        self.progress_elapsed = CaptionLabel("", self.progress_widget)
+        self.progress_elapsed.setFont(mono_font(11))
+        self.progress_elapsed.setToolTip(self.tr("本次任务已用时，包含音频提取和初始化"))
+        self.progress_elapsed.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+
+        self._progress_started_at = None
+        self.progress_timer = QTimer(self)
+        self.progress_timer.setInterval(1000)
+        self.progress_timer.timeout.connect(self._update_progress_elapsed)
+
+        progress_layout.addWidget(self.progress_ring)
+        progress_layout.addWidget(self.busy_ring)
+        progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.progress_status, 1)
+        progress_layout.addWidget(self.progress_elapsed)
+        self.info_layout.addWidget(self.progress_widget)
+        self.progress_widget.hide()
+
+    def setup_button_layout(self):
+        self.button_layout = QHBoxLayout()
+        self.button_layout.setContentsMargins(0, 0, 0, 0)
+        self.button_layout.setSpacing(6)
+
+        self.open_file_button = PushButton(FluentIcon.FOLDER_ADD, self.tr("选择文件"), self)
+        self.open_file_button.setFixedHeight(34)
+        setFont(self.open_file_button, 12)
+        self.open_file_button.setToolTip(self.tr("选择本地视频或音频文件"))
+
+        self.open_folder_button = TransparentToolButton(FluentIcon.FOLDER, self)
+        self.open_folder_button.setFixedSize(34, 34)
+        self.open_folder_button.setToolTip(self.tr("打开输出文件夹"))
+
+        self.start_button = PrimaryPushButton(FluentIcon.PLAY, self.tr("开始转录"), self)
+        self.start_button.setFixedHeight(34)
+        self.start_button.setMinimumWidth(98)
+        setFont(self.start_button, 12)
+        self.start_button.setDisabled(True)
+
+        self.button_layout.addWidget(self.open_file_button)
+        self.button_layout.addWidget(self.open_folder_button)
+        self.button_layout.addWidget(self.start_button)
+        self.layout.addLayout(self.button_layout)
+
+    def _apply_theme_style(self):
+        thumb_bg = rgba_css(DesignTokens.surface_subtle())
+        thumb_border = rgba_css(DesignTokens.border_subtle())
+        self.video_thumbnail.setStyleSheet(
+            f"background-color: {thumb_bg};"
+            f"border: 1px solid {thumb_border};"
+            f"border-radius: {RADIUS_SM}px;"
+        )
+        chip_bg = rgba_css(DesignTokens.surface_subtle())
+        chip_border = rgba_css(DesignTokens.border_subtle())
+        chip_text = rgba_css(DesignTokens.text_muted())
+        chip_qss = (
+            f"QLabel {{"
+            f"  background-color: {chip_bg};"
+            f"  border: 1px solid {chip_border};"
+            f"  border-radius: 5px;"
+            f"  color: {chip_text};"
+            f"  padding: 0px 8px;"
+            f"}}"
+        )
+        for chip in (self.resolution_info, self.file_size_info, self.duration_info):
+            chip.setStyleSheet(chip_qss)
+        self.empty_hint_label.setStyleSheet(f"color: {chip_text};")
+        self.progress_elapsed.setStyleSheet(f"color: {chip_text};")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            child = self.childAt(event.pos())
+            if child not in (self.open_file_button, self.open_folder_button, self.start_button):
+                if not (self.transcription_interface and getattr(self.transcription_interface, "is_processing", False)):
+                    if self.video_info is None or child is self.video_thumbnail:
+                        self.select_file_requested.emit()
+        super().mouseReleaseEvent(event)
+
+    def update_info(self, video_info: VideoInfo):
+        """更新视频信息显示"""
+        if not self.transcription_interface or not self.transcription_interface.is_processing:
+            self.reset_ui()
+        self.video_info = video_info
+
+        self.video_title.setText(video_info.file_name.rsplit(".", 1)[0])
+        self.video_title.setToolTip(video_info.file_path)
+        self.empty_hint_label.hide()
+        for chip in (self.resolution_info, self.file_size_info, self.duration_info):
+            chip.show()
+        self.resolution_info.setText(
+            self.tr("画质: ") + f"{video_info.width}x{video_info.height}"
+        )
+        file_size_mb = os.path.getsize(video_info.file_path) / 1024 / 1024
+        self.file_size_info.setText(self.tr("大小: ") + f"{file_size_mb:.1f} MB")
+        duration = datetime.timedelta(seconds=int(video_info.duration_seconds))
+        self.duration_info.setText(self.tr("时长: ") + f"{duration}")
+        self.open_file_button.setText(self.tr("更换文件"))
+        if self.transcription_interface and self.transcription_interface.is_processing:
+            self.start_button.setEnabled(False)
+        else:
+            self.start_button.setEnabled(True)
+        self.update_thumbnail(video_info.thumbnail_path)
+
+    def update_thumbnail(self, thumbnail_path):
+        """更新视频缩略图"""
+        if not Path(thumbnail_path).is_file():
+            self.video_thumbnail.setPixmap(
+                FluentIcon.MUSIC.colored(QColor("#7d8794"), QColor("#98a2b0")).icon().pixmap(26, 26)
+            )
+            return
+
+        pixmap = QPixmap(str(thumbnail_path)).scaled(
+            self.video_thumbnail.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+        self.video_thumbnail.setPixmap(pixmap)
+
+    def setup_signals(self):
+        self.start_button.clicked.connect(self.on_start_button_clicked)
+        self.open_folder_button.clicked.connect(self.on_open_folder_clicked)
+        self.open_file_button.clicked.connect(self.select_file_requested.emit)
+
+    def show_language_settings(self):
+        """显示语言设置对话框"""
+        dialog = LanguageSettingDialog(self.window())
+        if dialog.exec_():
+            return True
+        return False
+
+    def on_start_button_clicked(self):
+        """开始转录按钮点击事件"""
+        if self.task and not self.task.need_next_task:
+            need_language_settings = cfg.transcribe_model.value in [
+                TranscribeModelEnum.WHISPER_CPP,
+                TranscribeModelEnum.WHISPER_API,
+                TranscribeModelEnum.FASTER_WHISPER,
+            ]
+            if need_language_settings and not self.show_language_settings():
+                return
+        self.start_transcription()
+
+    def on_open_folder_clicked(self):
+        """打开文件夹按钮点击事件"""
+        if self.task and self.task.output_path:
+            original_subtitle_save_path = Path(self.task.output_path)
+            target_dir = str(
+                original_subtitle_save_path.parent
+                if original_subtitle_save_path.exists()
+                else Path(self.task.file_path).parent
+            )
+            if sys.platform == "win32":
+                os.startfile(target_dir)
+            elif sys.platform == "darwin":
+                subprocess.run(["open", target_dir])
+            else:
+                subprocess.run(["xdg-open", target_dir])
+        else:
+            InfoBar.warning(
+                self.tr("警告"),
+                self.tr("没有可用的字幕文件夹"),
+                duration=2000,
+                parent=self,
+            )
+
+    def start_transcription(self, need_create_task=True):
+        """开始转录过程"""
+        if self.transcription_interface.is_processing:
+            return
+        self.transcription_interface.is_processing = True
+        self.processing_changed.emit(True)
+        self._progress_started_at = time.monotonic()
+        self._update_progress_elapsed()
+        self.progress_timer.start()
+        self.progress_ring.resume()
+        self.on_transcript_progress(0, self.tr("准备转录"))
+        self.start_button.setText(self.tr("转录中"))
+        self.start_button.setEnabled(False)
+
+        try:
+            if need_create_task:
+                if self.video_info is None:
+                    raise ValueError(self.tr("请先加载媒体文件"))
+                self.task = TaskFactory.create_transcribe_task(self.video_info.file_path)
+            self.transcript_thread = TranscriptThread(self.task)
+            self.transcript_thread.finished.connect(self.on_transcript_finished)
+            self.transcript_thread.progress.connect(self.on_transcript_progress)
+            self.transcript_thread.error.connect(self.on_transcript_error)
+            self.transcript_thread.start()
+        except Exception as error:
+            self.on_transcript_error(str(error))
+
+    def on_transcript_progress(self, value, message):
+        """更新转录进度"""
+        value = max(0, min(int(value), 100))
+        status = re.sub(r"^\s*\d+(?:\.\d+)?\s*%\s*", "", message)
+        reviewing = value == 99 and ("复查" in status or "复转写" in status)
+        self._set_progress_busy(value == 0 or reviewing)
+        self.progress_label.setText("复查中" if reviewing else ("—" if value == 0 else f"{value}%"))
+        self.progress_status.setText(status)
+        self.progress_status.setToolTip(status)
+        self.progress_ring.setValue(value)
+        if self.progress_widget.isHidden():
+            self.setFixedHeight(self.ACTIVE_HEIGHT)
+            self.progress_widget.show()
+
+    def _set_progress_busy(self, busy):
+        self.progress_ring.setVisible(not busy)
+        if busy:
+            if self.busy_ring.isHidden():
+                self.busy_ring.start()
+            self.busy_ring.show()
+        else:
+            self.busy_ring.stop()
+            self.busy_ring.hide()
+
+    def _update_progress_elapsed(self):
+        if self._progress_started_at is None:
+            return
+        elapsed = max(0, int(time.monotonic() - self._progress_started_at))
+        minutes, seconds = divmod(elapsed, 60)
+        hours, minutes = divmod(minutes, 60)
+        self.progress_elapsed.setText(
+            self.tr("已用时 {0}").format(f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+        )
+
+    def _stop_progress_tracking(self):
+        self._update_progress_elapsed()
+        self.progress_timer.stop()
+        self._progress_started_at = None
+        self._set_progress_busy(False)
+
+    def on_transcript_error(self, error):
+        """处理转录错误"""
+        self._stop_progress_tracking()
+        self.transcription_interface.is_processing = False
+        self.processing_changed.emit(False)
+        self.progress_ring.error()
+        self.progress_status.setText(self.tr("转录失败"))
+        self.progress_status.setToolTip(error)
+        self.start_button.setText(self.tr("重新转录"))
+        self.start_button.setEnabled(True)
+        InfoBar.error(
+            self.tr("转录失败"),
+            self.tr(error),
+            duration=3000,
+            parent=self.parent().parent() if self.parent() and self.parent().parent() else self,
+        )
+
+    def on_transcript_finished(self, task):
+        """转录完成处理"""
+        self._stop_progress_tracking()
+        self.on_transcript_progress(100, self.tr("转录完成"))
+        self.transcription_interface.is_processing = False
+        self.processing_changed.emit(False)
+        self.start_button.setEnabled(True)
+        self.start_button.setText(self.tr("转录完成"))
+        self.finished.emit(task)
+
+    def reset_ui(self):
+        """重置UI状态"""
+        self._stop_progress_tracking()
+        self._progress_started_at = None
+        self.progress_elapsed.clear()
+        self.start_button.setDisabled(False)
+        self.start_button.setText(self.tr("开始转录"))
+        self.progress_ring.resume()
+        self.progress_ring.setValue(0)
+        self.progress_label.setText("0%")
+        self.progress_status.clear()
+        self.progress_status.setToolTip("")
+        self.progress_widget.hide()
+        self.setFixedHeight(self.IDLE_HEIGHT)
+
+    def set_task(self, task):
+        """设置任务并更新UI"""
+        self.task = task
+        self.reset_ui()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        narrow = self.width() < 760
+        self.video_thumbnail.setVisible(not narrow)
+        self.open_folder_button.setVisible(not narrow)
+
+    def stop(self):
+        self._stop_progress_tracking()
+        if hasattr(self, "transcript_thread"):
+            self.transcript_thread.stop()
+
+
+class TranscriptionInterface(QWidget):
+    """转录界面类：精简页头引擎切换 + 紧凑媒体操作条 + 宽敞转录参数区。"""
+
+    finished = pyqtSignal(str, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAcceptDrops(True)
+        self.task = None
+        self.is_processing = False
+        self._info_threads = set()
+        self._info_request = 0
+
+        self._init_ui()
+        self._setup_signals()
+        self._set_value()
+        apply_page_font(self)
+
+    def _init_ui(self):
+        """初始化UI"""
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setObjectName("main_layout")
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(12)
+
+        self.page_header = PageHeader(
+            self.tr("语音转录"),
+            self.tr("选择或拖入音视频文件，配置下方识别参数即可开始转录"),
+            self,
+        )
+        self._setup_header_engine_picker()
+        self.main_layout.addWidget(self.page_header)
+
+        self.video_info_card = VideoInfoCard(self)
+        # Compatibility alias: callers/tests check open_file_action.isEnabled()
+        self.open_file_action = self.video_info_card.open_file_button
+        self.main_layout.addWidget(self.video_info_card)
+
+        self.transcription_setting_card = TranscriptionSettingCard(self)
+        self.transcription_setting_card.setMinimumHeight(220)
+        self.main_layout.addWidget(self.transcription_setting_card, 1)
+
+    def _setup_header_engine_picker(self):
+        """Place the transcription engine switcher cleanly in the page header instead of a redundant toolbar."""
+        self.engine_caption = CaptionLabel(self.tr("识别引擎"), self.page_header)
+        self.page_header.actions.addWidget(self.engine_caption)
+
+        self.model_button = TransparentDropDownPushButton(
+            self.tr("转录模型"), self.page_header, FluentIcon.MICROPHONE
+        )
+        self.model_button.setFixedHeight(34)
+        self.model_button.setMinimumWidth(164)
+        setFont(self.model_button, 12)
+
+        self.model_menu = RoundMenu(parent=self)
+        for model in TranscribeModelEnum:
+            if "接口" in model.value or "api" in model.value.lower():
+                self.model_menu.addActions([Action(FluentIcon.GLOBE, model.value)])
+            else:
+                self.model_menu.addActions([Action(FluentIcon.ROBOT, model.value)])
+        self.model_button.setMenu(self.model_menu)
+        self.page_header.actions.addWidget(self.model_button)
+
+        self._apply_header_style()
+        _connect_theme_listener(self, self._apply_header_style)
+
+    def _apply_header_style(self):
+        self.engine_caption.setStyleSheet(
+            f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 12px;"
+        )
+        bg = rgba_css(DesignTokens.surface_card())
+        hover = rgba_css(DesignTokens.surface_hover())
+        border = rgba_css(DesignTokens.border_subtle())
+        qss = (
+            f"TransparentDropDownPushButton {{"
+            f"  background-color: {bg};"
+            f"  border: 1px solid {border};"
+            f"  border-radius: {RADIUS_MD}px;"
+            f"  padding: 4px 12px;"
+            f"}}"
+            f"TransparentDropDownPushButton:hover {{"
+            f"  background-color: {hover};"
+            f"}}"
+        )
+        setCustomStyleSheet(self.model_button, qss, qss)
+
+    def _setup_signals(self):
+        """设置信号连接"""
+        self.video_info_card.finished.connect(self._on_transcript_finished)
+        self.video_info_card.processing_changed.connect(self.set_processing)
+        self.video_info_card.select_file_requested.connect(self._on_file_select)
+
+        for action in self.model_menu.actions():
+            action.triggered.connect(
+                lambda checked, text=action.text(): self.on_transcription_model_changed(
+                    text
+                )
+            )
+
+        signalBus.transcription_model_changed.connect(
+            self.on_transcription_model_changed
+        )
+
+    def _set_value(self):
+        """设置转录模型"""
+        model_name = cfg.get(cfg.transcribe_model).value
+        self.on_transcription_model_changed(model_name)
+
+    def on_transcription_model_changed(self, model_name: str):
+        """处理转录模型改变"""
+        self.model_button.setText(self.tr(model_name))
+        self.transcription_setting_card.on_model_changed(model_name)
+        for model in TranscribeModelEnum:
+            if model.value == model_name:
+                cfg.set(cfg.transcribe_model, model)
+                break
+
+    def _on_transcript_finished(self, task: TranscribeTask):
+        """转录完成处理"""
+        self.is_processing = False
+        if task.need_next_task:
+            self.finished.emit(task.output_path, task.file_path)
+
+            InfoBar.success(
+                self.tr("转录完成"),
+                self.tr("开始字幕优化..."),
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+                parent=self.parent(),
+            )
+
+    def _on_file_select(self):
+        """文件选择处理"""
+        if self.is_processing:
+            return
+        desktop_path = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+        file_dialog = QFileDialog()
+
+        video_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedVideoFormats)
+        audio_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedAudioFormats)
+        filter_str = f"{self.tr('媒体文件')} ({video_formats} {audio_formats});;{self.tr('视频文件')} ({video_formats});;{self.tr('音频文件')} ({audio_formats})"
+
+        file_path, _ = file_dialog.getOpenFileName(
+            self, self.tr("选择媒体文件"), desktop_path, filter_str
+        )
+        if file_path:
+            self.update_info(file_path)
+
+    def update_info(self, file_path):
+        """设置UI"""
+        if self.is_processing:
+            return
+        self.video_info_card.start_button.setEnabled(False)
+        self._info_request += 1
+        request = self._info_request
+        thread = VideoInfoThread(file_path)
+        self._info_threads.add(thread)
+        self.video_info_thread = thread
+        thread.info_ready.connect(lambda info: self._on_video_info_ready(request, info))
+        thread.error.connect(lambda error: self._on_video_info_error(error) if request == self._info_request else None)
+        thread.finished.connect(lambda: self._release_info_thread(thread))
+        thread.start()
+
+    def _on_video_info_ready(self, request, info):
+        if request == self._info_request:
+            try:
+                self.video_info_card.update_info(info)
+            except OSError as error:
+                self._on_video_info_error(str(error))
+
+    def _release_info_thread(self, thread):
+        self._info_threads.discard(thread)
+        thread.deleteLater()
+
+    def set_processing(self, processing):
+        self.is_processing = processing
+        self.open_file_action.setEnabled(not processing)
+        self.model_button.setEnabled(not processing)
+        self.transcription_setting_card.setEnabled(not processing)
+
+    def _on_video_info_error(self, error_msg):
+        """处理视频信息提取错误"""
+        if not self.is_processing:
+            self.video_info_card.start_button.setEnabled(False)
+        InfoBar.error(self.tr("错误"), self.tr(error_msg), duration=3000, parent=self)
+
+    def set_task(self, task: TranscribeTask):
+        """设置任务并更新UI"""
+        if self.is_processing:
+            return False
+        self.task = task
+        self.video_info_card.set_task(self.task)
+        self.update_info(self.task.file_path)
+        return True
+
+    def process(self):
+        """主处理函数"""
+        self.video_info_card.start_transcription(need_create_task=False)
+
+    def dragEnterEvent(self, event):
+        """拖拽进入事件处理"""
+        event.accept() if event.mimeData().hasUrls() else event.ignore()
+
+    def dropEvent(self, event):
+        """拖拽放下事件处理"""
+        if self.is_processing:
+            InfoBar.warning(
+                self.tr("警告"),
+                self.tr("正在处理中，请等待当前任务完成"),
+                duration=3000,
+                parent=self,
+            )
+            return
+
+        files = [u.toLocalFile() for u in event.mimeData().urls()]
+        for file_path in files:
+            if not os.path.isfile(file_path):
+                continue
+
+            file_ext = os.path.splitext(file_path)[1][1:].lower()
+            supported_formats = {fmt.value for fmt in SupportedVideoFormats} | {
+                fmt.value for fmt in SupportedAudioFormats
+            }
+            if file_ext in supported_formats:
+                self.update_info(file_path)
+                InfoBar.success(
+                    self.tr("导入成功"),
+                    self.tr("开始语音转文字"),
+                    duration=3000,
+                    parent=self,
+                )
+                break
+            else:
+                InfoBar.error(
+                    self.tr("格式错误") + file_ext,
+                    self.tr("请拖入音频或视频文件"),
+                    duration=3000,
+                    parent=self,
+                )
+
+    def closeEvent(self, event):
+        self.video_info_card.stop()
+        for thread in tuple(self._info_threads):
+            thread.wait()
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
+
+    app = QApplication(sys.argv)
+    window = TranscriptionInterface()
+    window.show()
+    sys.exit(app.exec_())

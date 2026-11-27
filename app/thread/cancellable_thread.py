@@ -1,0 +1,53 @@
+"""Keep cancelled workers alive until their native QThread actually finishes."""
+from functools import wraps
+
+from PyQt5.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
+
+from app.core.utils.cancellation import CancellationToken, TaskCancelled, cancellation_scope
+
+_running_threads = set()
+
+
+class _ThreadRegistry(QObject):
+    @pyqtSlot()
+    def release(self):
+        _running_threads.discard(self.sender())
+
+
+# Imported on the application thread. Batch workers are constructed inside a
+# scheduler without a Qt event loop, so cleanup must be delivered here.
+_thread_registry = _ThreadRegistry()
+
+
+def cancellable_run(method):
+    @wraps(method)
+    def run(self):
+        try:
+            with cancellation_scope(self.cancel_token):
+                return method(self)
+        except TaskCancelled:
+            self.cancelled.emit()
+    return run
+
+
+class CancellableThread(QThread):
+    cancelled = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.cancel_token = CancellationToken()
+        # Subclasses use a result-bearing 'finished' signal. This is the native
+        # no-argument signal, emitted only when run() has actually returned.
+        QThread.finished.__get__(self).connect(_thread_registry.release, Qt.QueuedConnection)
+
+    def start(self, *args, **kwargs):
+        _running_threads.add(self)
+        try:
+            super().start(*args, **kwargs)
+        except BaseException:
+            _running_threads.discard(self)
+            raise
+
+    def stop(self):
+        self.cancel_token.cancel()
+        self.requestInterruption()
