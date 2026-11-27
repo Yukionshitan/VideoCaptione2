@@ -140,14 +140,14 @@ from app.core.subtitle_processor.translation_state import (
     load_review_subtitle,
     remember_translation_project,
 )
-from app.core.subtitle_workspace import SubtitleWorkspace
-from app.core.task_factory import TaskFactory, clean_subtitle_stem
-from app.core.utils.get_subtitle_style import get_subtitle_style
-from app.view.subtitle_interface import (
-    RetranslateRowsThread,
+from app.components.subtitle_table_model import (
     SubtitleTableDelegate,
     SubtitleTableModel,
 )
+from app.core.subtitle_workspace import SubtitleWorkspace
+from app.core.task_factory import TaskFactory, clean_subtitle_stem
+from app.core.utils.get_subtitle_style import get_subtitle_style
+from app.thread.retranslate_rows_thread import RetranslateRowsThread
 
 
 def _fmt_ms_short(ms: int) -> str:

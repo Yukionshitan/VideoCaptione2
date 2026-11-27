@@ -668,7 +668,7 @@ class TranslationHardeningTests(unittest.TestCase):
             {"1": {"start_time": 0, "end_time": 1000, "original_subtitle": "Hello", "translated_subtitle": ""}},
             sub_cfg,
         )
-        with patch("app.view.subtitle_interface.OpenAITranslator", FakeOpenAI):
+        with patch("app.thread.retranslate_rows_thread.OpenAITranslator", FakeOpenAI):
             worker.run()
         self.assertIs(captured_openai.get("use_cache"), False)
 
@@ -696,7 +696,7 @@ class TranslationHardeningTests(unittest.TestCase):
             {"1": {"start_time": 0, "end_time": 1000, "original_subtitle": "Hello", "translated_subtitle": ""}},
             bing_cfg,
         )
-        with patch("app.view.subtitle_interface.TranslatorFactory.create_translator", side_effect=fake_create):
+        with patch("app.thread.retranslate_rows_thread.TranslatorFactory.create_translator", side_effect=fake_create):
             worker_bing.run()
         self.assertIs(captured_bing.get("use_cache"), False)
 

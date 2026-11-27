@@ -4,9 +4,10 @@ from qfluentwidgets import InfoBar, SegmentedWidget, SingleDirectionScrollArea
 
 from app.components.current_page_stack import CurrentPageStack
 from app.components.page_style import FONT_STYLE, PAGE_MARGINS, PAGE_SPACING
+from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory
-from app.view.subtitle_interface import SubtitleInterface, SubtitleTableModel
+from app.view.subtitle_interface import SubtitleInterface
 from app.view.subtitle_review_interface import SubtitleReviewInterface
 from app.view.task_creation_interface import TaskCreationInterface
 from app.view.transcription_interface import TranscriptionInterface
