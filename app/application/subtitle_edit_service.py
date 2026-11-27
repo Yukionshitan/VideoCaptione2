@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+"""Single business entry point for subtitle row mutations on SubtitleWorkspace.
+
+Responsibilities:
+- Insert, delete, merge rows; update original/translated text and timing.
+- Apply async retranscribe / retranslate / gap insertion results with AsyncWriteGuard validation.
+- Keep segment_id index, in-memory revisions, gap links, and dirty flags consistent.
+
+Non-responsibilities:
+- File pickers, dialogs, InfoBar notifications, table scrolling, or media playback.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.bk_asr.gap_review import sync_gap_records
+from app.core.subtitle_processor.segment_identity import new_segment_id
+from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
+
+
+class SubtitleEditService:
+    """Single mutation gateway for all subtitle rows held in `SubtitleWorkspace`."""
+
+    def __init__(self, workspace: SubtitleWorkspace):
+        self.workspace = workspace
+
+    @property
+    def model(self):
+        return self.workspace.model
+
+    def _sync_gap_records_if_present(self) -> None:
+        if self.workspace.gap_records:
+            current = ASRData.from_json(self.model._data).segments
+            self.workspace.gap_records = sync_gap_records(self.workspace.gap_records, current)
+
+    def insert_row_below(self, row: int) -> Optional[int]:
+        """Insert a blank subtitle row immediately below `row`; returns new 0-based index."""
+        if self.workspace.is_processing or self.model is None:
+            return None
+        if not 0 <= row < self.model.rowCount():
+            return None
+        data_list = list(self.model._data.values())
+        current = data_list[row]
+        start_time = int(current["end_time"])
+        if row + 1 < len(data_list) and int(data_list[row + 1]["start_time"]) > start_time + 200:
+            end_time = int(data_list[row + 1]["start_time"])
+        else:
+            end_time = start_time + 1500
+        new_item = {
+            "start_time": start_time,
+            "end_time": end_time,
+            "original_subtitle": "",
+            "translated_subtitle": "",
+            "segment_id": new_segment_id(),
+        }
+        data_list.insert(row + 1, new_item)
+        new_data = {str(i): item for i, item in enumerate(data_list, 1)}
+        self.workspace.structural_edit_occurred.emit()
+        self.model.beginResetModel()
+        self.model._data = new_data
+        self.model.endResetModel()
+        self.workspace.dirty = True
+        return row + 1
+
+    def insert_timed_row(self, row_dict: dict) -> Tuple[int, Dict[str, str]]:
+        """Insert a timed subtitle row sorted by `start_time` and broadcast row-key remapping."""
+        self.workspace.ensure_row_segment_id(row_dict)
+        inserted_idx, new_keys = self.model.insert_timed_row(row_dict)
+        self.workspace.processing_rows_remapped.emit(new_keys)
+        self.workspace.dirty = True
+        return inserted_idx, new_keys
+
+    def insert_gap_cues(self, cues: Sequence[ASRDataSeg], *, base_snapshot: Optional[dict] = None) -> List[int]:
+        """Insert accepted gap cues sorted by start_time; returns 0-based indices of inserted rows."""
+        if not cues:
+            return []
+        source_map = base_snapshot if base_snapshot is not None else self.model._data
+        added_json = list(ASRData(list(cues)).to_json().values())
+        for row in added_json:
+            self.workspace.ensure_row_segment_id(row)
+        added_tokens = {
+            (row.get("segment_id"), row.get("source_gap_id"), row["start_time"], row["end_time"], row["original_subtitle"])
+            for row in added_json
+        }
+        rows = [*source_map.values(), *added_json]
+        rows.sort(key=lambda r: r["start_time"])
+        self.workspace.structural_edit_occurred.emit()
+        self.model.beginResetModel()
+        self.model._data = {str(i): row for i, row in enumerate(rows, 1)}
+        self.model.endResetModel()
+        inserted_rows = [
+            idx
+            for idx, row in enumerate(rows)
+            if (row.get("segment_id"), row.get("source_gap_id"), row["start_time"], row["end_time"], row["original_subtitle"])
+            in added_tokens
+        ]
+        self.workspace.dirty = True
+        return inserted_rows
+
+    def delete_rows(self, rows: Sequence[int]) -> int:
+        """Delete selected 0-based rows; returns number of rows deleted."""
+        if self.workspace.is_processing or self.model is None:
+            return 0
+        selected = {int(r) for r in rows if 0 <= int(r) < self.model.rowCount()}
+        if not selected:
+            return 0
+        data_list = [item for i, item in enumerate(self.model._data.values()) if i not in selected]
+        new_data = {str(i): item for i, item in enumerate(data_list, 1)}
+        self.workspace.structural_edit_occurred.emit()
+        self.model.beginResetModel()
+        self.model._data = new_data
+        self.model.endResetModel()
+        self.workspace.dirty = True
+        self._sync_gap_records_if_present()
+        return len(selected)
+
+    def merge_rows(self, rows: Sequence[int]) -> Optional[int]:
+        """Merge selected 0-based rows into one segment with a new segment_id; returns merged index."""
+        if self.workspace.is_processing or self.model is None:
+            return None
+        sorted_rows = sorted({int(r) for r in rows})
+        if len(sorted_rows) < 2 or sorted_rows[0] < 0 or sorted_rows[-1] >= self.model.rowCount():
+            return None
+
+        data_list = list(self.model._data.values())
+        first_row = data_list[sorted_rows[0]]
+        start_time = int(first_row["start_time"])
+        end_time = max(int(data_list[r]["end_time"]) for r in sorted_rows)
+
+        merged_original = " ".join(str(data_list[r]["original_subtitle"]) for r in sorted_rows)
+        merged_translated = " ".join(str(data_list[r]["translated_subtitle"]) for r in sorted_rows)
+
+        merged_item: Dict[str, Any] = {
+            "start_time": start_time,
+            "end_time": end_time,
+            "original_subtitle": merged_original,
+            "translated_subtitle": merged_translated,
+            "segment_id": new_segment_id(),
+            "review_status": "pending",
+        }
+        languages = {
+            data_list[r].get("translation_language")
+            for r in sorted_rows
+            if data_list[r].get("translated_subtitle")
+        }
+        if len(languages) == 1 and None not in languages:
+            merged_item["translation_language"] = languages.pop()
+        if first_row.get("source_gap_id"):
+            merged_item["source_gap_id"] = first_row["source_gap_id"]
+
+        selected = set(sorted_rows)
+        new_data: Dict[str, dict] = {}
+        merged_idx = -1
+        for i, item in enumerate(data_list):
+            if i == sorted_rows[0]:
+                merged_idx = len(new_data)
+                new_data[str(merged_idx + 1)] = merged_item
+            elif i not in selected:
+                new_data[str(len(new_data) + 1)] = item
+
+        self.workspace.structural_edit_occurred.emit()
+        self.workspace.dirty = True
+        self.model.update_all(new_data)
+        return merged_idx
+
+    def update_original(self, row: int, text: str) -> bool:
+        if self.model is None or not (0 <= row < self.model.rowCount()):
+            return False
+        ok = bool(self.model.setData(self.model.index(row, 2), text))
+        if ok:
+            self.workspace.dirty = True
+        return ok
+
+    def update_translation(self, row: int, text: str) -> bool:
+        if self.model is None or not (0 <= row < self.model.rowCount()):
+            return False
+        ok = bool(self.model.setData(self.model.index(row, 3), text))
+        if ok:
+            self.workspace.dirty = True
+        return ok
+
+    def update_timing(self, row: int, start_ms: int, end_ms: int) -> bool:
+        if self.model is None:
+            return False
+        ok = bool(self.model.set_row_timing(row, start_ms, end_ms))
+        if ok:
+            self.workspace.dirty = True
+        return ok
+
+    def apply_retranscribed_rows(
+        self,
+        replacements: Sequence[dict],
+        *,
+        write_guards: Optional[Dict[str, AsyncWriteGuard]] = None,
+    ) -> List[int]:
+        """Apply single-row or merged-span retranscribe replacements via AsyncWriteGuard validation."""
+        if self.model is None or not replacements:
+            return []
+        merged_items = [item for item in replacements if item.get("is_merged")]
+        single_items = [item for item in replacements if not item.get("is_merged")]
+        updated_rows: List[int] = []
+        guards = write_guards or {}
+
+        if merged_items:
+            merged = merged_items[0]
+            raw_source_rows = sorted({int(r) for r in (merged.get("source_rows") or ())})
+            if guards:
+                live_rows: List[int] = []
+                for orig_r in raw_source_rows:
+                    guard = guards.get(str(orig_r + 1))
+                    if guard is None:
+                        return []
+                    live_key, _rej = self.workspace.validate_write_guard(
+                        guard,
+                        operation="retranscribe",
+                        check_translation_revision=False,
+                        allow_frozen=False,
+                        candidate_text=str(merged.get("text") or "").strip(),
+                    )
+                    if live_key is None or not live_key.isdigit():
+                        return []
+                    live_rows.append(int(live_key) - 1)
+                source_rows = sorted(set(live_rows))
+            else:
+                source_rows = sorted({r for r in raw_source_rows if 0 <= r < self.model.rowCount()})
+            if not source_rows:
+                return []
+
+            data_list = list(self.model._data.values())
+            first_row = data_list[source_rows[0]]
+            new_text = str(merged.get("text") or "").strip()
+            merged_item = {
+                "start_time": int(merged.get("start_ms", first_row["start_time"])),
+                "end_time": int(merged.get("end_ms", max(data_list[r]["end_time"] for r in source_rows))),
+                "original_subtitle": new_text,
+                "translated_subtitle": "",
+                "segment_id": new_segment_id(),
+                "edit_origin": "user_edited",
+                "review_status": "pending",
+                "translation_note": "原文已重听合并替换，请核对或按新原文重译",
+            }
+            if first_row.get("source_gap_id"):
+                merged_item["source_gap_id"] = first_row["source_gap_id"]
+            selected = set(source_rows)
+            new_data = {}
+            inserted_index = -1
+            for i, item in enumerate(data_list):
+                if i == source_rows[0]:
+                    inserted_index = len(new_data)
+                    new_data[str(inserted_index + 1)] = merged_item
+                elif i not in selected:
+                    new_data[str(len(new_data) + 1)] = item
+            self.workspace.structural_edit_occurred.emit()
+            self.workspace.dirty = True
+            self.model.update_all(new_data)
+            self._sync_gap_records_if_present()
+            if inserted_index >= 0:
+                updated_rows.append(inserted_index)
+            return updated_rows
+
+        for item in single_items:
+            row = int(item.get("row_index", -1))
+            new_text = str(item.get("text") or "").strip()
+            if not new_text:
+                continue
+            guard = item.get("write_guard") or guards.get(str(row + 1))
+            if guard is not None:
+                live_key, _rej = self.workspace.validate_write_guard(
+                    guard,
+                    operation="retranscribe",
+                    check_translation_revision=False,
+                    allow_frozen=False,
+                    candidate_text=new_text,
+                )
+                if live_key is None or not live_key.isdigit():
+                    continue
+                row = int(live_key) - 1
+            elif item.get("segment_id"):
+                row = self.workspace.row_index_for_segment(str(item["segment_id"]))
+            if not (0 <= row < self.model.rowCount()):
+                continue
+            self.model.setData(self.model.index(row, 2), new_text)
+            updated_rows.append(row)
+        if updated_rows:
+            self.workspace.dirty = True
+        return sorted(set(updated_rows))
+
+    def apply_retranslate_result(self, worker: Any, key: str, translated: str) -> bool:
+        """Apply a single async retranslation callback through the worker's AsyncWriteGuard."""
+        return bool(worker.apply_result(self.workspace, key, translated))

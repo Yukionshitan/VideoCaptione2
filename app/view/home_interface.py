@@ -53,7 +53,6 @@ class HomeInterface(QWidget):
         self.subtitle_review_interface = SubtitleReviewInterface(
             self,
             workspace=self.subtitle_workspace,
-            translation_interface=self.subtitle_optimization_interface,
         )
         self.video_synthesis_interface = VideoSynthesisInterface(self)
 

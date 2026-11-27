@@ -178,13 +178,18 @@ class SubtitleReviewInterface(QWidget):
         *,
         workspace: Optional[SubtitleWorkspace] = None,
         translation_interface=None,
+        review_scope: str = "all",
     ):
         super().__init__(parent)
         self.setObjectName("SubtitleReviewInterface")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setAcceptDrops(True)
 
+        # Deprecated: retained solely for legacy test fixtures; SubtitleReviewInterface
+        # never invokes translation_interface directly and communicates via SubtitleWorkspace
+        # and the shared Application Services.
         self.translation_interface = translation_interface
+        self._review_scope = str(review_scope or "all")
         if workspace is None:
             model = SubtitleTableModel("")
             workspace = SubtitleWorkspace(model=model, parent=self)
@@ -193,6 +198,9 @@ class SubtitleReviewInterface(QWidget):
             workspace.model = SubtitleTableModel("")
         self.workspace = workspace
         self.model: SubtitleTableModel = workspace.model
+        self.edit_service = workspace.edit_service
+        self.project_service = workspace.project_service
+        self.review_service = workspace.review_service
 
         self._queue_filter = "all"
         self._queue_refresh_pending = False
@@ -1031,22 +1039,7 @@ class SubtitleReviewInterface(QWidget):
 
     def _refresh_queue(self) -> None:
         self._queue_refresh_pending = False
-        gaps = list(self.workspace.gap_scan_rows)
-        scanned_ids = {getattr(cue, "gap_id", "") for cue in gaps}
-        for rec in self.workspace.gap_records:
-            if (rec.get("gap_id") and rec["gap_id"] not in scanned_ids and not rec.get("linked_segment_id")
-                    and rec.get("resolution", "pending") == "pending"
-                    and all(type(rec.get(k)) is int for k in ("start_ms", "end_ms"))):
-                gaps.append(GapReviewCue.from_record(rec))
-                scanned_ids.add(rec["gap_id"])
-        self._all_items = build_review_queue(
-            self.model._data,
-            row_errors=self.model._row_errors,
-            shadow_report=self.workspace.shadow_report,
-            gap_scan_rows=gaps,
-            dismissed_ids=self.workspace.dismissed_review_ids,
-            error_revision=self.model.row_error_revision,
-        )
+        self._all_items = self.review_service.build_queue(scope=self._review_scope)
         self._include_agent_advisories()
         counts = self.model.review_counts()
         self.adopt_all_corrected_btn.setVisible(counts["corrected"] > 0)
@@ -1792,31 +1785,13 @@ class SubtitleReviewInterface(QWidget):
         self._commit_subtitle_editor()
         cue = item.raw_ref
         gap_id = item.gap_id or getattr(cue, "gap_id", "")
-        seg_id = getattr(cue, "linked_segment_id", "") or new_segment_id()
-        if cue is not None:
-            if hasattr(cue, "resolution"):
-                cue.resolution = "accepted"
-            if hasattr(cue, "linked_segment_id"):
-                cue.linked_segment_id = seg_id
-        new_seg = ASRDataSeg(
-            text,
-            item.start_ms,
-            item.end_ms,
-            segment_id=seg_id,
-            source_gap_id=gap_id,
+        inserted_idx, seg_id = self.review_service.accept_gap_cue(
+            cue=cue,
+            text=text,
+            start_ms=item.start_ms,
+            end_ms=item.end_ms,
+            gap_id=gap_id,
         )
-        added_row = list(ASRData([new_seg]).to_json().values())[0]
-        inserted_idx, new_keys = self.model.insert_timed_row(added_row)
-        if self.translation_interface is not None:
-            self.translation_interface._remap_processing_rows(new_keys)
-        self.workspace.dirty = True
-        # Remove accepted cue from pending gap scan rows & sync gap records
-        remaining = [c for c in self.workspace.gap_scan_rows if c is not cue]
-        records = {r["gap_id"]: r for r in self.workspace.gap_records}
-        if hasattr(cue, "to_record"):
-            records[gap_id] = cue.to_record()
-        current = ASRData.from_json(self.model._data).segments
-        self.workspace.set_gap_review_state(sync_gap_records(records.values(), current), scan_rows=remaining)
         if inserted_idx >= 0:
             self.locate_subtitle_at(item.start_ms, seg_id, row_hint=inserted_idx)
         if translate_after and inserted_idx >= 0:
@@ -1832,15 +1807,9 @@ class SubtitleReviewInterface(QWidget):
             if notify_if_missing:
                 InfoBar.warning(self.tr("异常核查"), self.tr("请先加载对应的字幕文件"), parent=self)
             return
-        media = self._resolve_audition_media()
-        report, _ = load_project_shadow_verifier(sub_path, media)
-        gap_records = list(self.workspace.gap_records or ())
-        if not gap_records and Path(sub_path).is_file():
-            gap_records = list(load_gap_store(sub_path).get("records") or ())
-
-        track, _ = load_project_evidence(sub_path, media)
-        if track is None or not track.is_reliable_word_timing():
-            self._loaded_verifier_path = sub_path
+        shadow = self.project_service.load_or_run_shadow_verifier()
+        self._loaded_verifier_path = sub_path
+        if not shadow.has_reliable_evidence or shadow.report is None:
             if notify_if_missing:
                 InfoBar.info(
                     self.tr("异常核查"),
@@ -1850,31 +1819,10 @@ class SubtitleReviewInterface(QWidget):
                 )
             self._refresh_queue()
             return
-
-        if report is None or not report.matches_track(track):
-            report = ASRVerifier().run_shadow(
-                track,
-                gap_records=gap_records,
-                run_secondary=False,
-            )
-            try:
-                if report.telemetry.get("missing_speech_checked"):
-                    save_project_shadow_verifier(report, sub_path, media)
-            except OSError:
-                pass
-        else:
-            report.gap_dedup_summary = deduplicate_against_gap_review(
-                report.evidence,
-                gap_records,
-                audio_hash=report.audio_hash,
-            )
-
-        self._loaded_verifier_path = sub_path
-        self.workspace.set_shadow_report(report)
         if notify_if_missing:
             InfoBar.success(
                 self.tr("异常核查已刷新"),
-                self.tr(f"已加载 {len(report.evidence)} 条 Shadow 诊断记录（已自动按风险分级并折叠低风险项）"),
+                self.tr(f"已加载 {shadow.evidence_count} 条 Shadow 诊断记录（已自动按风险分级并折叠低风险项）"),
                 duration=3500,
                 position=InfoBarPosition.BOTTOM,
                 parent=self,
@@ -2222,10 +2170,7 @@ class SubtitleReviewInterface(QWidget):
     # ------------------------------------------------------------------ Agent Adjudication (FineSub-style)
 
     def _has_agent_undo(self) -> bool:
-        snap = self.workspace.agent_undo_snapshot
-        return bool(snap and snap["project_generation"] == self.workspace.project_generation
-                    and snap["after_rows"] == self.model._data and snap["after_revision"] == self.workspace.state_snapshot
-                    and snap["after_gap_revision"] == self.workspace.gap_review_revision)
+        return self.review_service.has_valid_agent_undo()
 
     def _invalidate_agent_undo(self, *_) -> None:
         if self.workspace.agent_undo_snapshot is not None:
@@ -2480,56 +2425,22 @@ class SubtitleReviewInterface(QWidget):
             InfoBar.info(self.tr("Agent 裁判"), self.tr("裁决列表为空，未修改字幕"), duration=3000, parent=self)
             return
 
-        new_data, remaining_gaps, updated_gap_records, summary = apply_agent_decisions_to_model_data(
-            self.model._data,
+        outcome = self.review_service.apply_agent_bundle(
             manifest_items,
             bundle,
-            gap_scan_rows=self.workspace.gap_scan_rows,
-            gap_records=self.workspace.gap_records,
-            dismissed_ids=self.workspace.dismissed_review_ids,
+            project_id=project_id,
+            target_language=target_language,
             current_alert_keys={
-                item.item_id: item.dismissal_key or item.item_id for item in self._all_items if item.source != "agent"
+                item.item_id: item.dismissal_key or item.item_id
+                for item in self._all_items
+                if item.source != "agent"
             },
-            target_language=target_language, auto_apply_confidences=auto_apply_confidences,
+            auto_apply_confidences=auto_apply_confidences,
         )
-
-        translation = self.translation_interface
-        for advice in summary.advisories.values():
-            advice["project_id"] = project_id
-        if summary.total_applied:
-            pre_snapshot = {
-                "project_generation": self.workspace.project_generation,
-                "model_data": deepcopy(self.model._data), "row_errors": deepcopy(self.model._row_errors),
-                "processing_rows": translation.snapshot_processing_rows() if translation is not None else None,
-                "gap_scan_rows": deepcopy(self.workspace.gap_scan_rows), "gap_records": deepcopy(self.workspace.gap_records),
-                "dismissed_review_ids": set(self.workspace.dismissed_review_ids),
-                "agent_advisories": deepcopy(self.workspace.agent_advisories), "dirty": self.workspace.dirty,
-                "after_rows": deepcopy(new_data), "after_revision": self.workspace.state_snapshot,
-            }
-        elif any(self.workspace.agent_advisories.get(iid) != adv for iid, adv in summary.advisories.items()):
-            self._invalidate_agent_undo()
-
-        # Always merge deferred advisories so user sees medium/low suggestions in inspector
-        for iid, adv in summary.advisories.items():
-            self.workspace.agent_advisories[iid] = adv
-        for iid in summary.dismissed_item_ids:
-            self.workspace.agent_advisories.pop(iid, None)
-
-        if summary.total_applied > 0:
-            self.workspace.dismissed_review_ids.update(summary.dismissal_keys)
-            mapping = summary.row_key_map
-            errors = {
-                mapping[key]: {**error, "row_key": mapping[key]}
-                for key, error in self.model._row_errors.items() if key in mapping and key not in summary.resolved_error_keys
-            }
-            self.model.replace_review_rows(new_data, errors)
-            if translation is not None:
-                translation._remap_processing_rows(mapping)
-            self.workspace.dirty = True
-            self.workspace.set_gap_review_state(updated_gap_records, scan_rows=remaining_gaps)
-            pre_snapshot["after_gap_revision"] = self.workspace.gap_review_revision
-            self.workspace.agent_undo_snapshot = pre_snapshot
-        else:
+        summary = outcome.summary
+        if not outcome.applied_changes:
+            if outcome.advisories_changed:
+                self._invalidate_agent_undo()
             self._refresh_queue()
 
         self._sync_agent_undo_controls()
@@ -2584,19 +2495,10 @@ class SubtitleReviewInterface(QWidget):
         if self.is_processing:
             return False
         self._commit_subtitle_editor()
-        if not self._has_agent_undo():
-            self._invalidate_agent_undo()
+        if not self.review_service.undo_last_agent_bundle():
+            self._sync_agent_undo_controls()
             return False
-        snap = self.workspace.agent_undo_snapshot
-        self.workspace.agent_undo_snapshot = None
-        self.workspace.dismissed_review_ids = set(snap["dismissed_review_ids"])
-        self.model.replace_review_rows(snap["model_data"], snap["row_errors"])
-        if self.translation_interface is not None:
-            self.translation_interface.restore_processing_rows(snap["processing_rows"])
-        self.workspace.set_gap_review_state(snap["gap_records"], scan_rows=snap["gap_scan_rows"])
-        self.workspace.agent_advisories = snap["agent_advisories"]
         self._refresh_queue()
-        self.workspace.dirty = snap["dirty"]
         self._sync_agent_undo_controls()
         self.task_progress.finish(self.tr("已撤销上次 Agent 批改"))
         InfoBar.success(
@@ -2642,7 +2544,7 @@ class SubtitleReviewInterface(QWidget):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        updated = self.model.adopt_corrected_text(rows)
+        updated = self.review_service.adopt_corrected_rows(rows)
         if updated:
             InfoBar.success(self.tr("已采用校正原文"), self.tr(f"已更新 {updated} 行字幕原文"), duration=1500, parent=self)
 
@@ -2653,7 +2555,7 @@ class SubtitleReviewInterface(QWidget):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        rejected, mismatched = self.model.reject_corrected_text(rows)
+        rejected, mismatched = self.review_service.reject_corrected_rows(rows)
         if not rejected:
             return
         if mismatched:
@@ -2669,7 +2571,7 @@ class SubtitleReviewInterface(QWidget):
     def clear_review_notes_rows(self, rows) -> None:
         if self.is_processing:
             return
-        updated = self.model.clear_review_notes(rows)
+        updated = self.review_service.clear_review_notes(rows)
         if updated:
             InfoBar.success(self.tr("已标记复核"), self.tr(f"已清除 {updated} 行复核提示"), duration=1500, parent=self)
 
@@ -2705,7 +2607,7 @@ class SubtitleReviewInterface(QWidget):
     @pyqtSlot(str, str)
     def _on_retranslate_row_updated(self, key: str, translated: str) -> None:
         if self._is_current_operation():
-            self._local_worker.apply_result(self.workspace, key, translated)
+            self.edit_service.apply_retranslate_result(self._local_worker, key, translated)
 
     @pyqtSlot(int)
     def _on_retranslate_finished(self, count: int) -> None:
@@ -2813,125 +2715,73 @@ class SubtitleReviewInterface(QWidget):
             )
 
     def _apply_retranscribed_rows(self, replacements: List[dict], *, write_guards=None) -> List[int]:
-        if self.translation_interface is not None:
-            return self.translation_interface._apply_retranscribed_rows(replacements, write_guards=write_guards)
-        updated: List[int] = []
-        guards = write_guards or {}
-        for item in replacements:
-            if item.get("is_merged"):
-                continue
-            row = int(item.get("row_index", -1))
-            new_text = str(item.get("text") or "").strip()
-            if not new_text:
-                continue
-            guard = item.get("write_guard") or guards.get(str(row + 1))
-            if guard is not None:
-                live_key, _rej = self.workspace.validate_write_guard(
-                    guard,
-                    operation="retranscribe",
-                    check_translation_revision=False,
-                    allow_frozen=False,
-                    candidate_text=new_text,
-                )
-                if live_key is None or not live_key.isdigit():
-                    continue
-                row = int(live_key) - 1
-            elif item.get("segment_id"):
-                row = self.workspace.row_index_for_segment(str(item["segment_id"]))
-            if 0 <= row < self.model.rowCount():
-                self.model.setData(self.model.index(row, 2), new_text)
-                updated.append(row)
-        return sorted(set(updated))
+        return self.edit_service.apply_retranscribed_rows(replacements, write_guards=write_guards)
 
     def insert_row_below(self, row: int) -> None:
-        if self.translation_interface is not None:
-            self.translation_interface.insert_row_below(row)
-            return
         if self.is_processing or not 0 <= row < self.model.rowCount():
             return
         self._commit_subtitle_editor()
-        data_list = list(self.model._data.values())
-        current = data_list[row]
-        start_time = current["end_time"]
-        end_time = (
-            data_list[row + 1]["start_time"]
-            if row + 1 < len(data_list) and data_list[row + 1]["start_time"] > start_time + 200
-            else start_time + 1500
-        )
-        data_list.insert(
-            row + 1,
-            {
-                "start_time": start_time,
-                "end_time": end_time,
-                "original_subtitle": "",
-                "translated_subtitle": "",
-                "segment_id": new_segment_id(),
-            },
-        )
-        self.model.beginResetModel()
-        self.model._data = {str(i): item for i, item in enumerate(data_list, 1)}
-        self.model.endResetModel()
-        self.workspace.dirty = True
+        inserted = self.edit_service.insert_row_below(row)
+        if inserted is not None:
+            new_index = self.model.index(inserted, 2)
+            self.subtitle_table.setCurrentIndex(new_index)
+            self.subtitle_table.edit(new_index)
 
     def delete_selected_rows(self, rows) -> None:
-        if self.translation_interface is not None:
-            self.translation_interface.delete_selected_rows(rows)
-            return
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        selected = set(r for r in rows if 0 <= r < self.model.rowCount())
-        if not selected:
-            return
-        data_list = [item for i, item in enumerate(self.model._data.values()) if i not in selected]
-        self.model.beginResetModel()
-        self.model._data = {str(i): item for i, item in enumerate(data_list, 1)}
-        self.model.endResetModel()
-        self.workspace.dirty = True
+        deleted = self.edit_service.delete_rows(rows)
+        if deleted:
+            InfoBar.success(
+                self.tr("删除成功"),
+                self.tr(f"已删除 {deleted} 行字幕"),
+                duration=1200,
+                parent=self,
+            )
 
     def merge_selected_rows(self, rows) -> None:
-        if self.translation_interface is not None:
-            self.translation_interface.merge_selected_rows(rows)
-            return
         if self.is_processing:
             return
-        rows = sorted(set(rows))
-        if len(rows) < 2 or rows[0] < 0 or rows[-1] >= self.model.rowCount():
-            return
-        data_list = list(self.model._data.values())
-        first_row = data_list[rows[0]]
-        merged_item = {
-            "start_time": first_row["start_time"],
-            "end_time": max(data_list[r]["end_time"] for r in rows),
-            "original_subtitle": " ".join(data_list[r]["original_subtitle"] for r in rows),
-            "translated_subtitle": " ".join(data_list[r]["translated_subtitle"] for r in rows),
-            "segment_id": new_segment_id(),
-            "review_status": "pending",
-        }
-        selected = set(rows)
-        new_data = {}
-        for i, item in enumerate(data_list):
-            if i == rows[0]:
-                new_data[str(len(new_data) + 1)] = merged_item
-            elif i not in selected:
-                new_data[str(len(new_data) + 1)] = item
-        self.workspace.dirty = True
-        self.model.update_all(new_data)
+        self._commit_subtitle_editor()
+        if self.edit_service.merge_rows(rows) is not None:
+            InfoBar.success(
+                self.tr("合并成功"),
+                self.tr("已成功合并选中的字幕行"),
+                duration=1000,
+                parent=self,
+            )
 
     # ------------------------------------------------------------------ Audio & Shortcuts
 
     def _resolve_audition_media(self) -> Optional[str]:
-        for candidate in (
-            self.workspace.audition_media_path,
-            getattr(self.workspace.task, "video_path", None),
-        ):
-            if candidate and Path(candidate).is_file():
-                return str(candidate)
-        from app.view.task_creation_interface import _load_recent_tasks
+        return self.project_service.resolve_media_path()
 
-        media = find_media(self.workspace.subtitle_path, _load_recent_tasks)
-        self.workspace.audition_media_path = media
-        return media
+    def _link_audition_media(self) -> None:
+        if self.is_processing or not self.workspace.subtitle_path:
+            return
+        extensions = " ".join("*" + ext for ext in sorted(MEDIA_SUFFIXES))
+        media, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr("关联原音视频"),
+            str(Path(self.workspace.subtitle_path).parent),
+            self.tr("音视频文件") + f" ({extensions})",
+        )
+        if not media or not Path(media).is_file():
+            return
+        self._commit_subtitle_editor()
+        self.stop_audition()
+        try:
+            self.project_service.link_media(media)
+        except Exception as error:
+            InfoBar.error(self.tr("关联原音视频失败"), str(error), duration=8000, parent=self)
+            return
+        InfoBar.success(
+            self.tr("已关联原音视频"),
+            self.tr("点击「试听」播放当前行原声，或点击「重听」重新识别"),
+            duration=2500,
+            parent=self,
+        )
 
     def _show_missing_audio(self) -> None:
         self.shortcut_hint_label.setText(self.tr("找不到对应的原声，可右键字幕行选择「关联原音视频」"))
@@ -3044,111 +2894,108 @@ class SubtitleReviewInterface(QWidget):
             self.load_subtitle_file(file_path)
 
     def load_subtitle_file(self, file_path: str, layout=None, *, task=None) -> bool:
-        if self.translation_interface is not None:
-            ok = self.translation_interface.load_subtitle_file(file_path, layout=layout, task=task)
-            if ok:
-                self.on_activated()
-            return ok
         if self.is_processing:
             return False
+        self.stop_audition()
         try:
-            from app.view.task_creation_interface import _load_recent_tasks
-
-            video_path = getattr(task, "video_path", None)
-            if not video_path or not Path(video_path).is_file():
-                video_path = find_media(file_path, _load_recent_tasks)
-            data, records, state, path = load_review_subtitle(file_path, layout=layout, video_path=video_path)
-            context, _ = ProjectTranslationContext.load(str(file_path), video_path)
+            self.project_service.load_subtitle_project(file_path, layout=layout, task=task)
         except Exception as error:
             InfoBar.error(self.tr("导入失败"), str(error), duration=5000, parent=self)
             return False
-        self.stop_audition()
-        self.workspace.subtitle_path = file_path
-        self.workspace.task = task
-        self.workspace.audition_media_path = video_path
-        self.workspace.custom_prompt_text = (
-            context.compile_prompt_text() if context.exists_on_disk else cfg.custom_prompt_text.value
-        )
-        self.workspace.state_snapshot = (path, state.state_revision)
-        self.workspace.dirty = False
-        self.workspace.reset_review_ephemera(gap_records=records, dismissed_ids=state.agent_review_dismissals)
-        self.model.update_all(data.to_json())
-        self.workspace.project_loaded.emit(file_path)
         self.on_activated()
         return True
 
     def save_current_subtitle(self, *, notify: bool = True, freeze_all: bool = False) -> Optional[str]:
         self._commit_subtitle_editor()
-        if self.translation_interface is not None:
-            return self.translation_interface.save_current_subtitle(notify=notify, freeze_all=freeze_all)
-        if self.is_processing or not (self.model._data or self.workspace.subtitle_path):
+        if self.is_processing or not (
+            self.model._data
+            or self.workspace.subtitle_path
+            or (self.workspace.pending_synthesis and not self.workspace.dirty)
+        ):
             return None
-        target = getattr(self.workspace.task, "output_path", None) or self.workspace.subtitle_path
+        target = self.project_service.resolve_save_target()
         if not target:
             return None
-        rows_by_id = {}
-        for row in self.model._data.values():
-            sid = row.get("segment_id")
-            if not sid or sid in rows_by_id:
-                sid = row["segment_id"] = new_segment_id()
-            rows_by_id[sid] = row
-        asr_data = ASRData.from_json(self.model._data)
-        layout = cfg.subtitle_layout.value
-        style_str = get_subtitle_style(cfg.subtitle_style_name.value)
-        media = self._resolve_audition_media()
-        state_source = self.workspace.subtitle_path or target
         try:
-            proj_state, state_path = ProjectTranslationState.load(state_source, media)
-            if self.workspace.state_snapshot is not None and self.workspace.state_snapshot != (state_path, proj_state.state_revision):
-                raise StateConflictError(self.tr("项目已被修改，请重新打开字幕并核对后保存"))
-            for seg in asr_data.segments:
-                if freeze_all and seg.translated_text and not seg.translation_language:
-                    seg.translation_language = self._agent_target_language()
-            proj_state.sync_from_segments(
-                asr_data.segments, freeze_all=freeze_all, action="confirm_freeze" if freeze_all else "manual_save",
+            result = self.project_service.save_project_subtitle(
+                target,
+                freeze_all=freeze_all,
+                is_main_output=True,
+                default_language=self._agent_target_language(),
             )
-            proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
-            with proj_state.saving(state_path):
-                if target.lower().endswith(".ass"):
-                    asr_data.to_ass(style_str, layout, target)
-                else:
-                    asr_data.save(target, ass_style=style_str, layout=layout)
-                if not asr_data.segments or self.workspace.gap_records or gap_store_path(target).exists():
-                    save_gap_store(target, self.workspace.gap_records, subtitles=asr_data.segments)
-                remember_media(target, media)
-                remember_translation_project(target, state_source, media)
-        except (OSError, StateConflictError, ValueError) as exc:
+        except Exception as exc:
             self._report_local_error(self.tr("保存失败"), str(exc))
             return None
-        self.workspace.state_snapshot = (state_path, proj_state.state_revision)
-        for seg in asr_data.segments:
-            row = rows_by_id[seg.segment_id]
-            row["review_status"] = seg.review_status
-            row["basis_text_hash"] = seg.basis_text_hash
-            row["basis_status"] = seg.basis_status
-            row["row_version"] = seg.row_version
-            row["translation_language"] = seg.translation_language
-        self.workspace.dirty = False
         self._sync_agent_undo_controls()
         if notify:
-            InfoBar.success(self.tr("保存成功"), self.tr("字幕已保存至: ") + target, duration=2500, parent=self)
-        return target
+            InfoBar.success(self.tr("保存成功"), self.tr("字幕已保存至: ") + result.target_path, duration=2500, parent=self)
+        return result.target_path
 
     def on_save_format_clicked(self, fmt: str) -> None:
+        if self.is_processing:
+            return
         self._commit_subtitle_editor()
-        if self.translation_interface is not None:
-            self.translation_interface.on_save_format_clicked(fmt)
+        if not self.workspace.subtitle_path:
+            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
+            return
+        task_output = getattr(self.workspace.task, "output_path", None)
+        default_dir = Path(task_output).parent if task_output else Path(self.workspace.subtitle_path).parent
+        default_stem = clean_subtitle_stem(
+            self.workspace.subtitle_path,
+            getattr(self.workspace.task, "video_path", None),
+        )
+        default_path = str(default_dir / f"{default_stem}.{fmt}")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            self.tr("保存字幕文件"),
+            default_path,
+            f"{self.tr('字幕文件')} (*.{fmt})",
+        )
+        if not file_path or self.is_processing:
+            return
+        try:
+            self.project_service.export_subtitle_to_path(file_path)
+            self._sync_agent_undo_controls()
+            InfoBar.success(self.tr("保存成功"), self.tr("字幕已保存至:") + file_path, duration=3000, parent=self)
+        except Exception as exc:
+            InfoBar.error(self.tr("保存失败"), self.tr("保存字幕文件失败: ") + str(exc), duration=5000, parent=self)
 
     def on_export_all_layouts_clicked(self) -> None:
+        if self.is_processing:
+            return
         self._commit_subtitle_editor()
-        if self.translation_interface is not None:
-            self.translation_interface.on_export_all_layouts_clicked()
+        if not self.model._data:
+            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
+            return
+        task_output = getattr(self.workspace.task, "output_path", None)
+        default_dir = str(
+            Path(task_output).parent
+            if task_output
+            else (Path(self.workspace.subtitle_path).parent if self.workspace.subtitle_path else Path.cwd())
+        )
+        folder = QFileDialog.getExistingDirectory(self, self.tr("选择导出文件夹"), default_dir)
+        if not folder or self.is_processing:
+            return
+        try:
+            asr_data = ASRData.from_json(self.model._data)
+            stem = clean_subtitle_stem(
+                self.workspace.subtitle_path or "subtitle.srt",
+                getattr(self.workspace.task, "video_path", None),
+            )
+            written = self.project_service.export_all_layouts_to_dir(asr_data, Path(folder), stem)
+            InfoBar.success(
+                self.tr("导出成功"),
+                self.tr(f"已导出 {len(written)} 种排布字幕至: ") + folder,
+                duration=3500,
+                parent=self,
+            )
+        except Exception as exc:
+            InfoBar.error(self.tr("导出失败"), self.tr("导出全部排布失败: ") + str(exc), duration=5000, parent=self)
 
     def on_open_folder_clicked(self) -> None:
-        if self.translation_interface is not None:
-            self.translation_interface.on_open_folder_clicked()
-            return
-        path = getattr(self.workspace.task, "output_path", None) or self.workspace.subtitle_path
+        output = getattr(self.workspace.task, "output_path", None)
+        source = self.workspace.subtitle_path or getattr(self.workspace.task, "subtitle_path", None)
+        path = output if output and Path(output).exists() else source
         if not path:
             InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
             return
@@ -3204,11 +3051,10 @@ class SubtitleReviewInterface(QWidget):
         mp_act.triggered.connect(lambda: self.retranscribe_selected_rows(rows, multipass_mode=True, auto_chinese_gloss=True))
         menu.addAction(mp_act)
 
-        if self.translation_interface is not None:
-            link_act = Action(FIF.FOLDER, self.tr("关联原音视频"))
-            link_act.setEnabled(bool(self.workspace.subtitle_path))
-            link_act.triggered.connect(self.translation_interface._link_audition_media)
-            menu.addAction(link_act)
+        link_act = Action(FIF.FOLDER, self.tr("关联原音视频"))
+        link_act.setEnabled(bool(self.workspace.subtitle_path))
+        link_act.triggered.connect(self._link_audition_media)
+        menu.addAction(link_act)
 
         menu.addSeparator()
 

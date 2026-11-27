@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -81,6 +81,10 @@ class SubtitleWorkspace(QObject):
     review_state_changed = pyqtSignal()
     revisions_changed = pyqtSignal()
     stale_write_rejected = pyqtSignal(object)  # StaleWriteRejection
+    structural_edit_occurred = pyqtSignal()
+    processing_rows_remapped = pyqtSignal(dict)
+    processing_rows_restored = pyqtSignal(object)
+    project_context_loaded = pyqtSignal(object)
 
     def __init__(self, model=None, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -111,8 +115,44 @@ class SubtitleWorkspace(QObject):
         self.ephemeral_asr_diagnostics: Dict[str, dict] = {}
         self._dirty: bool = False
         self._processing_owner: Optional[QObject] = None
+        self._processing_snapshot_provider: Optional[Callable[[], dict]] = None
+        self._edit_service: Any = None
+        self._project_service: Any = None
+        self._review_service: Any = None
         if model is not None:
             self.bind_model(model)
+
+    @property
+    def edit_service(self):
+        if self._edit_service is None:
+            from app.application.subtitle_edit_service import SubtitleEditService
+
+            self._edit_service = SubtitleEditService(self)
+        return self._edit_service
+
+    @property
+    def project_service(self):
+        if self._project_service is None:
+            from app.application.project_service import ProjectService
+
+            self._project_service = ProjectService(self)
+        return self._project_service
+
+    @property
+    def review_service(self):
+        if self._review_service is None:
+            from app.application.review_service import ReviewService
+
+            self._review_service = ReviewService(self, self.edit_service)
+        return self._review_service
+
+    def register_processing_snapshot_provider(self, provider: Optional[Callable[[], dict]]) -> None:
+        self._processing_snapshot_provider = provider
+
+    def snapshot_processing_rows(self) -> Optional[dict]:
+        if self._processing_snapshot_provider is None:
+            return None
+        return self._processing_snapshot_provider()
 
     @property
     def model(self):

@@ -159,6 +159,10 @@ class SubtitleInterface(QWidget):
         elif workspace.model is None:
             workspace.model = SubtitleTableModel("")
         self.workspace = workspace
+        self.edit_service = workspace.edit_service
+        self.project_service = workspace.project_service
+        self.review_service = workspace.review_service
+        self.workspace.register_processing_snapshot_provider(self.snapshot_processing_rows)
         if not self.workspace.custom_prompt_text:
             self.workspace.custom_prompt_text = cfg.custom_prompt_text.value
 
@@ -991,6 +995,13 @@ class SubtitleInterface(QWidget):
 
     def _setup_signals(self):
         self.workspace.processing_changed.connect(self._sync_processing_controls)
+        self.workspace.structural_edit_occurred.connect(
+            lambda: self._clear_failure_state(clear_skips=True)
+        )
+        self.workspace.processing_rows_remapped.connect(self._remap_processing_rows)
+        self.workspace.processing_rows_restored.connect(self.restore_processing_rows)
+        self.workspace.project_context_loaded.connect(self._apply_project_context)
+        self.workspace.dirty_changed.connect(lambda _flag: self._refresh_confirm_banner())
         signalBus.subtitle_layout_changed.connect(self.on_subtitle_layout_changed)
         signalBus.target_language_changed.connect(self.on_target_language_changed)
         signalBus.subtitle_optimization_changed.connect(
@@ -1346,21 +1357,7 @@ class SubtitleInterface(QWidget):
         )
 
     def _resolve_save_target(self) -> str | None:
-        task_video = getattr(self.task, "video_path", None)
-        task_output = getattr(self.task, "output_path", None)
-        task_need_next = bool(getattr(self.task, "need_next_task", False))
-        video_path = self._pending_synthesis[0] if self._pending_synthesis else task_video
-        if self._pending_synthesis or (task_need_next and video_path):
-            base_stem = clean_subtitle_stem(self.subtitle_path or video_path, video_path)
-            if cfg.soft_subtitle.value:
-                return str(Path(video_path).parent / f"{base_stem}.srt")
-            if task_output and str(task_output).lower().endswith(".ass"):
-                return task_output
-            parent = Path(self.subtitle_path).parent if self.subtitle_path else Path(video_path).parent
-            return str(parent / f"{base_stem}.ass")
-        if task_output:
-            return task_output
-        return self.subtitle_path
+        return self.project_service.resolve_save_target()
 
     def save_current_subtitle(self, *, notify: bool = True, freeze_all: bool = False) -> str | None:
         """将当前表格中的最新修改同步保存到主输出字幕文件，并持久化项目审校/冻结状态。"""
@@ -1377,88 +1374,30 @@ class SubtitleInterface(QWidget):
         return self._save_project_subtitle(target_path, notify=notify, freeze_all=freeze_all)
 
     def _project_subtitle_paths(self) -> set[Path]:
-        paths = (
-            self.subtitle_path, self._resolve_save_target(), getattr(self.task, "output_path", None),
-            self._pending_synthesis[1] if self._pending_synthesis else None,
-        )
-        return {Path(path).resolve() for path in paths if path}
+        return self.project_service.project_subtitle_paths()
 
     def _save_project_subtitle(
         self, target_path: str, *, notify: bool, freeze_all: bool, is_main_output: bool = True,
     ) -> str | None:
-        subtitle_written = False
         try:
-            rows_by_id = {}
-            for row in self.model._data.values():
-                sid = row.get("segment_id")
-                if not sid or sid in rows_by_id:
-                    sid = row["segment_id"] = new_segment_id()
-                rows_by_id[sid] = row
-            asr_data = ASRData.from_json(self.model._data)
-            layout = cfg.subtitle_layout.value
-            style_str = get_subtitle_style(cfg.subtitle_style_name.value)
-            media_path = self._resolve_audition_media()
-            state_source = self.subtitle_path or target_path
-            proj_state, state_path = ProjectTranslationState.load(state_source, media_path)
-            if self._state_snapshot is not None and self._state_snapshot != (state_path, proj_state.state_revision):
-                raise StateConflictError(self.tr("项目已被修改，请重新打开字幕并核对后保存"))
-            for seg in asr_data.segments:
-                if freeze_all and seg.translated_text and not seg.translation_language:
-                    seg.translation_language = cfg.target_language.value.value
-            proj_state.sync_from_segments(
-                asr_data.segments, freeze_all=freeze_all,
-                action="confirm_freeze" if freeze_all else "manual_save",
+            result = self.project_service.save_project_subtitle(
+                target_path,
+                freeze_all=freeze_all,
+                is_main_output=is_main_output,
             )
-            proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
-            with proj_state.saving(state_path):
-                if target_path.lower().endswith(".ass"):
-                    asr_data.to_ass(style_str, layout, target_path)
-                else:
-                    asr_data.save(target_path, ass_style=style_str, layout=layout)
-                subtitle_written = True
-                if not asr_data.segments or self._gap_records or gap_store_path(target_path).exists():
-                    save_gap_store(target_path, self._gap_records, subtitles=asr_data.segments)
-                remember_media(target_path, media_path)
-                remember_translation_project(target_path, state_source, media_path)
-
-            self._state_snapshot = (state_path, proj_state.state_revision)
-            for seg in asr_data.segments:
-                row = rows_by_id[seg.segment_id]
-                row["review_status"] = seg.review_status
-                row["basis_text_hash"] = seg.basis_text_hash
-                row["basis_status"] = seg.basis_status
-                row["row_version"] = seg.row_version
-                row["translation_language"] = seg.translation_language
-            if is_main_output and self.task is not None:
-                self.task.output_path = target_path
-                sub_cfg = getattr(self.task, "subtitle_config", None)
-                if sub_cfg is not None:
-                    sub_cfg.subtitle_layout = layout
-                    sub_cfg.subtitle_style = style_str
-                if cfg.export_all_layouts.value and sub_cfg is not None and getattr(sub_cfg, "need_translate", False):
-                    self._export_all_layouts_to_dir(
-                        asr_data,
-                        Path(target_path).parent,
-                        clean_subtitle_stem(self.subtitle_path or target_path, getattr(self.task, "video_path", None)),
-                        skip_path=Path(target_path),
-                    )
-            if is_main_output:
-                if self._pending_synthesis is not None:
-                    self._pending_synthesis = (self._pending_synthesis[0], target_path)
-                self._dirty = False
             self._refresh_confirm_banner()
             self.status_label.setText(self.tr("已保存字幕"))
             if notify:
                 InfoBar.success(
                     self.tr("保存成功"),
-                    self.tr("字幕已同步保存至: ") + target_path,
+                    self.tr("字幕已同步保存至: ") + result.target_path,
                     duration=2500,
                     parent=self,
                 )
-            return target_path
+            return result.target_path
         except Exception as exc:
-            self._dirty = True
             self._refresh_confirm_banner()
+            subtitle_written = bool(getattr(exc, "_subtitle_written", False))
             message = self.tr("字幕文件已写入，但审校状态或关联信息保存失败：") if subtitle_written else self.tr("保存失败：")
             InfoBar.error(
                 self.tr("保存失败"),
@@ -1493,21 +1432,7 @@ class SubtitleInterface(QWidget):
             )
 
     def _export_all_layouts_to_dir(self, asr_data: ASRData, directory: Path, stem: str, *, skip_path: Path | None = None):
-        protected_paths = self._project_subtitle_paths()
-        if skip_path is not None:
-            protected_paths.add(skip_path.resolve())
-        media_path = self._resolve_audition_media()
-        style_str = get_subtitle_style(cfg.subtitle_style_name.value)
-        written = []
-        for layout_name in ("原文在上", "译文在上", "仅原文", "仅译文"):
-            out_path = directory / f"{stem}-{layout_name}.srt"
-            if out_path.resolve() in protected_paths:
-                continue
-            asr_data.save(str(out_path), ass_style=style_str, layout=layout_name)
-            remember_media(str(out_path), media_path)
-            remember_translation_project(out_path, self.subtitle_path, media_path)
-            written.append(out_path)
-        return written
+        return self.project_service.export_all_layouts_to_dir(asr_data, directory, stem, skip_path=skip_path)
 
     def on_export_all_layouts_clicked(self):
         """按需一次性导出 4 种排布的 SRT 字幕文件。"""
@@ -1712,26 +1637,8 @@ class SubtitleInterface(QWidget):
             return
 
         try:
-            resolved = Path(file_path).resolve()
-            if resolved in self._project_subtitle_paths():
-                main_path = self._resolve_save_target()
-                self._save_project_subtitle(
-                    file_path, notify=True, freeze_all=False,
-                    is_main_output=bool(main_path and resolved == Path(main_path).resolve()),
-                )
-                return
-            # 转换并保存字幕
-            asr_data = ASRData.from_json(self.model._data)
-            layout = cfg.subtitle_layout.value
-
-            if file_path.endswith(".ass"):
-                style_str = get_subtitle_style(cfg.subtitle_style_name.value)
-                asr_data.to_ass(style_str, layout, file_path)
-            else:
-                asr_data.save(file_path, layout=layout)
-            if not asr_data.segments or self._gap_records or gap_store_path(file_path).exists():
-                save_gap_store(file_path, self._gap_records, subtitles=asr_data.segments)
-            remember_media(file_path, self._resolve_audition_media())
+            self.project_service.export_subtitle_to_path(file_path)
+            self._refresh_confirm_banner()
             InfoBar.success(
                 self.tr("保存成功"),
                 self.tr(f"字幕已保存至:") + file_path,
@@ -1739,6 +1646,7 @@ class SubtitleInterface(QWidget):
                 parent=self,
             )
         except Exception as e:
+            self._refresh_confirm_banner()
             InfoBar.error(
                 self.tr("保存失败"),
                 self.tr("保存字幕文件失败: ") + str(e),
@@ -1765,32 +1673,17 @@ class SubtitleInterface(QWidget):
     def load_subtitle_file(self, file_path, layout=None, *, task=None):
         if self.is_processing:
             return False
+        self.stop_audition()
         try:
-            from app.view.task_creation_interface import _load_recent_tasks
-            video_path = getattr(task, "video_path", None)
-            if not video_path or not Path(video_path).is_file():
-                video_path = find_media(file_path, _load_recent_tasks)
-            ctx, _ = ProjectTranslationContext.load(file_path, video_path)
-            data, records, state, state_path = load_review_subtitle(file_path, layout=layout, video_path=video_path)
+            self.project_service.load_subtitle_project(file_path, layout=layout, task=task)
         except Exception as error:
             title = self.tr("无法启动任务") if task is not None else self.tr("导入失败")
             InfoBar.error(title, str(error), duration=5000, parent=self)
             return False
-        self.stop_audition()
-        self._audition_media_path = video_path
         self._clear_confirm_state()
-        self._clear_failure_state(clear_skips=True)
-        self._dirty = False
-        self.subtitle_path = file_path
-        self.task = task
-        self._state_snapshot = (state_path, state.state_revision)
-        self.workspace.reset_review_ephemera(gap_records=records, dismissed_ids=state.agent_review_dismissals)
-        self.model.update_all(data.to_json())
         self.start_button.setEnabled(True)
         self.task_progress.reset(self.tr("已加载文件"))
         self._prepare_audition()
-        self._apply_project_context(ctx)
-        self.workspace.project_loaded.emit(str(file_path))
         return True
 
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -1897,46 +1790,18 @@ class SubtitleInterface(QWidget):
             InfoBar.warning(self.tr("异常核查"), self.tr("请先加载对应的字幕文件"), parent=self)
             return
         from app.components.shadow_verifier_dialog import ShadowVerifierDialog
-        from app.core.bk_asr.asr_evidence import load_project_evidence
-        from app.core.bk_asr.asr_verifier import (
-            ASRVerifier,
-            deduplicate_against_gap_review,
-            load_project_shadow_verifier,
-            save_project_shadow_verifier,
-        )
 
-        media = self._resolve_audition_media()
-        report, _rep_path = load_project_shadow_verifier(self.subtitle_path, media)
-        gap_records = list(self._gap_records or ())
-        if not gap_records and Path(self.subtitle_path).is_file():
-            gap_records = list(load_gap_store(self.subtitle_path).get("records") or ())
-
-        track, _ev_path = load_project_evidence(self.subtitle_path, media)
-        if track is None or not track.is_reliable_word_timing():
+        shadow = self.project_service.load_or_run_shadow_verifier()
+        if not shadow.has_reliable_evidence or shadow.report is None:
             InfoBar.info(
                 self.tr("异常核查"), self.tr("当前项目尚无可核对的词级 ASR 证据"), parent=self,
             )
             return
-        if report is None or not report.matches_track(track):
-            report = ASRVerifier().run_shadow(
-                track,
-                gap_records=gap_records,
-                run_secondary=False,
-            )
-            try:
-                if report.telemetry.get("missing_speech_checked"):
-                    save_project_shadow_verifier(report, self.subtitle_path, media)
-            except OSError:
-                pass
-        else:
-            report.gap_dedup_summary = deduplicate_against_gap_review(
-                report.evidence,
-                gap_records,
-                audio_hash=report.audio_hash,
-            )
 
         self.stop_audition()
-        dialog = ShadowVerifierDialog(report, media_path=media, parent=self)
+        dialog = ShadowVerifierDialog(
+            shadow.report, media_path=self._resolve_audition_media(), parent=self
+        )
         dialog.locate_requested.connect(self.locate_subtitle_at)
         try:
             dialog.exec_()
@@ -1975,22 +1840,7 @@ class SubtitleInterface(QWidget):
                 InfoBar.warning(self.tr("漏句复查"), self.tr("字幕已更新，请重新复查"), parent=self)
                 return
             if additions:
-                added_json = list(ASRData(additions).to_json().values())
-                added_tokens = {
-                    (row.get("segment_id"), row.get("source_gap_id"), row["start_time"], row["end_time"], row["original_subtitle"])
-                    for row in added_json
-                }
-                rows = [*snapshot.values(), *added_json]
-                rows.sort(key=lambda row: row["start_time"])
-                self._clear_failure_state(clear_skips=True)
-                self.model.beginResetModel()
-                self.model._data = {str(i): row for i, row in enumerate(rows, 1)}
-                self.model.endResetModel()
-                inserted_rows = [
-                    idx for idx, row in enumerate(rows)
-                    if (row.get("segment_id"), row.get("source_gap_id"), row["start_time"], row["end_time"], row["original_subtitle"]) in added_tokens
-                ]
-                self._dirty = True
+                inserted_rows = self.edit_service.insert_gap_cues(additions, base_snapshot=snapshot)
                 self._refresh_confirm_banner()
                 self.status_label.setText(self.tr("已加入 %s 条漏句，请保存字幕") % len(additions))
             if records or dialog.scan_completed is True:
@@ -2064,15 +1914,7 @@ class SubtitleInterface(QWidget):
         return super().eventFilter(obj, event)
 
     def _resolve_audition_media(self) -> str | None:
-        for candidate in (
-            self._audition_media_path,
-            getattr(self.task, "video_path", None),
-        ):
-            if candidate and Path(candidate).is_file():
-                return str(candidate)
-        from app.view.task_creation_interface import _load_recent_tasks
-        self._audition_media_path = find_media(self.subtitle_path, _load_recent_tasks)
-        return self._audition_media_path
+        return self.project_service.resolve_media_path()
 
     def _show_missing_audio(self):
         self.shortcut_hint_label.setText(self.tr("找不到对应的原声，可右键字幕行选择「关联原音视频」"))
@@ -2085,46 +1927,21 @@ class SubtitleInterface(QWidget):
         if self.is_processing or not self.subtitle_path:
             return
         extensions = " ".join("*" + ext for ext in sorted(MEDIA_SUFFIXES))
-        media, _ = QFileDialog.getOpenFileName(self, self.tr("关联原音视频"),
-                                              str(Path(self.subtitle_path).parent),
-                                              self.tr("音视频文件") + f" ({extensions})")
+        media, _ = QFileDialog.getOpenFileName(
+            self,
+            self.tr("关联原音视频"),
+            str(Path(self.subtitle_path).parent),
+            self.tr("音视频文件") + f" ({extensions})",
+        )
         if not media or not Path(media).is_file():
             return
         self._commit_subtitle_editor()
+        self.stop_audition()
         try:
-            state, path = ProjectTranslationState.load(self.subtitle_path, media)
-            snapshot = (path, state.state_revision)
-            ctx, _ = ProjectTranslationContext.load(self.subtitle_path, media)
-            restored_rows = None
-            project_changed = snapshot != self._state_snapshot
-            if project_changed and self._dirty and self._state_snapshot and path == self._state_snapshot[0]:
-                raise StateConflictError(self.tr("项目状态已在其他窗口修改，请核对后再关联"))
-            if project_changed and state.segments:
-                data = ASRData.from_json(self.model._data)
-                recovery = state.restore_into_segments(data.segments, prefer_project_frozen=True)
-                recheck_ignored_cues(data.segments)
-                if recovery.ambiguous_indices:
-                    raise StateConflictError(self.tr("字幕行与项目记录无法唯一匹配，请核对时间轴后再关联"))
-                restored_rows = data.to_json()
-                if self._dirty and restored_rows != self.model._data:
-                    raise StateConflictError(self.tr("关联此媒体会替换表格中的未保存修改，请先保存当前字幕"))
-                records = sync_gap_records(self._gap_records, data.segments)
-            remember_media(self.subtitle_path, media)
+            self.project_service.link_media(media)
         except Exception as error:
             InfoBar.error(self.tr("关联原音视频失败"), str(error), duration=8000, parent=self)
             return
-
-        self.stop_audition()
-        self._audition_media_path = media
-        if project_changed:
-            was_dirty = self._dirty
-            self._clear_failure_state(clear_skips=True)
-            self._dirty = was_dirty
-        self._state_snapshot = snapshot
-        if restored_rows is not None:
-            self._gap_records = records
-            self.model.update_all(restored_rows)
-        self._apply_project_context(ctx)
         InfoBar.success(
             self.tr("已关联原音视频"),
             self.tr("点击「试听」播放当前行原声，或点击「重听」重新识别"),
@@ -2307,7 +2124,7 @@ class SubtitleInterface(QWidget):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        rejected, mismatched = self.model.reject_corrected_text(rows)
+        rejected, mismatched = self.review_service.reject_corrected_rows(rows)
         if not rejected:
             return
         if mismatched:
@@ -2430,104 +2247,13 @@ class SubtitleInterface(QWidget):
         *,
         write_guards: dict[str, AsyncWriteGuard] | None = None,
     ) -> list[int]:
-        """Apply adopted re-transcription replacements (supporting single rows or merged span).
-
-        When `write_guards` (or `segment_id`) is supplied, validates each target segment against
-        live workspace revisions and resolves live row positions by `segment_id`.
-        """
-        merged_items = [item for item in replacements if item.get("is_merged")]
-        single_items = [item for item in replacements if not item.get("is_merged")]
-        updated_rows: list[int] = []
-        guards = write_guards or {}
-
-        if merged_items:
-            merged = merged_items[0]
-            raw_source_rows = sorted(set(int(r) for r in (merged.get("source_rows") or ())))
-            if guards:
-                live_rows: list[int] = []
-                for orig_r in raw_source_rows:
-                    guard = guards.get(str(orig_r + 1))
-                    if guard is None:
-                        return []
-                    live_key, _rej = self.workspace.validate_write_guard(
-                        guard,
-                        operation="retranscribe",
-                        check_translation_revision=False,
-                        allow_frozen=False,
-                        candidate_text=str(merged.get("text") or "").strip(),
-                    )
-                    if live_key is None or not live_key.isdigit():
-                        return []
-                    live_rows.append(int(live_key) - 1)
-                source_rows = sorted(set(live_rows))
-            else:
-                source_rows = sorted(set(r for r in raw_source_rows if 0 <= r < self.model.rowCount()))
-            if not source_rows:
-                return []
-            data_list = list(self.model._data.values())
-            first_row = data_list[source_rows[0]]
-            new_text = str(merged.get("text") or "").strip()
-            merged_item = {
-                "start_time": int(merged.get("start_ms", first_row["start_time"])),
-                "end_time": int(merged.get("end_ms", max(data_list[r]["end_time"] for r in source_rows))),
-                "original_subtitle": new_text,
-                "translated_subtitle": "",
-                "segment_id": new_segment_id(),
-                "edit_origin": "user_edited",
-                "review_status": "pending",
-                "translation_note": self.tr("原文已重听合并替换，请核对或按新原文重译"),
-            }
-            if first_row.get("source_gap_id"):
-                merged_item["source_gap_id"] = first_row["source_gap_id"]
-            selected = set(source_rows)
-            new_data = {}
-            inserted_index = -1
-            for i, item in enumerate(data_list):
-                if i == source_rows[0]:
-                    inserted_index = len(new_data)
-                    new_data[str(inserted_index + 1)] = merged_item
-                elif i not in selected:
-                    new_data[str(len(new_data) + 1)] = item
-            self._clear_failure_state(clear_skips=True)
-            self._dirty = True
-            self.model.update_all(new_data)
-            if self._gap_records:
-                current = ASRData.from_json(self.model._data).segments
-                self._gap_records = sync_gap_records(self._gap_records, current)
-            if inserted_index >= 0:
-                updated_rows.append(inserted_index)
-            return updated_rows
-
-        for item in single_items:
-            row = int(item.get("row_index", -1))
-            new_text = str(item.get("text") or "").strip()
-            if not new_text:
-                continue
-            guard = item.get("write_guard") or guards.get(str(row + 1))
-            if guard is not None:
-                live_key, _rej = self.workspace.validate_write_guard(
-                    guard,
-                    operation="retranscribe",
-                    check_translation_revision=False,
-                    allow_frozen=False,
-                    candidate_text=new_text,
-                )
-                if live_key is None or not live_key.isdigit():
-                    continue
-                row = int(live_key) - 1
-            elif item.get("segment_id"):
-                row = self.workspace.row_index_for_segment(str(item["segment_id"]))
-            if not (0 <= row < self.model.rowCount()):
-                continue
-            self.model.setData(self.model.index(row, 2), new_text)
-            updated_rows.append(row)
-        return sorted(set(updated_rows))
+        return self.edit_service.apply_retranscribed_rows(replacements, write_guards=write_guards)
 
     def adopt_corrected_rows(self, rows):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        updated = self.model.adopt_corrected_text(rows)
+        updated = self.review_service.adopt_corrected_rows(rows)
         if updated:
             InfoBar.success(
                 self.tr("已采用校正原文"),
@@ -2542,7 +2268,7 @@ class SubtitleInterface(QWidget):
     def clear_review_notes_rows(self, rows):
         if self.is_processing:
             return
-        updated = self.model.clear_review_notes(rows)
+        updated = self.review_service.clear_review_notes(rows)
         if updated:
             InfoBar.success(
                 self.tr("已标记复核"),
@@ -2588,7 +2314,7 @@ class SubtitleInterface(QWidget):
 
     def _on_retranslate_row_updated(self, key: str, translated: str):
         if self._is_current_retranslation():
-            self.retranslate_thread.apply_result(self.workspace, key, translated)
+            self.edit_service.apply_retranslate_result(self.retranslate_thread, key, translated)
 
     def _on_retranslate_finished(self, count: int):
         if not self._is_current_retranslation():
@@ -2627,29 +2353,11 @@ class SubtitleInterface(QWidget):
         if self.is_processing or not 0 <= row < self.model.rowCount():
             return
         self._commit_subtitle_editor()
-        data_list = list(self.model._data.values())
-        current = data_list[row]
-        start_time = current["end_time"]
-        if row + 1 < len(data_list) and data_list[row + 1]["start_time"] > start_time + 200:
-            end_time = data_list[row + 1]["start_time"]
-        else:
-            end_time = start_time + 1500
-        new_item = {
-            "start_time": start_time,
-            "end_time": end_time,
-            "original_subtitle": "",
-            "translated_subtitle": "",
-            "segment_id": new_segment_id(),
-        }
-        data_list.insert(row + 1, new_item)
-        new_data = {str(i): item for i, item in enumerate(data_list, 1)}
-        self._clear_failure_state(clear_skips=True)
-        self.model.beginResetModel()
-        self.model._data = new_data
-        self.model.endResetModel()
-        self._dirty = True
+        inserted = self.edit_service.insert_row_below(row)
+        if inserted is None:
+            return
         self._refresh_confirm_banner()
-        new_index = self.model.index(row + 1, 2)
+        new_index = self.model.index(inserted, 2)
         self.subtitle_table.setCurrentIndex(new_index)
         self.subtitle_table.edit(new_index)
 
@@ -2658,23 +2366,13 @@ class SubtitleInterface(QWidget):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        selected = set(r for r in rows if 0 <= r < self.model.rowCount())
-        if not selected:
+        deleted = self.edit_service.delete_rows(rows)
+        if not deleted:
             return
-        data_list = [item for i, item in enumerate(self.model._data.values()) if i not in selected]
-        new_data = {str(i): item for i, item in enumerate(data_list, 1)}
-        self._clear_failure_state(clear_skips=True)
-        self.model.beginResetModel()
-        self.model._data = new_data
-        self.model.endResetModel()
-        self._dirty = True
         self._refresh_confirm_banner()
-        if self._gap_records:
-            current = ASRData.from_json(self.model._data).segments
-            self._gap_records = sync_gap_records(self._gap_records, current)
         InfoBar.success(
             self.tr("删除成功"),
-            self.tr(f"已删除 {len(selected)} 行字幕"),
+            self.tr(f"已删除 {deleted} 行字幕"),
             duration=1200,
             parent=self,
         )
@@ -2684,60 +2382,8 @@ class SubtitleInterface(QWidget):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        rows = sorted(set(rows))
-        if len(rows) < 2 or rows[0] < 0 or rows[-1] >= self.model.rowCount():
+        if self.edit_service.merge_rows(rows) is None:
             return
-
-        # 获取选中行的数据
-        data = self.model._data
-        data_list = list(data.values())
-
-        # 获取第一行和最后一行的时间戳
-        first_row = data_list[rows[0]]
-        start_time = first_row["start_time"]
-        end_time = max(data_list[row]["end_time"] for row in rows)
-
-        # 合并字幕内容
-        original_subtitles = []
-        translated_subtitles = []
-        for row in rows:
-            item = data_list[row]
-            original_subtitles.append(item["original_subtitle"])
-            translated_subtitles.append(item["translated_subtitle"])
-
-        merged_original = " ".join(original_subtitles)
-        merged_translated = " ".join(translated_subtitles)
-
-        # 创建新的合并后的字幕项
-        merged_item = {
-            "start_time": start_time,
-            "end_time": end_time,
-            "original_subtitle": merged_original,
-            "translated_subtitle": merged_translated,
-        }
-        merged_item["segment_id"] = new_segment_id()
-        merged_item["review_status"] = "pending"
-        languages = {data_list[r].get("translation_language") for r in rows if data_list[r]["translated_subtitle"]}
-        if len(languages) == 1 and None not in languages:
-            merged_item["translation_language"] = languages.pop()
-        if first_row.get("source_gap_id"):
-            merged_item["source_gap_id"] = first_row["source_gap_id"]
-
-        # Keep unselected rows even when the selection is not contiguous.
-        new_data = {}
-        selected = set(rows)
-        for i, item in enumerate(data_list):
-            if i == rows[0]:
-                new_data[str(len(new_data) + 1)] = merged_item
-            elif i not in selected:
-                new_data[str(len(new_data) + 1)] = item
-
-        # 更新模型数据
-        self._clear_failure_state(clear_skips=True)
-        self._dirty = True
-        self.model.update_all(new_data)
-
-        # 显示成功提示
         InfoBar.success(
             self.tr("合并成功"),
             self.tr("已成功合并选中的字幕行"),

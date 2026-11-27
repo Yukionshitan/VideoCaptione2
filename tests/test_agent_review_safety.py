@@ -640,8 +640,7 @@ class AgentReviewStateTests(_IsolatedCase):
                     self.assertFalse(acquired)
                     return save_gap_store(path, records, subtitles=subtitles)
 
-                owner = "subtitle_interface" if shared else "subtitle_review_interface"
-                with patch(f"app.view.{owner}.save_gap_store", side_effect=save_under_lock) as save:
+                with patch("app.application.project_service.save_gap_store", side_effect=save_under_lock) as save:
                     self.assertEqual(left.save_current_subtitle(notify=False), str(sub))
                     self.assertTrue(right.load_subtitle_file(str(sub), layout="原文在上"))
                     pack = self.export(right)
