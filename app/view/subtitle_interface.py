@@ -188,6 +188,7 @@ class SubtitleInterface(QWidget):
         self.retranslate_thread = None
         self._retranslate_applied_count = 0
         self._retranslate_rejected_count = 0
+        self._last_bottom_error = ""
         self._owns_audition_controller = audition_controller is None
         self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-sub-audition-"
@@ -1007,11 +1008,19 @@ class SubtitleInterface(QWidget):
         self.progress_bar = self.task_progress.progress_bar
         self.status_label = self.task_progress.status_label
 
-        self.shortcut_hint_label = CaptionLabel(
-            self.tr("点击「试听」听原声 (Space / Alt+P)  ·  Ctrl+R 补翻  ·  Ctrl+M 合并"),
-            self.task_progress,
-        )
-        self.bottom_layout.addWidget(self.shortcut_hint_label)
+        # 常驻报错 / 试听状态显示区（移除静态快捷键提示，错误常驻且可选中复制）
+        self.bottom_error_label = CaptionLabel("", self.task_progress)
+        self.bottom_error_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.bottom_error_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.shortcut_hint_label = self.bottom_error_label
+        self.bottom_layout.addWidget(self.bottom_error_label, 1)
+
+        self.copy_error_btn = TransparentPushButton(FIF.COPY, self.tr("复制报错"), self.task_progress)
+        self.copy_error_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.copy_error_btn, 11)
+        self.copy_error_btn.hide()
+        self.copy_error_btn.clicked.connect(self._copy_last_bottom_error)
+        self.bottom_layout.addWidget(self.copy_error_btn)
 
         # 添加取消按钮
         self.cancel_button = PushButton(self.tr("取消"), self, icon=FIF.CANCEL)
@@ -1024,11 +1033,47 @@ class SubtitleInterface(QWidget):
         self._apply_theme_style()
         _connect_theme_listener(self, self._apply_theme_style)
 
+    def _style_bottom_message_label(self):
+        if self._last_bottom_error:
+            danger = rgba_css(DesignTokens.semantic("danger")["text"])
+            self.bottom_error_label.setStyleSheet(
+                f"color: {danger}; font-size: 12px; font-weight: 500;"
+            )
+        else:
+            self.bottom_error_label.setStyleSheet(
+                f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px;"
+            )
+
+    def _set_persistent_error(self, title: str, message: str):
+        full_text = f"{title}：{message}".strip("：") if message else title
+        compact = " ".join(full_text.splitlines()).strip()
+        if len(compact) > 160:
+            compact = compact[:157] + "…"
+        self._last_bottom_error = full_text
+        self.bottom_error_label.setText(compact)
+        self.bottom_error_label.setToolTip(full_text)
+        self.bottom_error_label.show()
+        self.copy_error_btn.show()
+        self._style_bottom_message_label()
+
+    def _clear_persistent_error(self):
+        self._last_bottom_error = ""
+        self.bottom_error_label.setText("")
+        self.bottom_error_label.setToolTip("")
+        self.copy_error_btn.hide()
+        self._style_bottom_message_label()
+
+    def _copy_last_bottom_error(self):
+        if not self._last_bottom_error:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._last_bottom_error)
+        InfoBar.success(self.tr("已复制报错信息"), self.tr("可直接粘贴发给排查助手"), duration=2000, parent=self)
+
     def _apply_theme_style(self):
         danger = DesignTokens.semantic("danger")
-        self.shortcut_hint_label.setStyleSheet(
-            f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px;"
-        )
+        self._style_bottom_message_label()
         self.row_detail_label.setStyleSheet(
             f"color: {rgba_css(DesignTokens.text_secondary())}; font-size: 12px;"
         )
@@ -1207,7 +1252,8 @@ class SubtitleInterface(QWidget):
         self.retranslate_row_btn.setEnabled(not processing)
         self.subtitle_table.setEditTriggers(QAbstractItemView.NoEditTriggers if processing else
                                            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
-        self.shortcut_hint_label.setVisible(not processing)
+        self.shortcut_hint_label.setVisible((not processing) or bool(self._last_bottom_error))
+        self.copy_error_btn.setVisible((not processing) and bool(self._last_bottom_error))
         self.cancel_button.setVisible(self.workspace.is_processing_for(self))
         if not processing and self._review_ui_dirty:
             self._flush_review_ui_refresh()
@@ -1228,6 +1274,8 @@ class SubtitleInterface(QWidget):
             self.failure_detail_label.hide()
             self.toggle_error_detail_btn.setText(self.tr("查看详情"))
             self.failure_banner.hide()
+        if hasattr(self, "bottom_error_label"):
+            self._clear_persistent_error()
 
     def _remap_processing_rows(self, new_keys: dict[str, str]):
         self._skip_optimize_keys = {new_keys[key] for key in self._skip_optimize_keys if key in new_keys}
@@ -1618,6 +1666,7 @@ class SubtitleInterface(QWidget):
         stage_name = stage_display_name(detail.get("stage", "")) if detail.get("stage") else self.tr("优化")
         title = f"{stage_name}失败" if not stage_name.endswith("失败") else stage_name
         toast_msg = self.failure_summary_label.text() or error
+        self._set_persistent_error(title, toast_msg)
         InfoBar.error(title, toast_msg, duration=20000, parent=self)
 
     def on_subtitle_optimization_progress(self, value, status):
@@ -1969,10 +2018,22 @@ class SubtitleInterface(QWidget):
         if active:
             action = self.tr("准备试听") if state == "preparing" else self.tr("正在试听")
             hint = self.tr(f"{action}第 {self._audition_row + 1} 行原声  ·  按 Esc 停止")
+            self.shortcut_hint_label.setText(hint)
+            self.shortcut_hint_label.setStyleSheet(
+                f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 11px;"
+            )
         else:
             self._audition_row = -1
-            hint = self.tr("点击「试听」听原声 (Space / Alt+P)  ·  Ctrl+R 补翻  ·  Ctrl+M 合并")
-        self.shortcut_hint_label.setText(hint)
+            if self._last_bottom_error:
+                compact = " ".join(self._last_bottom_error.splitlines()).strip()
+                if len(compact) > 160:
+                    compact = compact[:157] + "…"
+                self.shortcut_hint_label.setText(compact)
+                self.shortcut_hint_label.setToolTip(self._last_bottom_error)
+            else:
+                self.shortcut_hint_label.setText("")
+                self.shortcut_hint_label.setToolTip("")
+            self._style_bottom_message_label()
 
     def _on_audition_error(self, message: str):
         if self._tab_active:
@@ -2276,6 +2337,7 @@ class SubtitleInterface(QWidget):
         self.set_processing(False)
         self.task_progress.fail(self.tr("补翻失败"))
         self.status_label.setToolTip(error)
+        self._set_persistent_error(self.tr("补翻失败"), error)
         InfoBar.error(self.tr("补翻失败"), error, duration=12000, parent=self)
 
     def insert_row_below(self, row: int):

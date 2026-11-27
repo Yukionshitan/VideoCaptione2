@@ -350,6 +350,9 @@ def build_agent_cli_command(
     raise ValueError(f"不支持的 Agent 后端：{backend}")
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
 def _unwrap_decisions_object(obj: Any) -> Optional[dict]:
     """Unwrap either a direct decisions payload or an `agy --output-format json` envelope."""
     if isinstance(obj, list):
@@ -363,18 +366,31 @@ def _unwrap_decisions_object(obj: Any) -> Optional[dict]:
     structured = obj.get("structured_output")
     if isinstance(structured, dict) and isinstance(structured.get("decisions"), list):
         return structured
-    resp_text = obj.get("response")
-    if isinstance(resp_text, str) and resp_text.strip():
-        return _extract_decisions_from_text(resp_text)
+    if isinstance(structured, str) and structured.strip():
+        nested = _extract_decisions_from_text(structured)
+        if nested is not None:
+            return nested
+    for text_key in ("response", "result", "output", "text", "message", "content"):
+        val = obj.get(text_key)
+        if isinstance(val, dict):
+            nested = _unwrap_decisions_object(val)
+            if nested is not None:
+                return nested
+        elif isinstance(val, str) and val.strip():
+            nested = _extract_decisions_from_text(val)
+            if nested is not None:
+                return nested
     return None
 
 
 def _extract_decisions_from_text(raw_text: str) -> Optional[dict]:
     if not raw_text or not raw_text.strip():
         return None
-    text = raw_text.strip().lstrip("\ufeff")
+    text = _ANSI_ESCAPE_RE.sub("", raw_text).strip().lstrip("\ufeff")
     try:
-        return _unwrap_decisions_object(json.loads(text))
+        payload = _unwrap_decisions_object(json.loads(text))
+        if payload is not None:
+            return payload
     except json.JSONDecodeError:
         pass
     for block in reversed(re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)):
@@ -387,10 +403,8 @@ def _extract_decisions_from_text(raw_text: str) -> Optional[dict]:
     decoder = json.JSONDecoder()
     for match in reversed(list(re.finditer(r"(?m)^\{", text))):
         try:
-            obj, end = decoder.raw_decode(text, match.start())
+            obj, _end = decoder.raw_decode(text, match.start())
         except json.JSONDecodeError:
-            continue
-        if text[end:].strip():
             continue
         payload = _unwrap_decisions_object(obj)
         if payload is not None:
@@ -627,15 +641,18 @@ def run_agent_cli(
             invalid_output,
         )
         raise ValueError(f"{label} 未返回本批次的有效裁决：{invalid_output}")
-    stderr_tail = (proc.stderr or proc.stdout or "").strip()[-300:]
+    stdout_tail = (proc.stdout or "").strip()[-1000:]
+    stderr_tail = (proc.stderr or "").strip()[-1000:]
     logger.error(
-        "Agent CLI 未生成 decisions.json: backend=%s code=%s pack=%s tail=%s",
+        "Agent CLI 未生成 decisions.json: backend=%s code=%s pack=%s stderr=%s stdout=%s",
         backend,
         proc.returncode,
         pack_info.pack_dir,
         stderr_tail,
+        stdout_tail,
     )
+    summary_tail = (stderr_tail or stdout_tail)[-300:]
     raise RuntimeError(
         f"{label} 未生成有效的 decisions.json（退出码 {proc.returncode}）。"
-        + (f"\n输出摘要：{stderr_tail}" if stderr_tail else "")
+        + (f"\n输出摘要：{summary_tail}" if summary_tail else "")
     )

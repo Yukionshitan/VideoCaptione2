@@ -563,6 +563,44 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
         self.assertIsNotNone(engine)
         self.assertEqual(mock_asr.call_args.kwargs["whisper_model"], "large-v3")
 
+    def test_agent_cli_extracts_json_with_ansi_trailing_text_and_string_structured_output(self):
+        payload = {
+            "schema_version": agent_reviewer.AGENT_PACK_SCHEMA_VERSION,
+            "batch_id": "b-ansi",
+            "agent_name": "antigravity",
+            "audio_listened": True,
+            "decisions": [],
+        }
+        raw = (
+            "\x1b[32m[agy] running\x1b[0m\n"
+            + __import__("json").dumps({"status": "SUCCESS", "structured_output": __import__("json").dumps(payload)})
+            + "\nFinished in 4.2s\n"
+        )
+        extracted = agent_reviewer._extract_decisions_from_text(raw)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted["batch_id"], "b-ansi")
+
+    def test_bottom_bars_remove_shortcut_hint_and_persist_error_next_to_progress(self):
+        from app.view.subtitle_review_interface import SubtitleReviewInterface
+
+        sub_page = SubtitleInterface()
+        rev_page = SubtitleReviewInterface()
+        sub_page.setAttribute(Qt.WA_DontShowOnScreen, True)
+        rev_page.setAttribute(Qt.WA_DontShowOnScreen, True)
+        self.widgets.extend([sub_page, rev_page])
+
+        self.assertEqual(sub_page.shortcut_hint_label.text(), "")
+        self.assertEqual(rev_page.shortcut_hint_label.text(), "")
+        self.assertTrue(rev_page.copy_error_btn.isHidden())
+
+        rev_page._report_local_error("Agent 裁判未能完成", "Antigravity CLI 未生成有效 JSON（退出码 0）")
+        self.assertIn("未生成有效 JSON", rev_page.bottom_error_label.text())
+        self.assertFalse(rev_page.copy_error_btn.isHidden())
+
+        # Audition stopping must NOT wipe out the persistent error
+        rev_page._on_audition_state_changed("idle")
+        self.assertIn("未生成有效 JSON", rev_page.bottom_error_label.text())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -660,7 +660,7 @@ class TaskProgressWidget(QWidget):
         layout.setSpacing(12)
         self.status_label = CaptionLabel(self.tr("准备就绪"), self)
         self.status_label.setMinimumWidth(100)
-        self.status_label.setMaximumWidth(240)
+        self.status_label.setMaximumWidth(300)
         self.status_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.progress_bar = ProgressBar(self)
         self.busy_bar = IndeterminateProgressBar(self, start=False)
@@ -727,6 +727,7 @@ class TaskProgressWidget(QWidget):
         self.progress_bar.show()
         self.progress_bar.error()
         self.status_label.setText(status)
+        self.status_label.setToolTip(status)
 
     def cancel(self, status):
         self._stop_clock()
@@ -735,6 +736,7 @@ class TaskProgressWidget(QWidget):
         self.progress_bar.show()
         self.progress_bar.pause()
         self.status_label.setText(status)
+        self.status_label.setToolTip(status)
 
     def reset(self, status=None):
         self._stop_clock()
