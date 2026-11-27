@@ -21,6 +21,7 @@ from app.core.subtitle_processor.translation_state import compute_media_fingerpr
 AGENT_PACK_SCHEMA_VERSION = 2
 AGENT_CLI_RESULT_RECEIPT = ".agent_cli_result.json"
 AGENT_AUDIO_PADDING_MS = 1000
+AGENT_CLI_CHUNK_SIZE = 20
 
 AGENT_BACKEND_CODEX = "codex"
 AGENT_BACKEND_ANTIGRAVITY = "antigravity"

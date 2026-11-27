@@ -96,6 +96,7 @@ from app.core.entities import OutputSubtitleFormatEnum, SupportedSubtitleFormats
 from app.core.subtitle_media import MEDIA_SUFFIXES, find_media, remember_media
 from app.core.subtitle_processor.agent_reviewer import (
     AGENT_BACKEND_LABELS,
+    AGENT_CLI_CHUNK_SIZE,
     AGENT_PACK_SCHEMA_VERSION,
     AgentDecision,
     AgentDecisionBundle,
@@ -1846,9 +1847,11 @@ class SubtitleReviewInterface(QWidget):
         if self._finish_local_worker():
             self._report_local_error(self.tr("漏句复查失败"), message)
 
-    def _report_local_error(self, title: str, message: str) -> None:
-        self.task_progress.fail(title)
-        InfoBar.error(title, message, duration=6000, parent=self)
+    def _report_local_error(self, title: str, message: str, *, duration: int = 6000) -> None:
+        first_line = (str(message or "").strip().splitlines() or [""])[0][:140]
+        status_text = f"{title}：{first_line}" if first_line else title
+        self.task_progress.fail(status_text)
+        InfoBar.error(title, message, duration=duration, parent=self)
 
     def _on_gap_review_changed(self) -> None:
         report = self.workspace.shadow_report
@@ -2344,7 +2347,14 @@ class SubtitleReviewInterface(QWidget):
         custom_cmd = str(cfg.agent_review_custom_cmd.value or "")
         label = AGENT_BACKEND_LABELS.get(backend, backend)
         self.stop_audition()
-        self.task_progress.begin(self.tr(f"准备通过 {label} 裁判 {len(preview_items)} 条核查项…"))
+        chunk_size = AGENT_CLI_CHUNK_SIZE
+        total_chunks = (len(preview_items) + chunk_size - 1) // chunk_size
+        start_msg = (
+            self.tr(f"准备通过 {label} 分 {total_chunks} 批裁判 {len(preview_items)} 条核查项（每批 {chunk_size} 条）…")
+            if total_chunks > 1
+            else self.tr(f"准备通过 {label} 裁判 {len(preview_items)} 条核查项…")
+        )
+        self.task_progress.begin(start_msg)
         try:
             worker = AgentCliReviewThread(
                 backend=backend,
@@ -2438,11 +2448,19 @@ class SubtitleReviewInterface(QWidget):
             [it.to_manifest_dict() for it in pack_info.items], bundle,
             project_id=pack_info.project_id, target_language=pack_info.target_language,
         )
+        if isinstance(bundle.raw_source, str) and "已保留前" in bundle.raw_source:
+            InfoBar.warning(
+                self.tr("Agent 分批裁判部分完成"),
+                bundle.raw_source,
+                duration=12000,
+                position=InfoBarPosition.BOTTOM,
+                parent=self,
+            )
 
     @pyqtSlot(str)
     def _on_agent_error(self, message: str) -> None:
         if self._finish_local_worker():
-            self._report_local_error(self.tr("Agent 裁判未能完成"), message)
+            self._report_local_error(self.tr("Agent 裁判未能完成"), message, duration=15000)
 
     def _current_agent_project_id(self) -> str:
         return agent_project_id(

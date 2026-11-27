@@ -37,8 +37,10 @@ from app.core.bk_asr.gap_verifier import (
     _whisper_clips,
 )
 from app.core.bk_asr.qwen_runner import QwenLocalRunner
-from app.core.bk_asr.row_retranscriber import RowRetranscribeResult
+from app.core.bk_asr.row_retranscriber import RowRetranscribeResult, _build_whisper_engine
 from app.core.entities import SubtitleConfig, SubtitleTask, TranscribeConfig, TranscribeTask
+from app.core.subtitle_processor import agent_reviewer
+from app.core.subtitle_processor.review_assistant import build_review_queue
 from app.core.utils import logger as logger_mod
 from app.core.utils.cancellation import (
     CancellationToken,
@@ -372,6 +374,194 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
             _ = tt.service_manager
             self.assertEqual(sub_db.call_count, 1)
             self.assertEqual(tr_db.call_count, 1)
+
+    # ------------------------------------------------------------------ 6. Agent chunking, smart slicing & Whisper str model
+
+    def test_agent_cli_chunked_splits_large_pack_and_preserves_partial_success(self):
+        model_data = {
+            str(i): {
+                "start_time": i * 2000,
+                "end_time": i * 2000 + 1500,
+                "original_subtitle": f"テスト {i}",
+                "translated_subtitle": f"测试 {i}",
+                "translation_note": "请核对",
+                "segment_id": f"seg-{i}",
+            }
+            for i in range(1, 46)
+        }
+        media = self.root / "ep.mp4"
+        media.write_bytes(b"mp4")
+        sub = self.root / "ep.srt"
+        sub.write_text("1\n00:00:02,000 --> 00:00:03,500\nテスト 1\n", encoding="utf-8")
+
+        def fake_slice(_m, _s, _e, out_wav, **_kw):
+            Path(out_wav).write_bytes(b"RIFF....WAVE")
+            return {"rms_db": -20.0}
+
+        with patch("app.core.subtitle_processor.agent_reviewer._extract_row_clip", side_effect=fake_slice):
+            pack = agent_reviewer.export_agent_review_pack(
+                model_data,
+                build_review_queue(model_data),
+                subtitle_path=str(sub),
+                media_path=str(media),
+                cli_run=True,
+            )
+
+        self.assertEqual(pack.item_count, 45)
+        seen_chunk_sizes = []
+        progress_events = []
+
+        def fake_run_cli(backend, subpack, **kwargs):
+            seen_chunk_sizes.append(subpack.item_count)
+            self.assertEqual(subpack.audio_clip_count, subpack.item_count)
+            for item in subpack.items:
+                self.assertTrue((subpack.pack_dir / item.audio_clip).is_file())
+            if kwargs.get("progress"):
+                kwargs["progress"](65, "running")
+            return agent_reviewer.AgentDecisionBundle(
+                decisions=[
+                    agent_reviewer.AgentDecision(it.item_id, "keep", "high", "", "", "ok")
+                    for it in subpack.items
+                ],
+                agent_name="antigravity",
+                audio_listened=True,
+                batch_id=subpack.batch_id,
+            )
+
+        with patch("app.core.subtitle_processor.agent_reviewer.run_agent_cli", side_effect=fake_run_cli):
+            merged = agent_reviewer.run_agent_cli_chunked(
+                "antigravity",
+                pack,
+                chunk_size=20,
+                progress=lambda pct, msg: progress_events.append((pct, msg)),
+            )
+
+        self.assertEqual(seen_chunk_sizes, [20, 20, 5])
+        self.assertEqual(len(merged.decisions), 45)
+        self.assertEqual(merged.batch_id, pack.batch_id)
+        self.assertTrue(merged.audio_listened)
+        self.assertTrue(any("[第 1/3 批]" in msg for _, msg in progress_events))
+
+        # Partial failure on chunk 2 preserves chunk 1 decisions instead of losing them
+        call_num = {"n": 0}
+
+        def fail_on_second(backend, subpack, **kwargs):
+            call_num["n"] += 1
+            if call_num["n"] == 2:
+                raise RuntimeError("transient timeout")
+            return agent_reviewer.AgentDecisionBundle(
+                decisions=[
+                    agent_reviewer.AgentDecision(it.item_id, "keep", "high", "", "", "ok")
+                    for it in subpack.items
+                ],
+                agent_name="antigravity",
+                audio_listened=True,
+                batch_id=subpack.batch_id,
+            )
+
+        with patch("app.core.subtitle_processor.agent_reviewer.run_agent_cli", side_effect=fail_on_second):
+            partial = agent_reviewer.run_agent_cli_chunked("antigravity", pack, chunk_size=20)
+        self.assertEqual(len(partial.decisions), 20)
+        self.assertIn("已保留前 1 批", partial.raw_source)
+
+    def test_agent_pack_skips_redundant_audio_slice_for_untranslated_and_failed_rows(self):
+        model_data = {
+            "1": {
+                "start_time": 1000,
+                "end_time": 2000,
+                "original_subtitle": "原文一",
+                "translated_subtitle": "",
+                "segment_id": "seg-empty",
+            },
+            "2": {
+                "start_time": 3000,
+                "end_time": 4000,
+                "original_subtitle": "原文二",
+                "translated_subtitle": "译文二",
+                "segment_id": "seg-fail",
+            },
+            "3": {
+                "start_time": 5000,
+                "end_time": 6000,
+                "original_subtitle": "原文三",
+                "translated_subtitle": "译文三",
+                "translation_note": "请核对原声",
+                "segment_id": "seg-note",
+            },
+        }
+        media = self.root / "clip.mp4"
+        media.write_bytes(b"mp4")
+        sub = self.root / "clip.srt"
+        sub.write_text("1\n00:00:01,000 --> 00:00:02,000\n原文一\n", encoding="utf-8")
+        queue = build_review_queue(
+            model_data,
+            row_errors={"2": {"stage": "translate", "reason": "HTTP 503"}},
+        )
+        sliced_spans = []
+
+        def fake_slice(_m, s, e, out_wav, **_kw):
+            sliced_spans.append((s, e))
+            Path(out_wav).write_bytes(b"RIFF....WAVE")
+            return {"rms_db": -19.0}
+
+        with patch("app.core.subtitle_processor.agent_reviewer._extract_row_clip", side_effect=fake_slice):
+            pack = agent_reviewer.export_agent_review_pack(
+                model_data,
+                queue,
+                subtitle_path=str(sub),
+                media_path=str(media),
+                slice_audio=True,
+            )
+
+        self.assertEqual(pack.item_count, 3)
+        self.assertEqual(pack.audio_clip_count, 1)
+        self.assertEqual(sliced_spans, [(5000, 6000)])
+
+    def test_agent_cli_emits_heartbeat_and_formats_timeout_clearly(self):
+        pdir = self.root / "pack_hb"
+        pdir.mkdir()
+        info = SimpleNamespace(
+            pack_dir=pdir,
+            manifest_path=pdir / "manifest.json",
+            prompt_path=pdir / "PROMPT.md",
+            decisions_path=pdir / "decisions.json",
+            item_count=5,
+            audio_clip_count=0,
+            batch_id="hb-batch",
+        )
+        hb_msgs = []
+
+        def fake_timeout(argv, **kwargs):
+            self.assertIsNotNone(kwargs.get("heartbeat"))
+            kwargs["heartbeat"](12.0)
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 120))
+
+        with patch(
+            "app.core.subtitle_processor.agent_reviewer.resolve_agent_cli_executable",
+            return_value="/usr/bin/agy",
+        ), patch("app.core.subtitle_processor.agent_reviewer.run_process", side_effect=fake_timeout):
+            with self.assertRaisesRegex(RuntimeError, "执行超时（超过 120 秒，本批共 5 条）"):
+                agent_reviewer.run_agent_cli(
+                    "antigravity",
+                    info,
+                    timeout=120,
+                    progress=lambda pct, msg: hb_msgs.append((pct, msg)),
+                )
+
+        self.assertTrue(any("已耗时 12 秒" in msg for _, msg in hb_msgs))
+
+    def test_row_retranscriber_build_whisper_engine_accepts_plain_str_model(self):
+        cfg_obj = TranscribeConfig(
+            faster_whisper_program="fw.exe",
+            faster_whisper_model="large-v3",
+            faster_whisper_device="cuda",
+            transcribe_language="ja",
+        )
+        with patch("app.core.bk_asr.row_retranscriber.FasterWhisperASR") as mock_asr:
+            mock_asr.return_value = SimpleNamespace(repair_model="large-v3", model_path="large-v3")
+            engine = _build_whisper_engine("dummy.mp4", cfg_obj)
+        self.assertIsNotNone(engine)
+        self.assertEqual(mock_asr.call_args.kwargs["whisper_model"], "large-v3")
 
 
 if __name__ == "__main__":

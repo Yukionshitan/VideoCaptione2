@@ -44,6 +44,7 @@ from app.core.subtitle_processor.agent_review.models import (
     AGENT_BACKEND_CUSTOM,
     AGENT_BACKEND_LABELS,
     AGENT_BACKENDS,
+    AGENT_CLI_CHUNK_SIZE,
     AGENT_CLI_RESULT_RECEIPT,
     AGENT_DECISIONS_JSON_SCHEMA,
     AGENT_PACK_SCHEMA_VERSION,
@@ -71,13 +72,15 @@ from app.core.subtitle_processor.agent_review.models import (
 from app.core.subtitle_processor.agent_review.packer import (
     _build_prompt_markdown,
     _context_window,
+    _item_needs_audio_clip,
     _safe_clip_filename,
+    build_chunk_subpack,
     default_agent_pack_dir,
     select_agent_review_items,
     validate_agent_manifest_items,
 )
 from app.core.subtitle_processor.review_assistant import ReviewQueueItem
-from app.core.utils.cancellation import run_process
+from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("agent_reviewer")
@@ -147,6 +150,102 @@ def run_agent_cli(
     )
 
 
+def run_agent_cli_chunked(
+    backend: str,
+    pack_info: AgentReviewPackInfo,
+    *,
+    custom_template: str = "",
+    timeout: int = 600,
+    chunk_size: int = AGENT_CLI_CHUNK_SIZE,
+    progress: Optional[Callable[[int, str], None]] = None,
+) -> AgentDecisionBundle:
+    """Run CLI agent directly for small packs or split large packs into bounded chunks."""
+    items = list(pack_info.items or ())
+    effective_chunk = max(1, int(chunk_size or AGENT_CLI_CHUNK_SIZE))
+    if len(items) <= effective_chunk:
+        return run_agent_cli(
+            backend,
+            pack_info,
+            custom_template=custom_template,
+            timeout=timeout,
+            progress=progress,
+        )
+
+    chunks = [items[i : i + effective_chunk] for i in range(0, len(items), effective_chunk)]
+    total_chunks = len(chunks)
+    label = AGENT_BACKEND_LABELS.get(backend, backend)
+    chunk_timeout = min(int(timeout), 360)
+    merged_decisions: List[AgentDecision] = []
+    seen_ids: set[str] = set()
+    agent_name = ""
+    any_audio_listened = False
+    completed_chunks = 0
+    partial_error = ""
+
+    logger.info(
+        "Agent 核查项共 %d 条，自动拆分为 %d 批（每批最多 %d 条）执行: backend=%s",
+        len(items),
+        total_chunks,
+        effective_chunk,
+        backend,
+    )
+
+    for idx, chunk_items in enumerate(chunks, 1):
+        check_cancelled()
+        base_pct = 55 + int(42 * (idx - 1) / total_chunks)
+        if progress:
+            progress(
+                base_pct,
+                f"[第 {idx}/{total_chunks} 批] 正在准备 {len(chunk_items)} 条核查素材…",
+            )
+        subpack = build_chunk_subpack(pack_info, chunk_items, idx, total_chunks)
+
+        def _chunk_progress(_pct: int, msg: str, *, _idx=idx, _base=base_pct):
+            if progress:
+                progress(_base, f"[第 {_idx}/{total_chunks} 批] {msg}")
+
+        try:
+            bundle = run_agent_cli(
+                backend,
+                subpack,
+                custom_template=custom_template,
+                timeout=chunk_timeout,
+                progress=_chunk_progress,
+            )
+        except Exception as exc:
+            check_cancelled()
+            logger.error("Agent 分批裁判第 %d/%d 批失败：%s", idx, total_chunks, exc)
+            if not merged_decisions:
+                raise
+            partial_error = f"第 {idx}/{total_chunks} 批中断（{exc}），已保留前 {completed_chunks} 批共 {len(merged_decisions)} 条裁决"
+            break
+
+        completed_chunks += 1
+        if not agent_name and bundle.agent_name:
+            agent_name = bundle.agent_name
+        if bundle.audio_listened:
+            any_audio_listened = True
+        for dec in bundle.decisions:
+            if dec.item_id not in seen_ids:
+                seen_ids.add(dec.item_id)
+                merged_decisions.append(dec)
+
+    logger.info(
+        "Agent 分批裁判汇总完成: completed=%d/%d decisions=%d label=%s",
+        completed_chunks,
+        total_chunks,
+        len(merged_decisions),
+        label,
+    )
+    return AgentDecisionBundle(
+        decisions=merged_decisions,
+        agent_name=agent_name or backend,
+        audio_listened=any_audio_listened,
+        batch_id=pack_info.batch_id,
+        raw_source=partial_error or f"chunked:{completed_chunks}/{total_chunks}",
+    )
+
+
 def export_agent_review_pack(
     model_data: dict,
     all_items: Sequence[ReviewQueueItem],
@@ -197,6 +296,7 @@ __all__ = [
     "AGENT_BACKEND_CUSTOM",
     "AGENT_BACKEND_LABELS",
     "AGENT_BACKENDS",
+    "AGENT_CLI_CHUNK_SIZE",
     "AGENT_CLI_RESULT_RECEIPT",
     "AGENT_DECISIONS_JSON_SCHEMA",
     "AGENT_PACK_SCHEMA_VERSION",
@@ -217,6 +317,7 @@ __all__ = [
     "agent_row_keys",
     "apply_agent_decisions_to_model_data",
     "build_agent_cli_command",
+    "build_chunk_subpack",
     "default_agent_pack_dir",
     "detect_available_agent_clis",
     "export_agent_review_pack",
@@ -227,6 +328,7 @@ __all__ = [
     "resolve_agent_cli_executable",
     "row_content_hash_from_dict",
     "run_agent_cli",
+    "run_agent_cli_chunked",
     "select_agent_review_items",
     "validate_agent_manifest_items",
 ]

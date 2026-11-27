@@ -14,7 +14,10 @@ from PyQt5.QtCore import pyqtSignal
 from app.core.entities import SubtitleConfig
 from app.core.subtitle_processor import agent_reviewer, review_assistant
 from app.core.utils.cancellation import check_cancelled
+from app.core.utils.logger import setup_logger
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
+
+logger = setup_logger("review_threads")
 
 
 class AgentPackExportThread(CancellableThread):
@@ -57,12 +60,14 @@ class AgentCliReviewThread(CancellableThread):
         custom_template: str,
         export_kwargs: Dict[str, Any],
         timeout: int = 600,
+        chunk_size: int = agent_reviewer.AGENT_CLI_CHUNK_SIZE,
     ):
         super().__init__()
         self.backend = backend
         self.custom_template = custom_template
         self.export_kwargs = dict(export_kwargs)
         self.timeout = int(timeout)
+        self.chunk_size = int(chunk_size)
 
     @cancellable_run
     def run(self):
@@ -78,11 +83,12 @@ class AgentCliReviewThread(CancellableThread):
                     (pack_info, agent_reviewer.AgentDecisionBundle(batch_id=pack_info.batch_id))
                 )
                 return
-            bundle = agent_reviewer.run_agent_cli(
+            bundle = agent_reviewer.run_agent_cli_chunked(
                 self.backend,
                 pack_info,
                 custom_template=self.custom_template,
                 timeout=self.timeout,
+                chunk_size=self.chunk_size,
                 progress=lambda pct, msg: self.progress.emit(pct, msg),
             )
             check_cancelled()
@@ -91,6 +97,7 @@ class AgentCliReviewThread(CancellableThread):
             self.finished.emit((pack_info, bundle))
         except Exception as exc:
             check_cancelled()
+            logger.exception("Agent CLI 裁判执行失败 (backend=%s): %s", self.backend, exc)
             self.error.emit(str(exc))
 
 

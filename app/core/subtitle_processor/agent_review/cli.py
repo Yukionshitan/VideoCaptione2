@@ -524,37 +524,67 @@ def run_agent_cli(
 
     previous_output = output_stamp()
     codex_prompt_file = Path(pack_info.pack_dir) / ".agent_codex_prompt.txt"
-    if backend == AGENT_BACKEND_CODEX and codex_prompt_file.is_file():
-        with codex_prompt_file.open("rb") as prompt_fh:
+    extra_run_kwargs: Dict[str, Any] = {}
+    if progress is not None:
+        extra_run_kwargs["heartbeat"] = lambda elapsed: progress(
+            65,
+            f"正在调用 {label} 裁判 {pack_info.item_count} 条核查项（已耗时 {int(elapsed)} 秒）…",
+        )
+    try:
+        if backend == AGENT_BACKEND_CODEX and codex_prompt_file.is_file():
+            with codex_prompt_file.open("rb") as prompt_fh:
+                proc = _run_cli_process(
+                    argv,
+                    run_process_fn=run_process_fn,
+                    cwd=str(pack_info.pack_dir),
+                    stdin=prompt_fh,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    creationflags=HIDDEN,
+                    **extra_run_kwargs,
+                )
+        else:
             proc = _run_cli_process(
                 argv,
                 run_process_fn=run_process_fn,
                 cwd=str(pack_info.pack_dir),
-                stdin=prompt_fh,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
                 creationflags=HIDDEN,
+                **extra_run_kwargs,
             )
-    else:
-        proc = _run_cli_process(
-            argv,
-            run_process_fn=run_process_fn,
-            cwd=str(pack_info.pack_dir),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=HIDDEN,
+    except subprocess.TimeoutExpired as exc:
+        logger.error(
+            "Agent CLI 裁判超时: backend=%s timeout=%ss items=%d pack=%s",
+            backend,
+            timeout,
+            pack_info.item_count,
+            pack_info.pack_dir,
         )
+        raise RuntimeError(
+            f"{label} 执行超时（超过 {timeout} 秒，本批共 {pack_info.item_count} 条）。"
+        ) from exc
     check_cancelled()
 
     if proc.returncode:
-        tail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        err_tail = (proc.stderr or "").strip()[-400:]
+        out_tail = (proc.stdout or "").strip()[-400:]
+        tail = (err_tail or out_tail)[-300:]
+        logger.error(
+            "Agent CLI 裁判返回非零退出码: backend=%s code=%s pack=%s stderr=%s stdout=%s",
+            backend,
+            proc.returncode,
+            pack_info.pack_dir,
+            err_tail,
+            out_tail,
+        )
         raise RuntimeError(f"{label} 运行失败（退出码 {proc.returncode}）。{tail}")
 
     def check_batch(bundle: AgentDecisionBundle) -> AgentDecisionBundle:
@@ -590,8 +620,21 @@ def run_agent_cli(
         return bundle
 
     if invalid_output:
+        logger.error(
+            "Agent CLI 未返回有效裁决: backend=%s pack=%s reason=%s",
+            backend,
+            pack_info.pack_dir,
+            invalid_output,
+        )
         raise ValueError(f"{label} 未返回本批次的有效裁决：{invalid_output}")
     stderr_tail = (proc.stderr or proc.stdout or "").strip()[-300:]
+    logger.error(
+        "Agent CLI 未生成 decisions.json: backend=%s code=%s pack=%s tail=%s",
+        backend,
+        proc.returncode,
+        pack_info.pack_dir,
+        stderr_tail,
+    )
     raise RuntimeError(
         f"{label} 未生成有效的 decisions.json（退出码 {proc.returncode}）。"
         + (f"\n输出摘要：{stderr_tail}" if stderr_tail else "")

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import shutil
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
@@ -385,6 +387,109 @@ def validate_agent_manifest_items(items: Any) -> None:
             raise ValueError("manifest.json 中的漏句或独立诊断条目无效。")
 
 
+def _item_needs_audio_clip(item: AgentPackItem) -> bool:
+    """Skip redundant audio slicing for pure untranslated / API-failed rows that do not require audition."""
+    if item.explicitly_selected:
+        return True
+    if item.item_id.startswith(("tr-empty:", "tr-fail:")):
+        return False
+    return True
+
+
+def build_chunk_subpack(
+    master_pack: AgentReviewPackInfo,
+    chunk_items: Sequence[AgentPackItem],
+    chunk_index: int,
+    total_chunks: int,
+) -> AgentReviewPackInfo:
+    """Create a self-contained chunk sub-pack inside `master_pack.pack_dir` for bounded CLI execution."""
+    master_dir = Path(master_pack.pack_dir).resolve()
+    master_manifest: Dict[str, Any] = {}
+    if Path(master_pack.manifest_path).is_file():
+        try:
+            master_manifest = json.loads(Path(master_pack.manifest_path).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            master_manifest = {}
+
+    chunk_batch_id = uuid4().hex
+    chunk_dir = master_dir / f"chunk_{int(chunk_index):02d}_of_{int(total_chunks):02d}"
+    clips_dir = chunk_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    decisions_path = chunk_dir / "decisions.json"
+
+    clip_count = 0
+    for item in chunk_items:
+        rel = str(item.audio_clip or "").strip()
+        if not rel:
+            continue
+        src_clip = master_dir / rel
+        if not src_clip.is_file():
+            continue
+        dst_clip = chunk_dir / rel
+        dst_clip.parent.mkdir(parents=True, exist_ok=True)
+        if not dst_clip.exists():
+            try:
+                os.link(src_clip, dst_clip)
+            except OSError:
+                shutil.copy2(src_clip, dst_clip)
+        clip_count += 1
+
+    target_language = str(master_pack.target_language or master_manifest.get("target_language") or "简体中文")
+    manifest_payload = {
+        "schema_version": AGENT_PACK_SCHEMA_VERSION,
+        "batch_id": chunk_batch_id,
+        "cli_run": True,
+        "project_id": master_pack.project_id,
+        "parent_batch_id": master_pack.batch_id,
+        "chunk_index": int(chunk_index),
+        "total_chunks": int(total_chunks),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "subtitle_path": str(master_manifest.get("subtitle_path") or ""),
+        "media_path": str(master_manifest.get("media_path") or ""),
+        "project_generation": int(master_manifest.get("project_generation") or 0),
+        "target_language": target_language,
+        "custom_prompt": str(master_manifest.get("custom_prompt") or "")[:2000],
+        "item_count": len(chunk_items),
+        "skipped_protected_count": 0,
+        "audio_clips_included": clip_count,
+        "items": [it.to_manifest_dict() for it in chunk_items],
+    }
+
+    manifest_path = chunk_dir / "manifest.json"
+    prompt_path = chunk_dir / "PROMPT.md"
+    schema_path = chunk_dir / "decisions.schema.json"
+    prompt_path.write_text(
+        _build_prompt_markdown(
+            chunk_dir,
+            decisions_path,
+            target_language=target_language,
+            batch_id=chunk_batch_id,
+            item_count=len(chunk_items),
+            audio_clip_count=clip_count,
+        ),
+        encoding="utf-8",
+    )
+    schema_path.write_text(
+        json.dumps(AGENT_DECISIONS_JSON_SCHEMA, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    atomic_write_json(manifest_path, manifest_payload, keep_backup=False)
+    return AgentReviewPackInfo(
+        pack_dir=chunk_dir,
+        manifest_path=manifest_path,
+        prompt_path=prompt_path,
+        decisions_path=decisions_path,
+        item_count=len(chunk_items),
+        audio_clip_count=clip_count,
+        clipboard_prompt="",
+        batch_id=chunk_batch_id,
+        project_id=master_pack.project_id,
+        target_language=target_language,
+        items=list(chunk_items),
+        skipped_protected_count=0,
+    )
+
+
 def export_agent_review_pack(
     model_data: dict,
     all_items: Sequence[ReviewQueueItem],
@@ -432,7 +537,7 @@ def export_agent_review_pack(
             pct = 5 + int(55 * idx / max(1, total))
             progress(pct, f"正在打包第 {idx}/{total} 项核查素材…")
         audio_start, audio_end = item.audio_span
-        if has_media and audio_end > audio_start:
+        if has_media and audio_end > audio_start and _item_needs_audio_clip(item):
             clip_name = _safe_clip_filename(idx, item.item_id)
             wav_path = clips_dir / clip_name
             try:

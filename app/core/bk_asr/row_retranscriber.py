@@ -129,10 +129,12 @@ def _build_whisper_engine(media_path: str, config: Optional[TranscribeConfig]) -
         lang = config.transcribe_language or "ja"
         if lang.lower() in ("auto", "自动", ""):
             lang = "ja"
+        raw_model = getattr(config, "faster_whisper_model", None)
+        whisper_model = getattr(raw_model, "value", raw_model) or "large-v3"
         engine = FasterWhisperASR(
             audio_path=media_path,
             faster_whisper_program=config.faster_whisper_program,
-            whisper_model=config.faster_whisper_model.value if config.faster_whisper_model else "large-v3",
+            whisper_model=str(whisper_model),
             model_dir=config.faster_whisper_model_dir or str(MODEL_PATH),
             language=lang,
             device=config.faster_whisper_device or "cuda",
