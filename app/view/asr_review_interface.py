@@ -157,10 +157,12 @@ class ASRReviewInterface(QWidget):
         parent=None,
         *,
         workspace: Optional[SubtitleWorkspace] = None,
+        audition_controller: Optional[AuditionController] = None,
     ):
         super().__init__(parent)
         self.setObjectName("ASRReviewInterface")
         self.setAttribute(Qt.WA_StyledBackground, True)
+        self._tab_active = True
 
         if workspace is None:
             workspace = SubtitleWorkspace(model=SubtitleTableModel(""), parent=self)
@@ -172,7 +174,8 @@ class ASRReviewInterface(QWidget):
         self.project_service = workspace.project_service
         self.review_service = workspace.review_service
 
-        self.audition_controller = AuditionController(
+        self._owns_audition_controller = audition_controller is None
+        self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-asr-review-audition-"
         )
         self.dialog_coordinator = ReviewDialogCoordinator(
@@ -522,8 +525,17 @@ class ASRReviewInterface(QWidget):
         elif self._selected_item is not None:
             self._render_item(self._selected_item)
 
+    def set_tab_active(self, active: bool) -> None:
+        self._tab_active = bool(active)
+
+    def _is_tab_sleeping(self) -> bool:
+        if self._tab_active:
+            return False
+        host = self.parentWidget()
+        return bool(host is not None and host.isVisible())
+
     def _schedule_or_refresh_queue(self) -> None:
-        if self.workspace.is_processing:
+        if self.workspace.is_processing or self._is_tab_sleeping():
             self._queue_refresh_pending = True
             return
         self._refresh_queue()
@@ -533,9 +545,8 @@ class ASRReviewInterface(QWidget):
         self._compare_request_generation = -1
         worker = self._compare_worker
         self._compare_worker = None
-        if worker is not None and worker.isRunning():
+        if worker is not None:
             worker.stop()
-            worker.wait(1000)
 
     def _sync_mode_label(self, *_args) -> None:
         mode = str(cfg.asr_review_mode.value or "smart")
@@ -630,6 +641,7 @@ class ASRReviewInterface(QWidget):
         return active_mode
 
     def on_activated(self) -> None:
+        self._tab_active = True
         self._sync_mode_label()
         self._sync_processing_controls(self.workspace.is_processing)
         if not self.workspace.is_processing:
@@ -718,22 +730,26 @@ class ASRReviewInterface(QWidget):
         self.unresolved_tile.set_value(unresolved)
 
         self.queue_table.blockSignals(True)
-        self.queue_table.setRowCount(len(active))
-        select_row = -1
-        for idx, item in enumerate(active):
-            prio_text = PRIORITY_LABELS.get(item.priority, item.priority)
-            prio_item = QTableWidgetItem(prio_text)
-            colors = DesignTokens.semantic(_PRIORITY_TONES.get(item.priority, "neutral"))
-            prio_item.setForeground(QBrush(colors["text"]))
-            prio_item.setBackground(QBrush(colors["bg"]))
-            span_item = QTableWidgetItem(f"{_fmt_ms_precise(item.start_ms)[:8]}")
-            title_item = QTableWidgetItem(item.title)
-            self.queue_table.setItem(idx, 0, prio_item)
-            self.queue_table.setItem(idx, 1, span_item)
-            self.queue_table.setItem(idx, 2, title_item)
-            if prev_id and item.item_id == prev_id:
-                select_row = idx
-        self.queue_table.blockSignals(False)
+        self.queue_table.setUpdatesEnabled(False)
+        try:
+            self.queue_table.setRowCount(len(active))
+            select_row = -1
+            for idx, item in enumerate(active):
+                prio_text = PRIORITY_LABELS.get(item.priority, item.priority)
+                prio_item = QTableWidgetItem(prio_text)
+                colors = DesignTokens.semantic(_PRIORITY_TONES.get(item.priority, "neutral"))
+                prio_item.setForeground(QBrush(colors["text"]))
+                prio_item.setBackground(QBrush(colors["bg"]))
+                span_item = QTableWidgetItem(f"{_fmt_ms_precise(item.start_ms)[:8]}")
+                title_item = QTableWidgetItem(item.title)
+                self.queue_table.setItem(idx, 0, prio_item)
+                self.queue_table.setItem(idx, 1, span_item)
+                self.queue_table.setItem(idx, 2, title_item)
+                if prev_id and item.item_id == prev_id:
+                    select_row = idx
+        finally:
+            self.queue_table.setUpdatesEnabled(True)
+            self.queue_table.blockSignals(False)
 
         self.empty_queue_label.setVisible(len(active) == 0)
         if active:
@@ -1128,6 +1144,8 @@ class ASRReviewInterface(QWidget):
     def closeEvent(self, event) -> None:
         self.stop_audition()
         self._cancel_compare_worker()
+        if self._owns_audition_controller:
+            self.audition_controller.player.cleanup()
         try:
             cfg.asr_review_mode.valueChanged.disconnect(self._sync_mode_label)
         except (TypeError, RuntimeError):

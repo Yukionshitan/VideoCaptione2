@@ -49,5 +49,5 @@ class CancellableThread(QThread):
             raise
 
     def stop(self):
-        self.cancel_token.cancel()
+        self.cancel_token.cancel(async_kill=True)
         self.requestInterruption()

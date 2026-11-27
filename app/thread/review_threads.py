@@ -247,3 +247,38 @@ class MultiPassRetranscribeThread(CancellableThread):
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))
+
+
+class ShadowVerifierThread(CancellableThread):
+    """Background thread computing/loading read-only Shadow ASRVerifier diagnostics off the UI thread."""
+
+    ready = pyqtSignal(object)  # ShadowLoadResult
+    error = pyqtSignal(str)
+
+    def __init__(
+        self,
+        subtitle_path: str,
+        media_path: Optional[str],
+        gap_records: Optional[Sequence[dict]] = None,
+    ):
+        super().__init__()
+        self.subtitle_path = str(subtitle_path or "")
+        self.media_path = media_path
+        self.gap_records = list(gap_records or ())
+
+    @cancellable_run
+    def run(self):
+        from app.application.project_service import ProjectService
+
+        try:
+            check_cancelled()
+            result = ProjectService.compute_shadow_verifier(
+                self.subtitle_path,
+                self.media_path,
+                self.gap_records,
+            )
+            check_cancelled()
+            self.ready.emit(result)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))

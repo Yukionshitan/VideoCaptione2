@@ -132,6 +132,7 @@ from app.thread.review_threads import (
     AgentPackExportThread,
     CompareCandidatesThread,
     MultiPassRetranscribeThread,
+    ShadowVerifierThread,
 )
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_processor.translation_context import ProjectTranslationContext
@@ -180,6 +181,7 @@ class SubtitleReviewInterface(QWidget):
         workspace: Optional[SubtitleWorkspace] = None,
         translation_interface=None,
         review_scope: str = "all",
+        audition_controller: Optional[AuditionController] = None,
     ):
         super().__init__(parent)
         self.setObjectName("SubtitleReviewInterface")
@@ -191,6 +193,7 @@ class SubtitleReviewInterface(QWidget):
         # and the shared Application Services.
         self.translation_interface = translation_interface
         self._review_scope = str(review_scope or "all")
+        self._tab_active = True
         if workspace is None:
             model = SubtitleTableModel("")
             workspace = SubtitleWorkspace(model=model, parent=self)
@@ -221,12 +224,16 @@ class SubtitleReviewInterface(QWidget):
             | AgentCliReviewThread
             | AgentPackExportThread
         ] = None
+        self._shadow_worker: Optional[ShadowVerifierThread] = None
+        self._shadow_request_generation = -1
+        self._shadow_request_path: Optional[str] = None
         self._operation_generation = -1
         self._retranslate_applied_count = 0
         self._retranslate_rejected_count = 0
         self._compare_worker: Optional[CompareCandidatesThread] = None
         self._loaded_verifier_path: Optional[str] = None
-        self.audition_controller = AuditionController(
+        self._owns_audition_controller = audition_controller is None
+        self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-review-audition-"
         )
         self._audio_player = self.audition_controller.player
@@ -563,6 +570,7 @@ class SubtitleReviewInterface(QWidget):
         self.queue_table.setAlternatingRowColors(True)
         self.queue_table.setWordWrap(True)
         self.queue_table.verticalHeader().hide()
+        self.queue_table.verticalHeader().setDefaultSectionSize(44)
         qhdr = self.queue_table.horizontalHeader()
         qhdr.setSectionResizeMode(0, QHeaderView.Fixed)
         qhdr.setSectionResizeMode(1, QHeaderView.Fixed)
@@ -932,18 +940,88 @@ class SubtitleReviewInterface(QWidget):
 
     # ------------------------------------------------------------------ Lifecycle & sync
 
+    def set_tab_active(self, active: bool) -> None:
+        self._tab_active = bool(active)
+
+    def _is_tab_sleeping(self) -> bool:
+        if self._tab_active:
+            return False
+        host = self.parentWidget()
+        return bool(host is not None and host.isVisible())
+
     def on_activated(self) -> None:
-        """Called when the user or pipeline switches into `4 字幕核查`."""
+        """Called when the user or pipeline switches into `5 字幕审校`."""
+        self._tab_active = True
         self.update_empty_state()
         self._refresh_confirm_action_text()
         sub_path = self.workspace.subtitle_path
+        self._refresh_queue()
         if sub_path and sub_path != self._loaded_verifier_path and self.workspace.shadow_report is None:
-            self.refresh_shadow_diagnostics(notify_if_missing=False)
-        else:
-            self._refresh_queue()
+            self._start_async_shadow_refresh(sub_path)
+
+    def _stop_shadow_worker(self) -> None:
+        worker = self._shadow_worker
+        self._shadow_worker = None
+        self._shadow_request_generation = -1
+        self._shadow_request_path = None
+        if worker is not None:
+            for sig, slot in (
+                (worker.ready, self._on_async_shadow_ready),
+                (worker.error, self._on_async_shadow_error),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+            worker.stop()
+
+    def _start_async_shadow_refresh(self, sub_path: str) -> None:
+        if (
+            self._shadow_worker is not None
+            and self._shadow_request_path == sub_path
+            and self._shadow_request_generation == self.workspace.project_generation
+        ):
+            return
+        self._stop_shadow_worker()
+        media = self.project_service.resolve_media_path()
+        worker = ShadowVerifierThread(
+            sub_path,
+            media,
+            list(self.workspace.gap_records or ()),
+        )
+        self._shadow_worker = worker
+        self._shadow_request_generation = self.workspace.project_generation
+        self._shadow_request_path = sub_path
+        worker.ready.connect(self._on_async_shadow_ready)
+        worker.error.connect(self._on_async_shadow_error)
+        worker.start()
+
+    @pyqtSlot(object)
+    def _on_async_shadow_ready(self, shadow) -> None:
+        if self.sender() is not self._shadow_worker:
+            return
+        req_gen = self._shadow_request_generation
+        req_path = self._shadow_request_path
+        self._shadow_worker = None
+        self._shadow_request_generation = -1
+        self._shadow_request_path = None
+        if req_gen != self.workspace.project_generation or req_path != self.workspace.subtitle_path:
+            return
+        self._loaded_verifier_path = req_path
+        if shadow is not None and shadow.has_reliable_evidence and shadow.report is not None:
+            self.workspace.set_shadow_report(shadow.report)
+
+    @pyqtSlot(str)
+    def _on_async_shadow_error(self, _message: str) -> None:
+        if self.sender() is not self._shadow_worker:
+            return
+        self._shadow_worker = None
+        self._shadow_request_generation = -1
+        self._shadow_request_path = None
 
     def _on_workspace_project_loaded(self, path: str) -> None:
         self._loaded_verifier_path = None
+        self._stop_shadow_worker()
         self._stop_comparison()
         self._compare_cache.clear()
         self._multipass_cache.clear()
@@ -1048,6 +1126,9 @@ class SubtitleReviewInterface(QWidget):
         self._populate_queue_table()
 
     def _refresh_queue(self) -> None:
+        if self._is_tab_sleeping():
+            self._queue_refresh_pending = True
+            return
         self._queue_refresh_pending = False
         self._all_items = self.review_service.build_queue(scope=self._review_scope)
         self._include_agent_advisories()
@@ -1163,6 +1244,7 @@ class SubtitleReviewInterface(QWidget):
         m_font = mono_font(11)
 
         self.queue_table.blockSignals(True)
+        self.queue_table.setUpdatesEnabled(False)
         try:
             self.queue_table.setRowCount(len(items))
             restore_row = -1
@@ -1189,11 +1271,11 @@ class SubtitleReviewInterface(QWidget):
                 prev_cell = QTableWidgetItem(preview)
                 prev_cell.setToolTip(preview)
                 self.queue_table.setItem(r, 3, prev_cell)
-            self.queue_table.resizeRowsToContents()
             target = restore_row if restore_row >= 0 else 0
             if items and prev_manual_row < 0:
                 self.queue_table.setCurrentCell(target, 0)
         finally:
+            self.queue_table.setUpdatesEnabled(True)
             self.queue_table.blockSignals(False)
 
         if prev_manual_row >= 0:
@@ -2790,7 +2872,8 @@ class SubtitleReviewInterface(QWidget):
             )
 
     def _on_audition_error(self, message: str) -> None:
-        InfoBar.warning(self.tr("试听失败"), message, duration=3000, parent=self)
+        if self._tab_active:
+            InfoBar.warning(self.tr("试听失败"), message, duration=3000, parent=self)
 
     def _on_shortcut_audition(self) -> None:
         if self.isVisible():
@@ -3093,10 +3176,12 @@ class SubtitleReviewInterface(QWidget):
                 cfg_item.valueChanged.disconnect(slot)
             except TypeError:
                 pass
+        self._stop_shadow_worker()
         self._stop_comparison()
         if self._local_worker is not None:
             self._local_worker.stop()
             self._local_worker = None
         self.workspace.set_processing(self, False)
-        self._audio_player.cleanup()
+        if self._owns_audition_controller:
+            self._audio_player.cleanup()
         super().closeEvent(event)

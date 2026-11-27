@@ -126,6 +126,7 @@ class QwenLocalRunner:
         *,
         timeout_base: int = 90,
         timeout_per_clip: int = 45,
+        max_timeout: int = 1800,
         heartbeat: Optional[Callable[[float], None]] = None,
     ) -> Dict[int, Dict[str, Any]]:
         """Write manifest JSON, run `qwen_gap_worker.py` via `run_process`, and parse JSONL results."""
@@ -154,12 +155,15 @@ class QwenLocalRunner:
             str(output_path),
         ]
         try:
+            computed_timeout = int(timeout_base) + len(manifest_payload) * int(timeout_per_clip)
+            if max_timeout and max_timeout > 0:
+                computed_timeout = min(int(max_timeout), computed_timeout)
             run_process(
                 cmd,
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=int(timeout_base) + len(manifest_payload) * int(timeout_per_clip),
+                timeout=computed_timeout,
                 creationflags=_HIDDEN,
                 heartbeat=heartbeat,
             )

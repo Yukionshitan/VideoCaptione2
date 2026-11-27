@@ -62,8 +62,28 @@ class SubtitleThread(CancellableThread):
         self.project_media_path = task.video_path
         self._stage_count = 1
         self._stage_index = -1
-        self.db_manager = DatabaseManager(CACHE_PATH)
-        self.service_manager = ServiceUsageManager(self.db_manager)
+        self._db_manager = None
+        self._service_manager = None
+
+    @property
+    def db_manager(self):
+        if self._db_manager is None:
+            self._db_manager = DatabaseManager(CACHE_PATH)
+        return self._db_manager
+
+    @db_manager.setter
+    def db_manager(self, value):
+        self._db_manager = value
+
+    @property
+    def service_manager(self):
+        if self._service_manager is None:
+            self._service_manager = ServiceUsageManager(self.db_manager)
+        return self._service_manager
+
+    @service_manager.setter
+    def service_manager(self, value):
+        self._service_manager = value
 
     def set_custom_prompt_text(self, text: str):
         self.custom_prompt_text = text
@@ -159,10 +179,13 @@ class SubtitleThread(CancellableThread):
                 )
             self.error.emit(str(e))
         finally:
-            try:
-                self.db_manager.close()
-            except Exception:
-                pass
+            if self._db_manager is not None:
+                try:
+                    self._db_manager.close()
+                except Exception:
+                    pass
+                self._db_manager = None
+                self._service_manager = None
 
     def _begin_stage(self, asr_data, status):
         self.cancel_token.check()
@@ -204,7 +227,8 @@ class SubtitleThread(CancellableThread):
                 self.processor.stop()
             except Exception:
                 pass
-        try:
-            self.db_manager.close()
-        except Exception:
-            pass
+        if self._db_manager is not None:
+            try:
+                self._db_manager.close()
+            except Exception:
+                pass

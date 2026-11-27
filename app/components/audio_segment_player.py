@@ -30,6 +30,7 @@ class AudioSegmentPlayer(QObject):
         self._process.errorOccurred.connect(self._on_process_error)
         self._preload = QProcess(self)
         self._preload.finished.connect(self._on_preloaded)
+        self._preload_generation = 0
         self._window_source = None
         self._window_start = 0
         self._pcm = b""
@@ -68,13 +69,15 @@ class AudioSegmentPlayer(QObject):
             return
         self._window_source = None
         self._pcm = b""
+        self._preload_generation += 1
         if self._preload.state() != QProcess.NotRunning:
             self._preload.kill()
-            if not self._preload.waitForFinished(500):
+            if not self._preload.waitForFinished(50):
                 return
         if source:
             self._window_source = source
             self._window_start = max(0, start_ms - 5000)
+            self._preload.setProperty("_gen", self._preload_generation)
             args = ["-v", "error", "-nostdin", "-ss", f"{self._window_start / 1000:.3f}",
                     "-i", str(source[0]), "-t", "60", "-map", "0:a:0", "-ac", "1",
                     "-ar", "16000", "-f", "s16le", "pipe:1"]
@@ -82,7 +85,12 @@ class AudioSegmentPlayer(QObject):
 
     def _on_preloaded(self, code, status):
         pcm = bytes(self._preload.readAllStandardOutput())
-        if self._window_source and not code and status == QProcess.NormalExit:
+        if (
+            self._window_source
+            and self._preload.property("_gen") == self._preload_generation
+            and not code
+            and status == QProcess.NormalExit
+        ):
             self._pcm = pcm
 
     @staticmethod
@@ -194,7 +202,7 @@ class AudioSegmentPlayer(QObject):
         self._request_key = None
         if self._process.state() != QProcess.NotRunning:
             self._process.kill()
-            self._process.waitForFinished(500)
+            self._process.waitForFinished(120)
         self._poll.stop()
         if self._device_open:
             ctypes.windll.winmm.mciSendStringW(f"close {self._alias}", None, 0, None)

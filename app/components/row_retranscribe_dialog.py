@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import List, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
@@ -85,6 +86,11 @@ class RowRetranscribeThread(CancellableThread):
         self.subtitle_config = subtitle_config
         self.custom_prompt = str(custom_prompt or "")
         self.auto_chinese_gloss = bool(auto_chinese_gloss)
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        super().stop()
+        self._stop_event.set()
 
     @cancellable_run
     def run(self):
@@ -134,6 +140,7 @@ class RowRetranscribeThread(CancellableThread):
                         reqs,
                         subtitle_config=self.subtitle_config,
                         custom_prompt=self.custom_prompt,
+                        stop_event=self._stop_event,
                     )
                     for idx, item in enumerate(results):
                         setattr(item, "chinese_gloss_map", glosses.get(str(idx)) or {})
@@ -457,6 +464,7 @@ class RowRetranscribeDialog(QDialog):
 
     def _populate_table(self):
         self._populating = True
+        self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(self.results))
             has_merged = any(r.is_merged for r in self.results)
@@ -506,9 +514,17 @@ class RowRetranscribeDialog(QDialog):
                 gloss_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 gloss_item.setToolTip(gloss_text)
                 self.table.setItem(row, 6, gloss_item)
-            self.table.resizeRowsToContents()
+
+                est_lines = max(
+                    2,
+                    gloss_text.count("\n") + 1,
+                    (len(item.recommended_text or item.current_text or "") // 18) + 1,
+                    (len(gloss_text) // 22) + 1,
+                )
+                self.table.setRowHeight(row, max(54, min(140, est_lines * 20 + 18)))
         finally:
             self._populating = False
+            self.table.setUpdatesEnabled(True)
 
     def _format_row_chinese_gloss(self, row: int, item: RowRetranscribeResult) -> str:
         mp = self._multipass_details[row] if row < len(self._multipass_details) else None
@@ -776,12 +792,32 @@ class RowRetranscribeDialog(QDialog):
         return chosen
 
     def _stop_workers(self):
-        for worker in (self.worker, self._compare_worker):
-            if worker is not None:
-                worker.stop()
+        worker = self.worker
+        compare_worker = self._compare_worker
         self.worker = None
         self._compare_worker = None
         self._compare_request = None
+        if worker is not None:
+            for sig, slot in (
+                (worker.progress, self._on_retranscribe_progress),
+                (worker.finished, self._on_finished),
+                (worker.error, self._on_error),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+            worker.stop()
+        if compare_worker is not None:
+            for sig, slot in (
+                (compare_worker.ready, self._on_compare_ready),
+                (compare_worker.error, self._on_compare_error),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+            compare_worker.stop()
 
     def done(self, result: int):
         self._stop_workers()

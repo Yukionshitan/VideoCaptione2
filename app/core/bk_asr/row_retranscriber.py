@@ -22,6 +22,7 @@ from app.core.bk_asr.gap_verifier import (
     _whisper_clips,
     compare_readings,
 )
+from app.core.bk_asr.qwen_runner import resolve_qwen_model_dir
 from app.core.bk_asr.hallucination_phrases import normalize
 from app.core.entities import TranscribeConfig
 from app.core.utils.cancellation import check_cancelled, run_process
@@ -246,7 +247,7 @@ def retranscribe_subtitle_rows(
         )
 
     engine = _build_whisper_engine(media_path, transcribe_config)
-    has_qwen_model = (MODEL_PATH / "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25" / "decoder.int8.onnx").is_file()
+    has_qwen_model = resolve_qwen_model_dir(getattr(engine, "model_dir", None)) is not None
     if engine is None and not has_qwen_model:
         raise RuntimeError("未检测到可用的本地重听模型（Faster-Whisper 或 Qwen3-ASR），请先在转录设置中配置本地模型")
 
@@ -497,7 +498,7 @@ def multipass_retranscribe_rows(
         )
 
     engine = _build_whisper_engine(media_path, transcribe_config)
-    has_qwen_model = (MODEL_PATH / "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25" / "decoder.int8.onnx").is_file()
+    has_qwen_model = resolve_qwen_model_dir(getattr(engine, "model_dir", None)) is not None
     if engine is None and not has_qwen_model:
         raise RuntimeError("未检测到可用的本地重听模型（Faster-Whisper 或 Qwen3-ASR），请先在转录设置中配置本地模型")
 

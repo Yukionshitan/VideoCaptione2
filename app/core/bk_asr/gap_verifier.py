@@ -532,10 +532,23 @@ def _whisper_clips(engine, clips, progress):
         if progress:
             progress(99, f"Whisper 原声复听 {offset + 1}–{offset + len(group)} / {len(clips)}")
         completed = True
+        span_label = f"Whisper 原声复听 {offset + 1}–{offset + len(group)} / {len(clips)}"
+        batch_timeout = min(1800, max(120, 60 * len(group)))
         try:
-            run_process(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
-                        timeout=120 * len(group), creationflags=HIDDEN, check=True)
+            run_process(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+                timeout=batch_timeout,
+                creationflags=HIDDEN,
+                check=True,
+                heartbeat=(
+                    (lambda elapsed, lbl=span_label: progress(99, f"{lbl}（已耗时 {int(elapsed)} 秒）"))
+                    if progress
+                    else None
+                ),
+            )
         except (OSError, subprocess.SubprocessError) as error:
             completed = False
             logger.warning("部分 Whisper 空档未能复听：%s", error)

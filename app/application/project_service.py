@@ -412,42 +412,55 @@ class ProjectService:
             restored_rows=restored_rows is not None,
         )
 
-    def load_or_run_shadow_verifier(self) -> ShadowLoadResult:
-        """Load persisted Shadow ASRVerifier report or run fast static read-only Shadow check."""
-        sub_path = self.workspace.subtitle_path
-        if not sub_path:
+    @staticmethod
+    def compute_shadow_verifier(
+        subtitle_path: str,
+        media_path: Optional[str],
+        gap_records: Optional[List[dict]] = None,
+    ) -> ShadowLoadResult:
+        """Thread-safe static Shadow ASRVerifier load/compute without touching Qt objects."""
+        if not subtitle_path:
             return ShadowLoadResult(report=None, has_reliable_evidence=False)
-        media = self.resolve_media_path()
-        report, _rep_path = load_project_shadow_verifier(sub_path, media)
-        gap_records = list(self.workspace.gap_records or ())
-        if not gap_records and Path(sub_path).is_file():
-            gap_records = list(load_gap_store(sub_path).get("records") or ())
+        report, _rep_path = load_project_shadow_verifier(subtitle_path, media_path)
+        records = list(gap_records or ())
+        if not records and Path(subtitle_path).is_file():
+            records = list(load_gap_store(subtitle_path).get("records") or ())
 
-        track, _ev_path = load_project_evidence(sub_path, media)
+        track, _ev_path = load_project_evidence(subtitle_path, media_path)
         if track is None or not track.is_reliable_word_timing():
             return ShadowLoadResult(report=None, has_reliable_evidence=False)
 
         if report is None or not report.matches_track(track):
             report = ASRVerifier().run_shadow(
                 track,
-                gap_records=gap_records,
+                gap_records=records,
                 run_secondary=False,
             )
             try:
                 if report.telemetry.get("missing_speech_checked"):
-                    save_project_shadow_verifier(report, sub_path, media)
+                    save_project_shadow_verifier(report, subtitle_path, media_path)
             except OSError:
                 pass
         else:
             report.gap_dedup_summary = deduplicate_against_gap_review(
                 report.evidence,
-                gap_records,
+                records,
                 audio_hash=report.audio_hash,
             )
 
-        self.workspace.set_shadow_report(report)
         return ShadowLoadResult(
             report=report,
             has_reliable_evidence=True,
             evidence_count=len(report.evidence),
         )
+
+    def load_or_run_shadow_verifier(self) -> ShadowLoadResult:
+        """Load persisted Shadow ASRVerifier report or run fast static read-only Shadow check."""
+        sub_path = self.workspace.subtitle_path
+        if not sub_path:
+            return ShadowLoadResult(report=None, has_reliable_evidence=False)
+        media = self.resolve_media_path()
+        result = self.compute_shadow_verifier(sub_path, media, list(self.workspace.gap_records or ()))
+        if result.has_reliable_evidence and result.report is not None:
+            self.workspace.set_shadow_report(result.report)
+        return result

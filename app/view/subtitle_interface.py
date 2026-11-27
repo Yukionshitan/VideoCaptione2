@@ -11,7 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
-from PyQt5.QtCore import QAbstractTableModel, QEvent, QRectF, Qt, QUrl, pyqtSignal
+from PyQt5.QtCore import QAbstractTableModel, QEvent, QRectF, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QDragEnterEvent, QDropEvent, QFont, QFontMetrics, QKeySequence, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemDelegate,
@@ -151,10 +151,12 @@ class SubtitleInterface(QWidget):
         *,
         workspace: SubtitleWorkspace | None = None,
         delegate_review_to_parent: bool = False,
+        audition_controller: AuditionController | None = None,
     ):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self._delegate_review_to_parent = bool(delegate_review_to_parent)
+        self._tab_active = True
         if workspace is None:
             workspace = SubtitleWorkspace(model=SubtitleTableModel(""), parent=self)
         elif workspace.model is None:
@@ -169,6 +171,12 @@ class SubtitleInterface(QWidget):
 
         self._audition_row = -1
         self._review_filter = "all"
+        self._has_hidden_rows = False
+        self._review_ui_dirty = False
+        self._review_refresh_timer = QTimer(self)
+        self._review_refresh_timer.setSingleShot(True)
+        self._review_refresh_timer.setInterval(80)
+        self._review_refresh_timer.timeout.connect(self._flush_review_ui_refresh)
         self._last_error_detail = None
         self._pending_error_detail = None
         self._last_skipped_rows = []
@@ -180,7 +188,8 @@ class SubtitleInterface(QWidget):
         self.retranslate_thread = None
         self._retranslate_applied_count = 0
         self._retranslate_rejected_count = 0
-        self.audition_controller = AuditionController(
+        self._owns_audition_controller = audition_controller is None
+        self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-sub-audition-"
         )
         self._audio_player = self.audition_controller.player
@@ -777,18 +786,56 @@ class SubtitleInterface(QWidget):
             btn.setChecked(key == self._review_filter)
         self._apply_review_filter()
 
+    def set_tab_active(self, active: bool) -> None:
+        self._tab_active = bool(active)
+        if self._tab_active and self._review_ui_dirty:
+            self._flush_review_ui_refresh()
+
+    def _is_tab_sleeping(self) -> bool:
+        if self._tab_active:
+            return False
+        host = self.parentWidget()
+        return bool(host is not None and host.isVisible())
+
     def _apply_review_filter(self, groups=None):
         if groups is None:
             groups = self.model.review_groups()
         matching = groups.get(self._review_filter)
-        for row in range(self.model.rowCount()):
-            self.subtitle_table.setRowHidden(row, matching is not None and row not in matching)
+        if matching is None and not self._has_hidden_rows:
+            return
+        any_hidden = False
+        self.subtitle_table.setUpdatesEnabled(False)
+        try:
+            for row in range(self.model.rowCount()):
+                hidden = matching is not None and row not in matching
+                if hidden:
+                    any_hidden = True
+                self.subtitle_table.setRowHidden(row, hidden)
+        finally:
+            self.subtitle_table.setUpdatesEnabled(True)
+        self._has_hidden_rows = any_hidden
+
+    def _schedule_review_ui_refresh(self):
+        self._review_ui_dirty = True
+        if not self._review_refresh_timer.isActive():
+            self._review_refresh_timer.start()
+
+    def _flush_review_ui_refresh(self):
+        if self._review_refresh_timer.isActive():
+            self._review_refresh_timer.stop()
+        if not self._review_ui_dirty:
+            return
+        self._review_ui_dirty = False
+        self._refresh_review_ui()
 
     def _on_table_data_changed(self, top_left, bottom_right, roles):
         if not self.is_processing:
             self._dirty = True
         if bottom_right.column() >= 2:
-            self._refresh_review_ui()
+            if self.is_processing or self._is_tab_sleeping():
+                self._schedule_review_ui_refresh()
+            else:
+                self._refresh_review_ui()
         else:
             if top_left.row() <= self._audition_row <= bottom_right.row():
                 self.stop_audition()
@@ -796,6 +843,9 @@ class SubtitleInterface(QWidget):
                 self._refresh_confirm_banner()
 
     def _refresh_review_ui(self, *_):
+        self._review_ui_dirty = False
+        if self._review_refresh_timer.isActive():
+            self._review_refresh_timer.stop()
         groups = self.model.review_groups()
         counts = self.model.review_counts(groups)
         has_review_items = bool(
@@ -1159,6 +1209,8 @@ class SubtitleInterface(QWidget):
                                            QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.shortcut_hint_label.setVisible(not processing)
         self.cancel_button.setVisible(self.workspace.is_processing_for(self))
+        if not processing and self._review_ui_dirty:
+            self._flush_review_ui_refresh()
 
     def _clear_failure_state(self, *, clear_skips: bool = False):
         self._pending_error_detail = None
@@ -1750,7 +1802,9 @@ class SubtitleInterface(QWidget):
             self.retranslate_thread.stop()
             self.retranslate_thread = None
         self.set_processing(False)
-        if hasattr(self, "_audio_player"):
+        if self._review_refresh_timer.isActive():
+            self._review_refresh_timer.stop()
+        if self._owns_audition_controller and hasattr(self, "_audio_player"):
             self._audio_player.cleanup()
         super().closeEvent(event)
 
@@ -1921,7 +1975,8 @@ class SubtitleInterface(QWidget):
         self.shortcut_hint_label.setText(hint)
 
     def _on_audition_error(self, message: str):
-        InfoBar.warning(self.tr("试听失败"), message, duration=3000, parent=self)
+        if self._tab_active:
+            InfoBar.warning(self.tr("试听失败"), message, duration=3000, parent=self)
 
     def show_context_menu(self, pos):
         """显示右键菜单"""

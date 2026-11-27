@@ -36,9 +36,28 @@ class TranscriptThread(CancellableThread):
     def __init__(self, task: TranscribeTask):
         super().__init__()
         self.task = task
-        # 初始化服务管理器
-        db_manager = DatabaseManager(CACHE_PATH)
-        self.service_manager = ServiceUsageManager(db_manager)
+        self._db_manager = None
+        self._service_manager = None
+
+    @property
+    def db_manager(self):
+        if self._db_manager is None:
+            self._db_manager = DatabaseManager(CACHE_PATH)
+        return self._db_manager
+
+    @db_manager.setter
+    def db_manager(self, value):
+        self._db_manager = value
+
+    @property
+    def service_manager(self):
+        if self._service_manager is None:
+            self._service_manager = ServiceUsageManager(self.db_manager)
+        return self._service_manager
+
+    @service_manager.setter
+    def service_manager(self, value):
+        self._service_manager = value
 
     @cancellable_run
     def run(self):
@@ -164,6 +183,13 @@ class TranscriptThread(CancellableThread):
             logger.exception("转录过程中发生错误: %s", str(e))
             self.error.emit(str(e))
         finally:
+            if self._db_manager is not None:
+                try:
+                    self._db_manager.close()
+                except Exception:
+                    pass
+                self._db_manager = None
+                self._service_manager = None
             # 清理临时文件
             if temp_file and os.path.exists(temp_file.name):
                 try:

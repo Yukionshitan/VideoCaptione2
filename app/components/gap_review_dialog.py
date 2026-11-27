@@ -105,7 +105,12 @@ class GapReviewThread(CancellableThread):
                 result = run_process(
                     [str(BIN_PATH / "ffmpeg.exe"), "-nostdin", "-v", "error", "-i",
                      str(self.media), "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(audio)],
-                    capture_output=True, creationflags=0x08000000 if os.name == "nt" else 0,
+                    capture_output=True,
+                    timeout=600,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                    heartbeat=lambda elapsed: self.status.emit(
+                        f"正在读取原声音轨（已耗时 {int(elapsed)} 秒）…"
+                    ),
                 )
                 if result.returncode:
                     raise ValueError("无法读取音轨：" + result.stderr.decode("utf-8", "replace")[-400:])
@@ -245,7 +250,6 @@ class GapReviewDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("漏句复查")
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
 
         width = min(1100, max(820, parent.width() - 32)) if parent else 980
         height = min(680, max(520, parent.height() - 32)) if parent else 640
@@ -268,17 +272,12 @@ class GapReviewDialog(QDialog):
         self.audio_player.playback_error.connect(self.status_error)
 
         outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(12, 12, 12, 12)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
         self.container = QFrame(self)
         self.container.setObjectName("GapReviewContainer")
         self.container.setAttribute(Qt.WA_StyledBackground, True)
-        shadow = QGraphicsDropShadowEffect(self.container)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(0, 0, 0, 95))
-        self.container.setGraphicsEffect(shadow)
         outer_layout.addWidget(self.container)
 
         layout = QVBoxLayout(self.container)
@@ -446,7 +445,6 @@ class GapReviewDialog(QDialog):
             f"#GapReviewContainer {{"
             f"  background-color: {bg};"
             f"  border: 1px solid {border};"
-            f"  border-radius: {RADIUS_LG}px;"
             f"}}"
         )
         muted = rgba_css(DesignTokens.text_muted())
@@ -573,6 +571,7 @@ class GapReviewDialog(QDialog):
         ts_brush = QBrush(DesignTokens.text_muted())
 
         self._populating = True
+        self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(sorted_rows))
             self.table.setColumnHidden(3, not has_review_evidence)
@@ -601,6 +600,7 @@ class GapReviewDialog(QDialog):
                     candidate.setBackground(tint)
                 self.table.setItem(row, 2, candidate)
 
+                ev_lines = 1
                 if hasattr(cue, "review_reason"):
                     evidence_text = self._format_evidence(cue, tier)
                     evidence = QTableWidgetItem(evidence_text)
@@ -608,18 +608,16 @@ class GapReviewDialog(QDialog):
                     evidence.setToolTip(evidence_text)
                     evidence.setBackground(tint)
                     self.table.setItem(row, 3, evidence)
+                    ev_lines = evidence_text.count("\n") + 1
+                cand_lines = max(1, (len(cue.text or "") // 24) + 1)
+                est_lines = max(ev_lines, cand_lines)
+                self.table.setRowHeight(row, max(50, min(148, est_lines * 21 + 20)))
+
+            self.table.setColumnWidth(0, 56)
+            self.table.setColumnWidth(1, 200)
         finally:
             self._populating = False
-
-        self.table.setColumnWidth(0, 56)
-        self.table.resizeColumnToContents(1)
-        self.table.setColumnWidth(1, max(190, self.table.columnWidth(1) + 14))
-        self.table.resizeRowsToContents()
-        for row in range(len(sorted_rows)):
-            ev_item = self.table.item(row, 3)
-            ev_lines = (ev_item.text().count("\n") + 1) if ev_item else 1
-            min_h = max(48, ev_lines * 21 + 18)
-            self.table.setRowHeight(row, max(min_h, self.table.rowHeight(row) + 10))
+            self.table.setUpdatesEnabled(True)
 
         self.show_empty.setText(f"显示低可信/疑似幻觉与手动听写空档（{low_count} 处）")
         self.show_empty.setChecked(active_count == 0)
@@ -633,15 +631,19 @@ class GapReviewDialog(QDialog):
 
     def _filter_rows(self, show_low):
         visible = []
-        for row, cue in enumerate(self.rows):
-            tier = self._row_tier(cue)
-            item = self.table.item(row, 2)
-            text = item.text().strip() if item else ""
-            is_active = tier in (TIER_DISPUTED, TIER_AGREED) or bool(text)
-            hidden = not (show_low or is_active)
-            self.table.setRowHidden(row, hidden)
-            if not hidden:
-                visible.append(row)
+        self.table.setUpdatesEnabled(False)
+        try:
+            for row, cue in enumerate(self.rows):
+                tier = self._row_tier(cue)
+                item = self.table.item(row, 2)
+                text = item.text().strip() if item else ""
+                is_active = tier in (TIER_DISPUTED, TIER_AGREED) or bool(text)
+                hidden = not (show_low or is_active)
+                self.table.setRowHidden(row, hidden)
+                if not hidden:
+                    visible.append(row)
+        finally:
+            self.table.setUpdatesEnabled(True)
         if visible and self.table.currentRow() not in visible:
             self.table.setCurrentCell(visible[0], 2)
         self._update_context_panel(self.table.currentRow())
@@ -807,7 +809,18 @@ class GapReviewDialog(QDialog):
         )
 
     def done(self, result):
-        self.worker.stop()
+        worker = getattr(self, "worker", None)
+        if worker is not None:
+            for sig, slot in (
+                (worker.ready, self._show_rows),
+                (worker.status, self.status.setText),
+                (worker.error, self._on_worker_error),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+            worker.stop()
         self.busy_bar.stop()
         self.audio_player.cleanup()
         super().done(result)

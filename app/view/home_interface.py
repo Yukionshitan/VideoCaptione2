@@ -3,6 +3,7 @@ from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import InfoBar, SegmentedWidget, SingleDirectionScrollArea
 
 from app.common.config import cfg
+from app.components.audition_controller import AuditionController
 from app.components.current_page_stack import CurrentPageStack
 from app.components.page_style import FONT_STYLE, PAGE_MARGINS, PAGE_SPACING
 from app.components.subtitle_table_model import SubtitleTableModel
@@ -41,8 +42,11 @@ class HomeInterface(QWidget):
         self.stackedWidget.setAutoFillBackground(False)
         self.vBoxLayout = QVBoxLayout(self)
 
-        # 共享字幕工作区（让「3 ASR 核查」「4 字幕翻译」「5 字幕审校」共享单一状态源）
+        # 共享字幕工作区与单一试听控制器（让 3/4/5 页共享同一状态源与音频播放器，避免三份后台预加载）
         self.subtitle_workspace = SubtitleWorkspace(model=SubtitleTableModel(""), parent=self)
+        self.audition_controller = AuditionController(
+            self.subtitle_workspace, self, prefix="caption-audition-"
+        )
 
         # 添加 6 步子界面
         self.task_creation_interface = TaskCreationInterface(self)
@@ -50,17 +54,23 @@ class HomeInterface(QWidget):
         self.asr_review_interface = ASRReviewInterface(
             self,
             workspace=self.subtitle_workspace,
+            audition_controller=self.audition_controller,
         )
         self.subtitle_optimization_interface = SubtitleInterface(
             self,
             workspace=self.subtitle_workspace,
             delegate_review_to_parent=True,
+            audition_controller=self.audition_controller,
         )
         self.subtitle_review_interface = SubtitleReviewInterface(
             self,
             workspace=self.subtitle_workspace,
+            audition_controller=self.audition_controller,
         )
         self.video_synthesis_interface = VideoSynthesisInterface(self)
+        self.asr_review_interface.set_tab_active(False)
+        self.subtitle_optimization_interface.set_tab_active(False)
+        self.subtitle_review_interface.set_tab_active(False)
 
         self.addSubInterface(
             self.task_creation_interface, "TaskCreationInterface", self.tr("1  创建任务")
@@ -216,11 +226,14 @@ class HomeInterface(QWidget):
         )
 
     def onCurrentIndexChanged(self, index):
-        # 切换页面时自动停止试听，避免跨页音频串播；进入核查/审校页时同步刷新状态
+        # 切换页面时自动停止试听，避免跨页音频串播；非当前页休眠队列重建，切回时统一刷新
         self.asr_review_interface.stop_audition()
         self.subtitle_optimization_interface.stop_audition()
         self.subtitle_review_interface.stop_audition()
         widget = self.stackedWidget.widget(index)
+        self.asr_review_interface.set_tab_active(widget is self.asr_review_interface)
+        self.subtitle_optimization_interface.set_tab_active(widget is self.subtitle_optimization_interface)
+        self.subtitle_review_interface.set_tab_active(widget is self.subtitle_review_interface)
         if widget:
             self.page_scroll.verticalScrollBar().setValue(0)
             self.pivot.setCurrentItem(widget.objectName())
@@ -230,11 +243,12 @@ class HomeInterface(QWidget):
                 self.subtitle_review_interface.on_activated()
 
     def closeEvent(self, event):
-        # 关闭事件，关闭所有子界面
+        # 关闭事件，关闭所有子界面并清理共享播放器
         self.task_creation_interface.close()
         self.transcription_interface.close()
         self.asr_review_interface.close()
         self.subtitle_optimization_interface.close()
         self.subtitle_review_interface.close()
         self.video_synthesis_interface.close()
+        self.audition_controller.player.cleanup()
         super().closeEvent(event)

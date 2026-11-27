@@ -51,10 +51,23 @@ class CancellationToken:
         if self.event.is_set():
             kill_process(process)
 
-    def cancel(self):
+    def cancel(self, *, async_kill: bool = False):
         self.event.set()
         with self._lock:
             processes = tuple(self._processes)
+        if not processes:
+            return
+        if async_kill:
+            def _terminate_all():
+                for proc in processes:
+                    kill_process(proc)
+
+            threading.Thread(
+                target=_terminate_all,
+                name="cancel-process-reaper",
+                daemon=True,
+            ).start()
+            return
         for process in processes:
             kill_process(process)
 
@@ -123,7 +136,10 @@ def run_process(*args, timeout=None, check=False, capture_output=False, heartbea
         return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
     except BaseException:
         kill_process(process)
-        process.communicate()
+        try:
+            process.communicate(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            kill_process(process)
         raise
     finally:
         if process.stdout:

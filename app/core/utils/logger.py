@@ -1,10 +1,61 @@
 import logging
 import logging.handlers
+import threading
 from pathlib import Path
 
 from urllib3.exceptions import InsecureRequestWarning
 
 from ...config import LOG_LEVEL, LOG_PATH
+
+_HANDLER_LOCK = threading.Lock()
+_SHARED_FILE_HANDLERS: dict[str, logging.Handler] = {}
+
+
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler resilient to transient Windows file-sharing locks."""
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except PermissionError:
+            # Another process (e.g., external log viewer or worker) temporarily
+            # holds the log file open on Windows; keep appending rather than
+            # spamming uncaught tracebacks on every subsequent log record.
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+        except OSError:
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
+def _get_shared_file_handler(
+    log_file: str,
+    level: int,
+    formatter: logging.Formatter,
+) -> logging.Handler:
+    resolved = str(Path(log_file).resolve())
+    with _HANDLER_LOCK:
+        handler = _SHARED_FILE_HANDLERS.get(resolved)
+        if handler is None:
+            Path(resolved).parent.mkdir(parents=True, exist_ok=True)
+            handler = _SafeRotatingFileHandler(
+                resolved,
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
+            handler.setLevel(level)
+            handler.setFormatter(formatter)
+            _SHARED_FILE_HANDLERS[resolved] = handler
+        elif level < handler.level:
+            handler.setLevel(level)
+        return handler
 
 
 def setup_logger(
@@ -50,14 +101,9 @@ def setup_logger(
             console_handler.setFormatter(level_formatter)
             logger.addHandler(console_handler)
 
-        # 文件处理器
+        # 进程内按文件路径共享单一 RotatingFileHandler，避免 Windows 多句柄轮转死锁 (WinError 32)
         if log_file:
-            Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-            file_handler = logging.handlers.RotatingFileHandler(
-                log_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
-            )
-            file_handler.setLevel(level)
-            file_handler.setFormatter(level_formatter)
+            file_handler = _get_shared_file_handler(log_file, level, level_formatter)
             logger.addHandler(file_handler)
 
     # 设置特定库的日志级别为ERROR以减少日志噪音
