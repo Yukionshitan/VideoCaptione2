@@ -102,6 +102,7 @@ class PipelineCallbacks:
     on_checkpoint: Optional[Callable[[Optional[SubtitleStageCheckpoint]], None]] = None
     on_stage_count: Optional[Callable[[int], None]] = None
     on_switching_language: Optional[Callable[[bool], None]] = None
+    on_state_saved: Optional[Callable[[Tuple[Path, int]], None]] = None
 
 
 @dataclass
@@ -528,6 +529,8 @@ class SubtitlePipelineRunner:
                     logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
 
             saved_snapshot = (state_path, project_state.state_revision)
+            if self.callbacks.on_state_saved is not None:
+                self.callbacks.on_state_saved(saved_snapshot)
             if switching_language:
                 self._emit_update_all(asr_data.to_json())
             logger.info("字幕保存到 %s", task.output_path)

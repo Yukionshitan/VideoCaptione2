@@ -190,15 +190,15 @@ class SubtitleTableModel(QAbstractTableModel):
         else:
             self._data = data
 
-    def _bump_row_revision(self, segment: dict, *, kind: str) -> None:
+    def _bump_row_revision(self, segment: dict, *, kind: str, emit_signal: bool = True) -> None:
         """Increment workspace-tracked in-memory source/translation revision on live mutations."""
         if not isinstance(segment, dict) or self._workspace is None:
             return
         sid = self._workspace.ensure_row_segment_id(segment)
         if kind == "source":
-            self._workspace.bump_source_revision(sid, row=segment)
+            self._workspace.bump_source_revision(sid, row=segment, emit_signal=emit_signal)
         else:
-            self._workspace.bump_translation_revision(sid, row=segment)
+            self._workspace.bump_translation_revision(sid, row=segment, emit_signal=emit_signal)
 
     def load_data(self, data: str):
         """加载字幕数据"""
@@ -654,12 +654,14 @@ class SubtitleTableModel(QAbstractTableModel):
                     if notes:
                         self._data[key]["translation_note"] = "\n".join(notes)
                 self._row_errors.pop(key, None)
-                self._bump_row_revision(self._data[key], kind="translation")
+                self._bump_row_revision(self._data[key], kind="translation", emit_signal=False)
                 row = int(key) - 1
                 updated_rows.add(row)
 
-        # 如果有更新，发出dataChanged信号
+        # 如果有更新，发出一次汇总信号，避免批量译文更新时逐行重建监听队列
         if updated_rows:
+            if self._workspace is not None:
+                self._workspace.revisions_changed.emit()
             min_row = min(updated_rows)
             max_row = max(updated_rows)
             top_left = self.index(min_row, 0)

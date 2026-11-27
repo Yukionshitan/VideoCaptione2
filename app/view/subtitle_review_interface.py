@@ -222,6 +222,8 @@ class SubtitleReviewInterface(QWidget):
             | AgentPackExportThread
         ] = None
         self._operation_generation = -1
+        self._retranslate_applied_count = 0
+        self._retranslate_rejected_count = 0
         self._compare_worker: Optional[CompareCandidatesThread] = None
         self._loaded_verifier_path: Optional[str] = None
         self.audition_controller = AuditionController(
@@ -2589,6 +2591,8 @@ class SubtitleReviewInterface(QWidget):
         rows = sorted(set(r for r in rows if 0 <= r < self.model.rowCount()))
         if not rows:
             return
+        self._retranslate_applied_count = 0
+        self._retranslate_rejected_count = 0
         self.task_progress.begin(self.tr(f"准备补翻 {len(rows)} 条字幕"))
         try:
             worker = RetranslateRowsThread.for_workspace(self.workspace, rows, self._resolve_audition_media())
@@ -2609,16 +2613,42 @@ class SubtitleReviewInterface(QWidget):
     @pyqtSlot(str, str)
     def _on_retranslate_row_updated(self, key: str, translated: str) -> None:
         if self._is_current_operation():
-            self.edit_service.apply_retranslate_result(self._local_worker, key, translated)
+            if self.edit_service.apply_retranslate_result(self._local_worker, key, translated):
+                self._retranslate_applied_count += 1
+            else:
+                self._retranslate_rejected_count += 1
 
     @pyqtSlot(int)
     def _on_retranslate_finished(self, count: int) -> None:
         if not self._finish_local_worker():
             return
-        self.task_progress.finish(self.tr(f"已补翻 {count} 条字幕"))
+        applied = self._retranslate_applied_count
+        rejected = self._retranslate_rejected_count
+        if rejected > 0 and applied == 0:
+            self.task_progress.finish(self.tr("未更新字幕（已冻结或内容已变）"))
+            InfoBar.warning(
+                self.tr("未更新译文"),
+                self.tr(f"有 {rejected} 条字幕已冻结或内容已变化，已安全跳过写回"),
+                duration=3500,
+                position=InfoBarPosition.BOTTOM,
+                parent=self,
+            )
+            return
+        effective_count = applied if (applied > 0 or rejected > 0) else count
+        if rejected > 0:
+            self.task_progress.finish(self.tr(f"已补翻 {effective_count} 条，跳过 {rejected} 条"))
+            InfoBar.warning(
+                self.tr("补翻完成（部分跳过）"),
+                self.tr(f"已更新 {effective_count} 条字幕译文，另有 {rejected} 条因冻结或内容已变化已跳过"),
+                duration=3500,
+                position=InfoBarPosition.BOTTOM,
+                parent=self,
+            )
+            return
+        self.task_progress.finish(self.tr(f"已补翻 {effective_count} 条字幕"))
         InfoBar.success(
             self.tr("补翻完成"),
-            self.tr(f"已更新 {count} 条字幕译文，请记得保存或确认合成"),
+            self.tr(f"已更新 {effective_count} 条字幕译文，请记得保存或确认合成"),
             duration=2500,
             position=InfoBarPosition.BOTTOM,
             parent=self,

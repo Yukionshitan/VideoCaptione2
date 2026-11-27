@@ -66,6 +66,8 @@ class SubtitleEditService:
 
     def insert_timed_row(self, row_dict: dict) -> Tuple[int, Dict[str, str]]:
         """Insert a timed subtitle row sorted by `start_time` and broadcast row-key remapping."""
+        if self.workspace.is_processing or self.model is None:
+            raise RuntimeError("当前有后台任务正在处理，请等待完成后再修改字幕")
         self.workspace.ensure_row_segment_id(row_dict)
         inserted_idx, new_keys = self.model.insert_timed_row(row_dict)
         self.workspace.processing_rows_remapped.emit(new_keys)
@@ -74,7 +76,7 @@ class SubtitleEditService:
 
     def insert_gap_cues(self, cues: Sequence[ASRDataSeg], *, base_snapshot: Optional[dict] = None) -> List[int]:
         """Insert accepted gap cues sorted by start_time; returns 0-based indices of inserted rows."""
-        if not cues:
+        if self.workspace.is_processing or self.model is None or not cues:
             return []
         source_map = base_snapshot if base_snapshot is not None else self.model._data
         added_json = list(ASRData(list(cues)).to_json().values())
@@ -166,7 +168,7 @@ class SubtitleEditService:
         return merged_idx
 
     def update_original(self, row: int, text: str) -> bool:
-        if self.model is None or not (0 <= row < self.model.rowCount()):
+        if self.workspace.is_processing or self.model is None or not (0 <= row < self.model.rowCount()):
             return False
         ok = bool(self.model.setData(self.model.index(row, 2), text))
         if ok:
@@ -174,7 +176,7 @@ class SubtitleEditService:
         return ok
 
     def update_translation(self, row: int, text: str) -> bool:
-        if self.model is None or not (0 <= row < self.model.rowCount()):
+        if self.workspace.is_processing or self.model is None or not (0 <= row < self.model.rowCount()):
             return False
         ok = bool(self.model.setData(self.model.index(row, 3), text))
         if ok:
@@ -182,7 +184,7 @@ class SubtitleEditService:
         return ok
 
     def update_timing(self, row: int, start_ms: int, end_ms: int) -> bool:
-        if self.model is None:
+        if self.workspace.is_processing or self.model is None:
             return False
         ok = bool(self.model.set_row_timing(row, start_ms, end_ms))
         if ok:
@@ -231,7 +233,7 @@ class SubtitleEditService:
         write_guards: Optional[Dict[str, AsyncWriteGuard]] = None,
     ) -> List[int]:
         """Apply single-row or merged-span retranscribe replacements via AsyncWriteGuard validation."""
-        if self.model is None or not replacements:
+        if self.workspace.is_processing or self.model is None or not replacements:
             return []
         merged_items = [item for item in replacements if item.get("is_merged")]
         single_items = [item for item in replacements if not item.get("is_merged")]

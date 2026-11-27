@@ -144,19 +144,26 @@ class ProjectService:
         *,
         layout: Optional[str] = None,
         task: Any = None,
+        video_path: Optional[str] = None,
     ) -> LoadedProjectResult:
         """Load subtitle file, gap records, translation state, and context into `SubtitleWorkspace`."""
         from app.view.task_creation_interface import _load_recent_tasks
 
-        video_path = getattr(task, "video_path", None)
-        if not video_path or not Path(video_path).is_file():
-            video_path = find_media(file_path, _load_recent_tasks)
-        ctx, _ = ProjectTranslationContext.load(str(file_path), video_path)
+        resolved_video = video_path if (video_path and Path(video_path).is_file()) else getattr(task, "video_path", None)
+        if not resolved_video or not Path(resolved_video).is_file():
+            resolved_video = find_media(file_path, _load_recent_tasks)
+        raw_disk_data = ASRData.from_subtitle_file(file_path, layout=layout, include_ignored=True)
+        disk_has_translations = any(
+            bool((seg.translated_text or "").strip()) for seg in raw_disk_data.segments
+        )
+        source_layout = "原文在上" if disk_has_translations else "仅原文"
+        ctx, _ = ProjectTranslationContext.load(str(file_path), resolved_video)
         data, records, state, state_path = load_review_subtitle(
-            file_path, layout=layout, video_path=video_path
+            file_path, layout=layout, video_path=resolved_video
         )
 
-        self.workspace.audition_media_path = video_path
+        self.workspace.audition_media_path = resolved_video
+        self.workspace.source_subtitle_layout = source_layout
         self.workspace.pending_synthesis = None
         self.workspace.structural_edit_occurred.emit()
         self.workspace.dirty = False
@@ -174,7 +181,7 @@ class ProjectService:
         self.workspace.project_loaded.emit(str(file_path))
         return LoadedProjectResult(
             file_path=str(file_path),
-            video_path=video_path,
+            video_path=resolved_video,
             context=ctx,
             row_count=self.model.rowCount(),
         )
@@ -210,6 +217,7 @@ class ProjectService:
         freeze_all: bool = False,
         is_main_output: bool = True,
         default_language: Optional[str] = None,
+        layout: Optional[str] = None,
     ) -> SaveProjectResult:
         """Persist current subtitle table and `ProjectTranslationState` atomically."""
         resolved_target = target_path or self.resolve_save_target()
@@ -225,7 +233,7 @@ class ProjectService:
                     sid = row["segment_id"] = new_segment_id()
                 rows_by_id[sid] = row
             asr_data = ASRData.from_json(self.model._data)
-            layout = cfg.subtitle_layout.value
+            resolved_layout = layout or cfg.subtitle_layout.value
             style_str = get_subtitle_style(cfg.subtitle_style_name.value)
             media_path = self.resolve_media_path()
             state_source = self.workspace.subtitle_path or resolved_target
@@ -247,9 +255,9 @@ class ProjectService:
             proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
             with proj_state.saving(state_path):
                 if resolved_target.lower().endswith(".ass"):
-                    asr_data.to_ass(style_str, layout, resolved_target)
+                    asr_data.to_ass(style_str, resolved_layout, resolved_target)
                 else:
-                    asr_data.save(resolved_target, ass_style=style_str, layout=layout)
+                    asr_data.save(resolved_target, ass_style=style_str, layout=resolved_layout)
                 subtitle_written = True
                 if not asr_data.segments or self.workspace.gap_records or gap_store_path(resolved_target).exists():
                     save_gap_store(resolved_target, self.workspace.gap_records, subtitles=asr_data.segments)
@@ -271,7 +279,7 @@ class ProjectService:
                 task.output_path = resolved_target
                 sub_cfg = getattr(task, "subtitle_config", None)
                 if sub_cfg is not None:
-                    sub_cfg.subtitle_layout = layout
+                    sub_cfg.subtitle_layout = resolved_layout
                     sub_cfg.subtitle_style = style_str
                 if cfg.export_all_layouts.value and sub_cfg is not None and getattr(sub_cfg, "need_translate", False):
                     written = self.export_all_layouts_to_dir(
@@ -301,6 +309,33 @@ class ProjectService:
             self.workspace.dirty = True
             exc._subtitle_written = subtitle_written  # type: ignore[attr-defined]
             raise
+
+    def save_review_state_only(self, target_path: Optional[str] = None) -> None:
+        """Persist review dismissals and gap resolutions without rewriting the input subtitle file."""
+        state_source = self.workspace.subtitle_path or target_path
+        if not state_source:
+            raise ValueError("请先加载字幕文件")
+        media_path = self.resolve_media_path()
+        proj_state, state_path = ProjectTranslationState.load(state_source, media_path)
+        if self.workspace.state_snapshot is not None and self.workspace.state_snapshot != (
+            state_path,
+            proj_state.state_revision,
+        ):
+            raise StateConflictError("项目已被修改，请重新打开字幕并核对后保存")
+        asr_data = ASRData.from_json(self.model._data) if self.model is not None and self.model._data else None
+        if asr_data is not None:
+            proj_state.sync_from_segments(
+                asr_data.segments,
+                freeze_all=False,
+                action="asr_review",
+            )
+        proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
+        with proj_state.saving(state_path):
+            if asr_data is not None and (
+                self.workspace.gap_records or gap_store_path(state_source).exists()
+            ):
+                save_gap_store(state_source, self.workspace.gap_records, subtitles=asr_data.segments)
+        self.workspace.state_snapshot = (state_path, proj_state.state_revision)
 
     def export_subtitle_to_path(self, file_path: str) -> SaveProjectResult:
         """Save to a user-selected path, routing through project save if it matches project outputs."""

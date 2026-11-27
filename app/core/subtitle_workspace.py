@@ -80,6 +80,7 @@ class SubtitleWorkspace(QObject):
     gap_scan_changed = pyqtSignal()
     review_state_changed = pyqtSignal()
     revisions_changed = pyqtSignal()
+    source_revisions_changed = pyqtSignal()
     stale_write_rejected = pyqtSignal(object)  # StaleWriteRejection
     structural_edit_occurred = pyqtSignal()
     processing_rows_remapped = pyqtSignal(dict)
@@ -90,6 +91,7 @@ class SubtitleWorkspace(QObject):
         super().__init__(parent)
         self._model = None
         self.subtitle_path: Optional[str] = None
+        self.source_subtitle_layout: str = "仅原文"
         self.task: Any = None
         self.audition_media_path: Optional[str] = None
         self.state_snapshot: Optional[Tuple[Any, int]] = None
@@ -310,29 +312,45 @@ class SubtitleWorkspace(QObject):
             row_content_hash=row_dict_content_hash(seg),
         )
 
-    def bump_source_revision(self, segment_id: str, *, row: Optional[Dict[str, Any]] = None) -> int:
+    def bump_source_revision(
+        self,
+        segment_id: str,
+        *,
+        row: Optional[Dict[str, Any]] = None,
+        emit_signal: bool = True,
+    ) -> int:
         """Increment in-memory `source_revision` after original text/timing edits."""
         sid = str(segment_id or "").strip()
         if not sid:
             return 0
         rev = self._source_revisions.get(sid, 0) + 1
         self._source_revisions[sid] = rev
-        self.revisions_changed.emit()
+        if emit_signal:
+            self.source_revisions_changed.emit()
+            self.revisions_changed.emit()
         return rev
 
-    def bump_translation_revision(self, segment_id: str, *, row: Optional[Dict[str, Any]] = None) -> int:
+    def bump_translation_revision(
+        self,
+        segment_id: str,
+        *,
+        row: Optional[Dict[str, Any]] = None,
+        emit_signal: bool = True,
+    ) -> int:
         """Increment in-memory `translation_revision` after translation edits."""
         sid = str(segment_id or "").strip()
         if not sid:
             return 0
         rev = self._translation_revisions.get(sid, 0) + 1
         self._translation_revisions[sid] = rev
-        self.revisions_changed.emit()
+        if emit_signal:
+            self.revisions_changed.emit()
         return rev
 
     def bump_evidence_revision(self) -> int:
         """Increment workspace-wide `evidence_revision` whenever ASR/gap/shadow evidence changes."""
         self.evidence_revision += 1
+        self.source_revisions_changed.emit()
         self.revisions_changed.emit()
         return self.evidence_revision
 
@@ -445,6 +463,7 @@ class SubtitleWorkspace(QObject):
         self.shadow_report = report
         self.evidence_revision += 1
         self.shadow_report_changed.emit()
+        self.source_revisions_changed.emit()
         self.revisions_changed.emit()
 
     @property

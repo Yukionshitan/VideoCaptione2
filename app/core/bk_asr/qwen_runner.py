@@ -25,7 +25,11 @@ from app.core.utils.logger import setup_logger
 
 logger = setup_logger("qwen_runner")
 
-QWEN_MODEL_FOLDER = "qwen3-asr-0.6b-int8"
+QWEN_MODEL_FOLDER = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+QWEN_MODEL_FOLDER_ALIASES = (
+    QWEN_MODEL_FOLDER,
+    "qwen3-asr-0.6b-int8",
+)
 _HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
@@ -34,17 +38,30 @@ def resolve_qwen_model_dir(
     *,
     extra_roots: Sequence[str | Path] = (),
 ) -> Optional[Path]:
-    """Locate the local `qwen3-asr-0.6b-int8` directory containing `decoder.int8.onnx`."""
+    """Locate the local Qwen3-ASR ONNX model directory containing `decoder.int8.onnx`."""
     candidates: list[Path] = []
+
+    def _add_root(root: Path, *, include_direct: bool = False) -> None:
+        if include_direct:
+            candidates.append(root)
+        for alias in QWEN_MODEL_FOLDER_ALIASES:
+            candidates.append(root / alias)
+        try:
+            if root.is_dir():
+                for child in sorted(root.glob("sherpa-onnx-qwen3-asr*")):
+                    if child.is_dir():
+                        candidates.append(child)
+        except OSError:
+            pass
+
     if model_dir is not None and str(model_dir).strip():
-        p = Path(model_dir)
-        candidates.extend([p, p / QWEN_MODEL_FOLDER])
+        _add_root(Path(model_dir), include_direct=True)
     for root in extra_roots:
         if root is not None and str(root).strip():
-            rp = Path(root)
-            candidates.extend([rp / QWEN_MODEL_FOLDER, rp])
-    candidates.append(Path(MODEL_PATH) / QWEN_MODEL_FOLDER)
-    candidates.append(Path(APPDATA_PATH) / "models" / QWEN_MODEL_FOLDER)
+            _add_root(Path(root), include_direct=True)
+    _add_root(Path(MODEL_PATH))
+    _add_root(Path(APPDATA_PATH) / "models")
+
     seen: set[str] = set()
     for cand in candidates:
         key = str(cand)

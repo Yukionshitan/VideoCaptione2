@@ -178,6 +178,8 @@ class SubtitleInterface(QWidget):
         self._failed_nav_cursor = -1
         self._confirm_tone = "success"
         self.retranslate_thread = None
+        self._retranslate_applied_count = 0
+        self._retranslate_rejected_count = 0
         self.audition_controller = AuditionController(
             self.workspace, self, prefix="caption-sub-audition-"
         )
@@ -1349,7 +1351,7 @@ class SubtitleInterface(QWidget):
 
         self._clear_confirm_state()
         self.task_progress.finish(self.tr("处理完成"))
-        if getattr(self.task, "need_next_task", False):
+        if getattr(self.task, "need_next_task", False) and video_path:
             self.finished.emit(video_path, output_path)
         summary_msg = (
             self.tr("已完成处理（") + "，".join(notes) + self.tr("，可通过上方筛选栏查看）")
@@ -2136,6 +2138,8 @@ class SubtitleInterface(QWidget):
         if not rows:
             return
         self.set_processing(True)
+        self._retranslate_applied_count = 0
+        self._retranslate_rejected_count = 0
         self.task_progress.begin(self.tr(f"准备补翻 {len(rows)} 条字幕"))
         try:
             worker = RetranslateRowsThread.for_workspace(self.workspace, rows, self._resolve_audition_media())
@@ -2159,7 +2163,10 @@ class SubtitleInterface(QWidget):
 
     def _on_retranslate_row_updated(self, key: str, translated: str):
         if self._is_current_retranslation():
-            self.edit_service.apply_retranslate_result(self.retranslate_thread, key, translated)
+            if self.edit_service.apply_retranslate_result(self.retranslate_thread, key, translated):
+                self._retranslate_applied_count += 1
+            else:
+                self._retranslate_rejected_count += 1
 
     def _on_retranslate_finished(self, count: int):
         if not self._is_current_retranslation():
@@ -2167,12 +2174,35 @@ class SubtitleInterface(QWidget):
         if self.retranslate_thread.cancel_token.event.is_set():
             self.on_subtitle_optimization_cancelled()
             return
+        applied = self._retranslate_applied_count
+        rejected = self._retranslate_rejected_count
         self.retranslate_thread = None
         self.set_processing(False)
-        self.task_progress.finish(self.tr(f"已补翻 {count} 条字幕"))
+        if rejected > 0 and applied == 0:
+            self.task_progress.finish(self.tr("未更新字幕（已冻结或内容已变）"))
+            InfoBar.warning(
+                self.tr("未更新译文"),
+                self.tr(f"有 {rejected} 条字幕已冻结或内容已变化，已安全跳过写回"),
+                duration=3500,
+                position=InfoBarPosition.BOTTOM,
+                parent=self,
+            )
+            return
+        effective_count = applied if (applied > 0 or rejected > 0) else count
+        if rejected > 0:
+            self.task_progress.finish(self.tr(f"已补翻 {effective_count} 条，跳过 {rejected} 条"))
+            InfoBar.warning(
+                self.tr("补翻完成（部分跳过）"),
+                self.tr(f"已更新 {effective_count} 条字幕译文，另有 {rejected} 条因冻结或内容已变化已跳过"),
+                duration=3500,
+                position=InfoBarPosition.BOTTOM,
+                parent=self,
+            )
+            return
+        self.task_progress.finish(self.tr(f"已补翻 {effective_count} 条字幕"))
         InfoBar.success(
             self.tr("补翻完成"),
-            self.tr(f"已更新 {count} 条字幕译文，请记得保存字幕"),
+            self.tr(f"已更新 {effective_count} 条字幕译文，请记得保存字幕"),
             duration=2500,
             position=InfoBarPosition.BOTTOM,
             parent=self,

@@ -100,6 +100,9 @@ class SubtitleThread(CancellableThread):
     def _set_switching_language(self, switching: bool) -> None:
         self._switching_language = bool(switching)
 
+    def _set_saved_state_snapshot(self, snapshot) -> None:
+        self.saved_state_snapshot = snapshot
+
     @cancellable_run
     def run(self):
         self._stage_index = -1
@@ -121,6 +124,7 @@ class SubtitleThread(CancellableThread):
             on_checkpoint=self._set_checkpoint,
             on_stage_count=self._set_stage_count,
             on_switching_language=self._set_switching_language,
+            on_state_saved=self._set_saved_state_snapshot,
         )
         runner = SubtitlePipelineRunner(deps=deps, callbacks=callbacks)
         try:

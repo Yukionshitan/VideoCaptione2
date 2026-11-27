@@ -145,7 +145,14 @@ class HomeInterface(QWidget):
         )
 
     def switch_to_subtitle_optimization(self, file_path, video_path):
-        self._start_stage(self.subtitle_optimization_interface, TaskFactory.create_subtitle_task, file_path, video_path)
+        normalized_video = video_path or None
+        self._start_stage(
+            self.subtitle_optimization_interface,
+            TaskFactory.create_subtitle_task,
+            file_path,
+            normalized_video,
+            need_next_task=bool(normalized_video),
+        )
 
     def switch_to_subtitle_review(self, video_path, subtitle_path):
         """Transition seamlessly from `4 字幕翻译` into `5 字幕审校` with shared live state."""
@@ -158,6 +165,8 @@ class HomeInterface(QWidget):
         self.subtitle_review_interface.on_activated()
 
     def switch_to_video_synthesis(self, video_path, subtitle_path):
+        if not video_path:
+            return
         page = self.video_synthesis_interface
         if page.is_processing:
             self._show_busy_message()
@@ -182,12 +191,12 @@ class HomeInterface(QWidget):
     def _show_busy_message(self):
         InfoBar.warning(self.tr("任务处理中"), self.tr("请等待当前任务完成后再开始新任务"), duration=3000, parent=self)
 
-    def _start_stage(self, page, factory, *paths, **kwargs):
+    def _start_stage(self, page, factory, *paths, need_next_task: bool = True, **kwargs):
         if page.is_processing:
             self._show_busy_message()
             return
         try:
-            task = factory(*paths, need_next_task=True, **kwargs)
+            task = factory(*paths, need_next_task=need_next_task, **kwargs)
             if page.set_task(task) is False:
                 return
             self.stackedWidget.setCurrentWidget(page)

@@ -182,13 +182,17 @@ class ASRReviewInterface(QWidget):
         self._items: List[ReviewQueueItem] = []
         self._selected_item: Optional[ReviewQueueItem] = None
         self._auto_fixed_count: int = 0
+        self._dismissals_dirty: bool = False
+        self._queue_refresh_pending: bool = False
         self._pending_translation: Optional[Tuple[str, str]] = None
         self._compare_worker: Optional[CompareCandidatesThread] = None
         self._compare_request_key: Optional[str] = None
+        self._compare_request_generation: int = -1
 
         self._init_ui()
         self._setup_signals()
         self._sync_mode_label()
+        self._sync_processing_controls(self.workspace.is_processing)
         self._refresh_queue()
         apply_page_font(self)
 
@@ -471,15 +475,67 @@ class ASRReviewInterface(QWidget):
         self.adopt_candidate_btn.clicked.connect(self.adopt_selected_candidate)
         self.queue_table.currentCellChanged.connect(self._on_queue_row_changed)
 
-        self.workspace.project_loaded.connect(lambda _p: self._refresh_queue())
-        self.workspace.shadow_report_changed.connect(self._refresh_queue)
-        self.workspace.gap_scan_changed.connect(self._refresh_queue)
-        self.workspace.review_state_changed.connect(self._refresh_queue)
-        self.workspace.revisions_changed.connect(self._refresh_queue)
-        self.model.modelReset.connect(self._refresh_queue)
+        self.workspace.project_loaded.connect(self._on_project_loaded)
+        self.workspace.processing_changed.connect(self._on_processing_changed)
+        self.workspace.shadow_report_changed.connect(self._schedule_or_refresh_queue)
+        self.workspace.gap_scan_changed.connect(self._schedule_or_refresh_queue)
+        self.workspace.review_state_changed.connect(self._schedule_or_refresh_queue)
+        self.workspace.source_revisions_changed.connect(self._schedule_or_refresh_queue)
+        self.model.modelReset.connect(self._schedule_or_refresh_queue)
         cfg.asr_review_mode.valueChanged.connect(self._sync_mode_label)
 
     # ------------------------------------------------------------------ Workflow & Modes
+
+    def _on_project_loaded(self, _file_path: str) -> None:
+        self._cancel_compare_worker()
+        self._pending_translation = None
+        self._auto_fixed_count = 0
+        self._dismissals_dirty = False
+        self._queue_refresh_pending = False
+        self._refresh_queue()
+
+    def _on_processing_changed(self, processing: bool) -> None:
+        self._sync_processing_controls(processing)
+        if not processing and self._queue_refresh_pending:
+            self._queue_refresh_pending = False
+            self._refresh_queue()
+
+    def _sync_processing_controls(self, processing: bool) -> None:
+        enabled = not processing
+        for btn in (
+            self.proceed_translation_btn,
+            self.skip_to_translation_btn,
+            self.gap_scan_button,
+            self.shadow_audit_button,
+            self.retranscribe_row_btn,
+            self.auto_fix_btn,
+            self.link_media_btn,
+        ):
+            btn.setEnabled(enabled)
+        if processing:
+            for btn in (
+                self.compare_chinese_btn,
+                self.keep_original_btn,
+                self.adopt_candidate_btn,
+            ):
+                btn.setEnabled(False)
+        elif self._selected_item is not None:
+            self._render_item(self._selected_item)
+
+    def _schedule_or_refresh_queue(self) -> None:
+        if self.workspace.is_processing:
+            self._queue_refresh_pending = True
+            return
+        self._refresh_queue()
+
+    def _cancel_compare_worker(self) -> None:
+        self._compare_request_key = None
+        self._compare_request_generation = -1
+        worker = self._compare_worker
+        self._compare_worker = None
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            worker.wait(1000)
 
     def _sync_mode_label(self, *_args) -> None:
         mode = str(cfg.asr_review_mode.value or "smart")
@@ -489,6 +545,14 @@ class ASRReviewInterface(QWidget):
         if mode in ASR_MODE_LABELS:
             cfg.set(cfg.asr_review_mode, mode)
             self._sync_mode_label()
+
+    def _paths_match(self, a: Optional[str], b: Optional[str]) -> bool:
+        if not a or not b:
+            return False
+        try:
+            return Path(a).resolve() == Path(b).resolve()
+        except OSError:
+            return str(a) == str(b)
 
     def enter_from_transcription(
         self,
@@ -501,69 +565,93 @@ class ASRReviewInterface(QWidget):
         active_mode = str(mode or cfg.asr_review_mode.value or "smart").strip().lower()
         if active_mode not in ASR_MODE_LABELS:
             active_mode = "smart"
-        self._pending_translation = (str(file_path or ""), str(video_path or ""))
-        self._auto_fixed_count = 0
+        if self.is_processing:
+            return active_mode
 
-        if file_path and Path(file_path).is_file():
-            try:
-                self.project_service.load_subtitle_project(file_path)
-            except Exception:
-                pass
-            if video_path and Path(video_path).is_file():
-                self.workspace.audition_media_path = video_path
-            try:
-                self.project_service.load_or_run_shadow_verifier()
-            except Exception:
-                pass
+        self._pending_translation = None
+        self._auto_fixed_count = 0
+        self._dismissals_dirty = False
+
+        if not file_path or not Path(file_path).is_file():
+            InfoBar.error(
+                self.tr("加载字幕失败"),
+                self.tr("找不到转录生成的字幕文件，已中止进入下一步"),
+                duration=5000,
+                parent=self,
+            )
+            return active_mode
+
+        try:
+            self.project_service.load_subtitle_project(
+                file_path,
+                video_path=video_path or None,
+            )
+        except Exception as exc:
+            self._pending_translation = None
+            InfoBar.error(
+                self.tr("加载字幕失败"),
+                str(exc),
+                duration=5000,
+                parent=self,
+            )
+            return active_mode
+
+        self._pending_translation = (str(file_path), str(video_path or ""))
+        try:
+            self.project_service.load_or_run_shadow_verifier()
+        except Exception:
+            pass
 
         if active_mode in ("smart", "pro") and self.model.rowCount() > 0:
             repaired = self.edit_service.auto_fix_timing_anomalies()
             if repaired:
                 self._auto_fixed_count += repaired
-                if self.workspace.subtitle_path and Path(self.workspace.subtitle_path).is_file():
-                    try:
-                        self.project_service.save_project_subtitle(
-                            self.workspace.subtitle_path,
-                            freeze_all=False,
-                            is_main_output=False,
-                        )
-                    except Exception:
-                        pass
+                try:
+                    self.project_service.save_project_subtitle(
+                        self.workspace.subtitle_path,
+                        freeze_all=False,
+                        is_main_output=False,
+                        layout=self.workspace.source_subtitle_layout,
+                    )
+                except Exception as exc:
+                    self._refresh_queue()
+                    InfoBar.error(
+                        self.tr("保存时间轴修复失败"),
+                        str(exc),
+                        duration=5000,
+                        parent=self,
+                    )
+                    return active_mode
 
         self._refresh_queue()
 
         if active_mode in ("fast", "smart"):
-            self.proceed_to_translation.emit(str(file_path or ""), str(video_path or ""))
+            self.proceed_to_translation.emit(str(file_path), str(video_path or ""))
         return active_mode
 
     def on_activated(self) -> None:
         self._sync_mode_label()
-        self._refresh_queue()
+        self._sync_processing_controls(self.workspace.is_processing)
+        if not self.workspace.is_processing:
+            self._queue_refresh_pending = False
+            self._refresh_queue()
 
     def stop_audition(self) -> None:
         self.audition_controller.stop()
 
     def _emit_proceed_to_translation(self) -> None:
+        if self.is_processing:
+            return
         self.stop_audition()
-        sub_path = self.workspace.subtitle_path or (self._pending_translation[0] if self._pending_translation else "")
-        vid_path = (
-            self.workspace.audition_media_path
-            or (self._pending_translation[1] if self._pending_translation else "")
-        )
-        if self.workspace.dirty and sub_path and Path(sub_path).is_file():
-            try:
-                self.project_service.save_project_subtitle(
-                    sub_path,
-                    freeze_all=False,
-                    is_main_output=False,
-                )
-            except Exception as error:
-                InfoBar.warning(
-                    self.tr("保存原文修改失败"),
-                    str(error),
-                    duration=4000,
-                    parent=self,
-                )
+        sub_path = self.workspace.subtitle_path or ""
+        pending_sub = self._pending_translation[0] if self._pending_translation else ""
+        pending_vid = self._pending_translation[1] if self._pending_translation else ""
+        if not sub_path:
+            sub_path = pending_sub
+        vid_path = self.workspace.audition_media_path or ""
+        if not vid_path and pending_vid and self._paths_match(sub_path, pending_sub):
+            vid_path = pending_vid
+
         if not sub_path:
             InfoBar.warning(
                 self.tr("暂无可翻译字幕"),
@@ -572,6 +660,37 @@ class ASRReviewInterface(QWidget):
                 parent=self,
             )
             return
+
+        if self.workspace.dirty and Path(sub_path).is_file():
+            try:
+                self.project_service.save_project_subtitle(
+                    sub_path,
+                    freeze_all=False,
+                    is_main_output=False,
+                    layout=self.workspace.source_subtitle_layout,
+                )
+                self._dismissals_dirty = False
+            except Exception as error:
+                InfoBar.error(
+                    self.tr("保存原文修改失败"),
+                    str(error),
+                    duration=5000,
+                    parent=self,
+                )
+                return
+        elif self._dismissals_dirty and Path(sub_path).is_file():
+            try:
+                self.project_service.save_review_state_only(sub_path)
+                self._dismissals_dirty = False
+            except Exception as error:
+                InfoBar.error(
+                    self.tr("保存核查状态失败"),
+                    str(error),
+                    duration=5000,
+                    parent=self,
+                )
+                return
+
         self.proceed_to_translation.emit(str(sub_path), str(vid_path or ""))
 
     def _on_proceed_clicked(self) -> None:
@@ -626,6 +745,12 @@ class ASRReviewInterface(QWidget):
             self._render_empty_detail()
 
     def _candidate_text_for(self, item: ReviewQueueItem) -> str:
+        if item.source == "gap":
+            for cand in (item.official_text, item.candidate_b_text, item.candidate_a_text):
+                cleaned = (cand or "").strip()
+                if cleaned:
+                    return cleaned
+            return ""
         orig = (item.official_text or "").strip()
         for cand in (item.candidate_b_text, item.candidate_a_text):
             cleaned = (cand or "").strip()
@@ -667,7 +792,7 @@ class ASRReviewInterface(QWidget):
         self.issue_badge_label.setText(badge)
         self._refresh_badge_style()
 
-        orig_text = (item.official_text or "").strip()
+        orig_text = "" if item.source == "gap" else (item.official_text or "").strip()
         cand_text = self._candidate_text_for(item)
         self.orig_asr_label.setText(orig_text or self.tr("（空档，当前无字幕）"))
         self.cand_asr_label.setText(cand_text or self.tr("（暂无二次识别候选，可点击「重听当前行」获取）"))
@@ -694,10 +819,14 @@ class ASRReviewInterface(QWidget):
                 or self.tr("现有证据尚不足以自动改写，建议结合原声试听或点击「AI 中文诊断对比」；无法确认时保留原文。")
             )
 
+        can_mutate = not self.is_processing
+        can_adopt = can_mutate and bool(cand_text) and (
+            self._can_adopt_gap(item) if item.source == "gap" else self._resolve_live_row(item) >= 0
+        )
         self.audition_btn.setEnabled(item.end_ms > item.start_ms)
-        self.keep_original_btn.setEnabled(True)
-        self.adopt_candidate_btn.setEnabled(bool(cand_text))
-        self.compare_chinese_btn.setEnabled(bool(orig_text or cand_text))
+        self.keep_original_btn.setEnabled(can_mutate)
+        self.adopt_candidate_btn.setEnabled(can_adopt)
+        self.compare_chinese_btn.setEnabled(can_mutate and bool(orig_text or cand_text))
 
     def _on_queue_row_changed(self, row: int, *_args) -> None:
         if 0 <= row < len(self._items):
@@ -706,6 +835,8 @@ class ASRReviewInterface(QWidget):
     # ------------------------------------------------------------------ Actions
 
     def _on_auto_fix_clicked(self) -> None:
+        if self.is_processing:
+            return
         repaired = self.edit_service.auto_fix_timing_anomalies()
         if repaired:
             self._auto_fixed_count += repaired
@@ -727,11 +858,15 @@ class ASRReviewInterface(QWidget):
             )
 
     def _on_gap_scan_clicked(self) -> None:
+        if self.is_processing:
+            return
         outcome = self.dialog_coordinator.open_gap_review_dialog()
         if outcome.inserted_rows:
             self._refresh_queue()
 
     def _on_shadow_audit_clicked(self) -> None:
+        if self.is_processing:
+            return
         self.dialog_coordinator.open_shadow_verifier_dialog(
             on_locate=lambda start_ms, _end_ms=0: self._locate_by_time(start_ms),
             refresh_if_missing=True,
@@ -745,6 +880,8 @@ class ASRReviewInterface(QWidget):
                 return
 
     def _on_retranscribe_clicked(self) -> None:
+        if self.is_processing:
+            return
         if self._selected_item is None or self._selected_item.row_index < 0:
             InfoBar.warning(
                 self.tr("重听当前行"),
@@ -755,6 +892,12 @@ class ASRReviewInterface(QWidget):
             return
         row = self._resolve_live_row(self._selected_item)
         if row < 0:
+            InfoBar.warning(
+                self.tr("重听当前行"),
+                self.tr("该核查项对应的字幕行已变化或与时间轴失配，请重新核查"),
+                duration=3000,
+                parent=self,
+            )
             return
         outcome = self.dialog_coordinator.open_row_retranscribe_dialog(
             [row],
@@ -765,6 +908,8 @@ class ASRReviewInterface(QWidget):
             self._refresh_queue()
 
     def _on_link_media_clicked(self) -> None:
+        if self.is_processing:
+            return
         self.dialog_coordinator.link_media_interactive()
 
     def _on_audition_clicked(self) -> None:
@@ -775,26 +920,73 @@ class ASRReviewInterface(QWidget):
             self._selected_item.end_ms,
         )
 
+    def _can_adopt_gap(self, item: ReviewQueueItem) -> bool:
+        if item.source != "gap" or item.end_ms <= item.start_ms or item.start_ms < 0:
+            return False
+        if item.gap_id:
+            if any(row.get("source_gap_id") == item.gap_id for row in self.model._data.values()):
+                return False
+            for rec in self.workspace.gap_records:
+                if rec.get("gap_id") == item.gap_id and (
+                    rec.get("linked_segment_id") or rec.get("resolution", "pending") != "pending"
+                ):
+                    return False
+        if any(
+            int(row.get("start_time", 0)) < int(item.end_ms)
+            and int(item.start_ms) < int(row.get("end_time", 0))
+            for row in self.model._data.values()
+        ):
+            return False
+        return True
+
     def _resolve_live_row(self, item: ReviewQueueItem) -> int:
+        """Resolve a live row ONLY when identity, timing, and source text still match."""
+        if item.row_index < 0:
+            return -1
+        expected_text = (item.official_text or "").strip()
         if item.segment_id:
             resolved = self.workspace.row_index_for_segment(item.segment_id)
-            if resolved >= 0:
-                return resolved
+            if resolved < 0:
+                return -1
+            row = self.model._data.get(str(resolved + 1))
+            if not isinstance(row, dict) or row.get("review_status") == "frozen":
+                return -1
+            start_ms = int(row.get("start_time", 0))
+            end_ms = int(row.get("end_time", start_ms))
+            if not (start_ms < int(item.end_ms) and int(item.start_ms) < end_ms):
+                return -1
+            if expected_text and str(row.get("original_subtitle") or "").strip() != expected_text:
+                return -1
+            return resolved
         if 0 <= item.row_index < self.model.rowCount():
-            return item.row_index
+            row = self.model._data.get(str(item.row_index + 1))
+            if not isinstance(row, dict) or row.get("review_status") == "frozen":
+                return -1
+            if (
+                int(row.get("start_time", -1)) == int(item.start_ms)
+                and int(row.get("end_time", -1)) == int(item.end_ms)
+                and str(row.get("original_subtitle") or "").strip() == expected_text
+            ):
+                return item.row_index
         return -1
 
     def keep_selected_original(self) -> bool:
         """Keep original ASR text intact and dismiss the selected source review item."""
-        if self._selected_item is None:
+        if self.is_processing or self._selected_item is None:
             return False
-        key = self._selected_item.dismissal_key or self._selected_item.item_id
+        item = self._selected_item
+        key = item.dismissal_key or item.item_id
+        if item.source == "gap" and item.gap_id:
+            self.review_service.dismiss_gap_cue(item.gap_id, item.raw_ref)
         self.review_service.dismiss_item(key)
+        self._dismissals_dirty = True
         self._refresh_queue()
         return True
 
     def adopt_selected_candidate(self) -> bool:
         """Adopt the secondary ASR candidate via Application Services (updates `original_subtitle`)."""
+        if self.is_processing:
+            return False
         item = self._selected_item
         if item is None:
             return False
@@ -802,6 +994,9 @@ class ASRReviewInterface(QWidget):
         if not cand_text:
             return False
         if item.source == "gap":
+            if not self._can_adopt_gap(item):
+                self._refresh_queue()
+                return False
             self.review_service.accept_gap_cue(
                 cue=item.raw_ref,
                 text=cand_text,
@@ -810,15 +1005,18 @@ class ASRReviewInterface(QWidget):
                 gap_id=item.gap_id,
             )
             self.review_service.dismiss_item(item.dismissal_key or item.item_id)
+            self._dismissals_dirty = True
             self._refresh_queue()
             return True
 
         live_row = self._resolve_live_row(item)
         if live_row < 0:
+            self._refresh_queue()
             return False
         ok = self.edit_service.update_original(live_row, cand_text)
         if ok:
             self.review_service.dismiss_item(item.dismissal_key or item.item_id)
+            self._dismissals_dirty = True
             self._refresh_queue()
         return ok
 
@@ -838,19 +1036,21 @@ class ASRReviewInterface(QWidget):
 
     def compare_selected_in_chinese(self) -> None:
         """Run strictly read-only ephemeral Chinese diagnostic comparison (never touches formal cache)."""
+        if self.is_processing:
+            return
         item = self._selected_item
         if item is None:
             return
-        text_a = (item.official_text or "").strip()
+        text_a = "" if item.source == "gap" else (item.official_text or "").strip()
         text_b = self._candidate_text_for(item)
         if not text_a and not text_b:
             return
-        if self._compare_worker is not None and self._compare_worker.isRunning():
-            self._compare_worker.stop()
-            self._compare_worker.wait(1000)
+        self._cancel_compare_worker()
 
         diag_key = self._diagnostic_key_for(item)
+        request_gen = self.workspace.project_generation
         self._compare_request_key = diag_key
+        self._compare_request_generation = request_gen
         before_ctx, after_ctx = self._context_neighbors(item)
         sub_cfg = None
         try:
@@ -875,12 +1075,28 @@ class ASRReviewInterface(QWidget):
             }
         )
         self._compare_worker = worker
-        worker.ready.connect(lambda res, k=diag_key: self._on_compare_finished(k, res))
-        worker.error.connect(lambda err, k=diag_key: self._on_compare_failed(k, err))
+        worker.ready.connect(
+            lambda res, w=worker, g=request_gen, k=diag_key: self._on_compare_finished(w, g, k, res)
+        )
+        worker.error.connect(
+            lambda err, w=worker, g=request_gen, k=diag_key: self._on_compare_failed(w, g, k, err)
+        )
         worker.start()
 
-    def _on_compare_finished(self, diag_key: str, res: CandidateComparisonResult) -> None:
-        self.compare_chinese_btn.setEnabled(True)
+    def _on_compare_finished(
+        self,
+        worker: CompareCandidatesThread,
+        request_gen: int,
+        diag_key: str,
+        res: CandidateComparisonResult,
+    ) -> None:
+        if (
+            worker is not self._compare_worker
+            or self.workspace.project_generation != request_gen
+            or self._compare_request_key != diag_key
+        ):
+            return
+        self.compare_chinese_btn.setEnabled(not self.is_processing)
         opinion = res.format_display(self.tr("原始 ASR"), self.tr("二次识别候选"))
         self.workspace.ephemeral_asr_diagnostics[diag_key] = {
             "meaning_a": res.meaning_a or self.tr("（未返回独立释义）"),
@@ -893,16 +1109,25 @@ class ASRReviewInterface(QWidget):
         if self._selected_item is not None and self._diagnostic_key_for(self._selected_item) == diag_key:
             self._render_item(self._selected_item)
 
-    def _on_compare_failed(self, diag_key: str, err: str) -> None:
-        self.compare_chinese_btn.setEnabled(True)
-        if self._compare_request_key == diag_key:
-            self.ai_opinion_label.setText(self.tr("临时中文诊断生成失败：") + str(err))
+    def _on_compare_failed(
+        self,
+        worker: CompareCandidatesThread,
+        request_gen: int,
+        diag_key: str,
+        err: str,
+    ) -> None:
+        if (
+            worker is not self._compare_worker
+            or self.workspace.project_generation != request_gen
+            or self._compare_request_key != diag_key
+        ):
+            return
+        self.compare_chinese_btn.setEnabled(not self.is_processing)
+        self.ai_opinion_label.setText(self.tr("临时中文诊断生成失败：") + str(err))
 
     def closeEvent(self, event) -> None:
         self.stop_audition()
-        if self._compare_worker is not None and self._compare_worker.isRunning():
-            self._compare_worker.stop()
-            self._compare_worker.wait(1000)
+        self._cancel_compare_worker()
         try:
             cfg.asr_review_mode.valueChanged.disconnect(self._sync_mode_label)
         except (TypeError, RuntimeError):

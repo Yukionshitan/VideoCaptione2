@@ -135,6 +135,32 @@ class ReviewService:
     def dismiss_item(self, item_id: str) -> None:
         self.workspace.dismiss_review_item(item_id)
 
+    def dismiss_gap_cue(self, gap_id: str, cue: Any = None) -> None:
+        """Mark a gap candidate as dismissed in workspace scan rows and persisted gap records."""
+        if self.workspace.is_processing:
+            return
+        resolved_gap_id = str(gap_id or getattr(cue, "gap_id", "") or "").strip()
+        if cue is not None and hasattr(cue, "resolution"):
+            cue.resolution = "dismissed"
+        remaining = [
+            c
+            for c in self.workspace.gap_scan_rows
+            if c is not cue and (not resolved_gap_id or getattr(c, "gap_id", "") != resolved_gap_id)
+        ]
+        records = {r["gap_id"]: dict(r) for r in self.workspace.gap_records if r.get("gap_id")}
+        if resolved_gap_id:
+            if hasattr(cue, "to_record"):
+                rec = dict(cue.to_record())
+                rec["resolution"] = "dismissed"
+                records[resolved_gap_id] = rec
+            elif resolved_gap_id in records:
+                records[resolved_gap_id]["resolution"] = "dismissed"
+        current = ASRData.from_json(self.model._data).segments if self.model is not None else []
+        self.workspace.set_gap_review_state(
+            sync_gap_records(records.values(), current),
+            scan_rows=remaining,
+        )
+
     def undismiss_item(self, item_id: str) -> None:
         self.workspace.undismiss_review_item(item_id)
 
@@ -148,6 +174,8 @@ class ReviewService:
         gap_id: str = "",
     ) -> Tuple[int, str]:
         """Insert an accepted gap cue via `SubtitleEditService` and update workspace gap state."""
+        if self.workspace.is_processing:
+            raise RuntimeError("当前有后台任务正在处理，请等待完成后再修改字幕")
         cleaned = str(text or "").strip()
         if not cleaned:
             raise ValueError("漏句文本为空")
