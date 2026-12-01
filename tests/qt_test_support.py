@@ -2,6 +2,8 @@
 import sys
 from pathlib import Path
 
+import isolated_app_data  # noqa: F401
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.qt_runtime import configure_qt_platform
 configure_qt_platform()

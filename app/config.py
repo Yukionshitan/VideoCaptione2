@@ -11,8 +11,9 @@ AUTHOR = "Weifeng"
 ROOT_PATH = Path(__file__).parent
 
 RESOURCE_PATH = ROOT_PATH.parent / "resource"
-APPDATA_PATH = ROOT_PATH.parent / "AppData"
-WORK_PATH = ROOT_PATH.parent / "work-dir"
+_DATA_ROOT = Path(os.environ.get("VIDEOCAPTIONER_DATA_ROOT") or ROOT_PATH.parent)
+APPDATA_PATH = _DATA_ROOT / "AppData"
+WORK_PATH = _DATA_ROOT / "work-dir"
 
 
 BIN_PATH = RESOURCE_PATH / "bin"

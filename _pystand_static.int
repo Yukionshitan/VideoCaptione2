@@ -14,13 +14,13 @@ from datetime import datetime
 project_root = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(project_root)
 
+from app.single_instance import claim_launch
+
+if not claim_launch(sys.executable):
+    sys.exit(0)
+
 from app.qt_runtime import configure_qt_platform
 configure_qt_platform()
-
-# Delete pyd files app*.pyd
-for file in os.listdir():
-    if file.startswith("app") and file.endswith(".pyd"):
-        os.remove(file)
 
 from PyQt5.QtCore import Qt, QTranslator
 from PyQt5.QtWidgets import QApplication
