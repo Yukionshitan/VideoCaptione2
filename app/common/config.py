@@ -1,9 +1,10 @@
 # coding:utf-8
 from enum import Enum
+import json
+from pathlib import Path
 
 from PyQt5.QtCore import QLocale
 from PyQt5.QtGui import QColor
-import openai
 from qfluentwidgets import (
     qconfig,
     QConfig,
@@ -21,6 +22,8 @@ from qfluentwidgets import (
 
 from app.config import MODEL_PATH, WORK_PATH, SETTINGS_PATH
 from app.core.bk_asr.hallucination_settings import HallucinationConfig
+from app.core.utils.atomic_io import atomic_write_json
+from app.core.utils.logger import setup_logger
 from ..core.entities import (
     LLMServiceEnum,
     SplitTypeEnum,
@@ -148,7 +151,7 @@ class Config(QConfig):
     transcribe_model = OptionsConfigItem(
         "Transcribe",
         "TranscribeModel",
-        TranscribeModelEnum.BIJIAN,
+        TranscribeModelEnum.FASTER_WHISPER,
         OptionsValidator(TranscribeModelEnum),
         EnumSerializer(TranscribeModelEnum),
     )
@@ -319,6 +322,7 @@ class Config(QConfig):
     agent_review_custom_cmd = ConfigItem("AgentReview", "CustomCmd", "")
     agent_review_slice_audio = ConfigItem("AgentReview", "SliceAudio", True, BoolValidator())
     agent_review_boost_audio = ConfigItem("AgentReview", "BoostAudio", False, BoolValidator())
+    agent_review_high_priority_only = ConfigItem("AgentReview", "HighPriorityOnly", True, BoolValidator())
 
     # ------------------- 字幕合成配置 -------------------
     soft_subtitle = ConfigItem("Video", "SoftSubtitle", False, BoolValidator())
@@ -336,6 +340,7 @@ class Config(QConfig):
 
     # ------------------- 保存配置 -------------------
     work_dir = ConfigItem("Save", "Work_Dir", WORK_PATH, FolderValidator())
+    auto_save_on_exit = ConfigItem("Save", "AutoSaveOnExit", True, BoolValidator())
 
     # ------------------- 软件页面配置 -------------------
     micaEnabled = ConfigItem("MainWindow", "MicaEnabled", False, BoolValidator())
@@ -357,9 +362,58 @@ class Config(QConfig):
 
     # ------------------- 更新配置 -------------------
     checkUpdateAtStartUp = ConfigItem(
-        "Update", "CheckUpdateAtStartUp", True, BoolValidator()
+        "Update", "CheckUpdateAtStartUp", False, BoolValidator()
     )
 
+
+_config_logger = setup_logger("config")
+
+
+def _atomic_save_qconfig(self) -> None:
+    """Atomically persist QConfig with a .bak copy so crashes cannot zero settings.json."""
+    atomic_write_json(
+        self._cfg.file,
+        self._cfg.toDict(),
+        indent=4,
+        keep_backup=True,
+        logger=_config_logger,
+    )
+
+
+def load_config_with_backup(
+    settings_path: Path,
+    config_obj: QConfig,
+    *,
+    use_global: bool = False,
+) -> bool:
+    """Load settings JSON, automatically falling back to .bak if the primary file is corrupted."""
+    target = Path(settings_path)
+    bak_path = Path(str(target) + ".bak")
+    recovered = False
+    primary_ok = False
+    if target.is_file():
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8"))
+            primary_ok = isinstance(parsed, dict)
+        except (OSError, ValueError) as exc:
+            _config_logger.warning("主配置文件 %s 损坏或不可读，尝试从备份恢复: %s", target, exc)
+    if not primary_ok and bak_path.is_file():
+        try:
+            bak_data = json.loads(bak_path.read_text(encoding="utf-8"))
+            if isinstance(bak_data, dict):
+                atomic_write_json(target, bak_data, indent=4, keep_backup=False, logger=_config_logger)
+                recovered = True
+                _config_logger.warning("已从备份配置文件恢复设置: %s", bak_path)
+        except (OSError, ValueError) as exc:
+            _config_logger.warning("备份配置文件 %s 也不可读: %s", bak_path, exc)
+    if use_global:
+        qconfig.load(target, config_obj)
+    else:
+        config_obj.load(target)
+    return recovered
+
+
+QConfig.save = _atomic_save_qconfig
 
 LEGACY_DEFAULT_THEME_COLOR = "#ff28f08b"
 DEFAULT_THEME_COLOR = "#ff367e8a"
@@ -367,6 +421,6 @@ DEFAULT_THEME_COLOR = "#ff367e8a"
 cfg = Config()
 cfg.themeMode.value = Theme.DARK
 cfg.themeColor.value = QColor(DEFAULT_THEME_COLOR)
-qconfig.load(SETTINGS_PATH, cfg)
+load_config_with_backup(SETTINGS_PATH, cfg, use_global=True)
 if cfg.themeColor.value.name(QColor.HexArgb).lower() == LEGACY_DEFAULT_THEME_COLOR:
     cfg.themeColor.value = QColor(DEFAULT_THEME_COLOR)

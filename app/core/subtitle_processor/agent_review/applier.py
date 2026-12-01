@@ -26,6 +26,7 @@ from app.core.subtitle_processor.agent_review.models import (
     agent_live_row_key,
     agent_row_keys,
     is_row_protected_from_agent,
+    is_user_edited_uncertain_row,
 )
 from app.core.subtitle_processor.segment_identity import new_segment_id
 
@@ -52,6 +53,7 @@ def apply_agent_decisions_to_model_data(
     current_alert_keys: Optional[Dict[str, str]] = None,
     target_language: str = "",
     auto_apply_confidences: Sequence[str] = ("high",),
+    allow_destructive_on_user_edited: bool = False,
 ) -> Tuple[dict, List[Any], List[dict], AgentApplySummary]:
     """Apply only decisions whose original evidence still matches the live model."""
     working_data = deepcopy(model_data)
@@ -130,7 +132,16 @@ def apply_agent_decisions_to_model_data(
                 summary.skipped_protected += 1
                 continue
 
-        if unbound or dec.action == "needs_human" or dec.confidence not in auto_conf_set:
+        defer_user_edited_destructive = False
+        if live_key is not None and not allow_destructive_on_user_edited:
+            row = working_data[live_key]
+            if is_user_edited_uncertain_row(row):
+                # "keep" clears the pending correction and rebases its translation onto the original.
+                clears_correction = dec.action == "keep" and (
+                    bool(row.get("corrected_text")) or row.get("translation_basis") == "proposed_correction"
+                )
+                defer_user_edited_destructive = dec.action in ("delete", "replace", "mark_ignored") or clears_correction
+        if unbound or dec.action == "needs_human" or dec.confidence not in auto_conf_set or defer_user_edited_destructive:
             summary.advisories[dec.item_id] = {
                 **dec.to_dict(),
                 "action_label": ACTION_LABELS_ZH[dec.action],
@@ -195,6 +206,8 @@ def apply_agent_decisions_to_model_data(
         if dec.action == "keep":
             seg.pop("translation_note", None)
             seg.pop("corrected_text", None)
+            if str(seg.get("edit_origin") or "").strip() not in ("user_edited", "user_requested"):
+                seg["edit_origin"] = "agent_reviewed"
             if seg.get("translated_subtitle"):
                 _align_reviewed_translation(seg)
             elif seg.get("review_status") != "ignored":

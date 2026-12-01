@@ -357,7 +357,26 @@ class VideoInfoCard(CardWidget):
             if need_create_task:
                 if self.video_info is None:
                     raise ValueError(self.tr("请先加载媒体文件"))
-                self.task = TaskFactory.create_transcribe_task(self.video_info.file_path)
+                prev_task = self.task
+                same_file = bool(
+                    prev_task is not None
+                    and prev_task.file_path
+                    and os.path.normcase(os.path.abspath(prev_task.file_path))
+                    == os.path.normcase(os.path.abspath(self.video_info.file_path))
+                )
+                if same_file:
+                    refreshed = TaskFactory.create_transcribe_task(
+                        self.video_info.file_path,
+                        need_next_task=bool(prev_task.need_next_task),
+                        downloaded_subtitle_path=getattr(prev_task, "downloaded_subtitle_path", None),
+                    )
+                    if prev_task.output_path:
+                        refreshed.output_path = prev_task.output_path
+                    self.task = refreshed
+                else:
+                    self.task = TaskFactory.create_transcribe_task(self.video_info.file_path)
+                if self.transcription_interface is not None:
+                    self.transcription_interface.task = self.task
             self.transcript_thread = TranscriptThread(self.task)
             self.transcript_thread.finished.connect(self.on_transcript_finished)
             self.transcript_thread.progress.connect(self.on_transcript_progress)
@@ -595,6 +614,14 @@ class TranscriptionInterface(QWidget):
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
                 parent=self.parent(),
+            )
+        elif task.output_path:
+            InfoBar.success(
+                self.tr("转录完成"),
+                str(task.output_path),
+                duration=4500,
+                position=InfoBarPosition.BOTTOM,
+                parent=self.parent() or self,
             )
 
     def _on_file_select(self):

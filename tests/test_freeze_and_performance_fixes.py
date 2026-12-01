@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -219,6 +220,30 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
         self.assertIs(captured.get("stop_event"), worker._stop_event)
         worker.stop()
         self.assertTrue(worker._stop_event.is_set())
+
+    def test_whisper_clips_recovers_zero_duration_srt_from_windowed_json(self):
+        wav = self.root / "clip.wav"
+        wav.with_suffix(".srt").write_text("1\n00:00:01,100 --> 00:00:01,100\n落ちた単語\n", encoding="utf-8")
+        wav.with_suffix(".json").write_text(json.dumps({"segments": [{
+            "start": 0.3, "end": 2.5, "text": "隣の台詞 落ちた単語 次の台詞",
+            "words": [
+                {"start": 0.3, "end": 0.9, "word": "隣の台詞"},
+                {"start": 1.1, "end": 1.45, "word": "落ちた"},
+                {"start": 1.45, "end": 1.45, "word": "単"},
+                {"start": 1.45, "end": 1.7, "word": "語"},
+                {"start": 1.9, "end": 2.5, "word": "次の台詞"},
+            ],
+        }]}), encoding="utf-8")
+        engine = SimpleNamespace(
+            repair_model="large-v3", program_info=SimpleNamespace(help_text=""),
+            _build_command=lambda audio, **kwargs: ["whisper.exe", audio],
+        )
+        clip = {"path": str(wav), "target_bounds": (1000, 1800)}
+        with patch("app.core.bk_asr.gap_verifier.run_process"):
+            _whisper_clips(engine, [clip], None)
+        self.assertEqual(clip["whisper"], "落ちた単語")
+        self.assertEqual(clip["bounds"], (1100, 1700))
+        self.assertTrue(clip["whisper_decoded"])
 
     def test_whisper_clips_and_qwen_runner_emit_heartbeat_and_cap_timeout(self):
         engine = SimpleNamespace(
@@ -464,6 +489,54 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
         self.assertEqual(len(partial.decisions), 20)
         self.assertIn("已保留前 1 批", partial.raw_source)
 
+    def test_agent_worker_preflights_and_reuses_first_chunk_when_cli_fails(self):
+        from app.thread.review_threads import AgentCliReviewThread
+
+        model_data = ASRData([
+            ASRDataSeg(f"台詞{i}", i * 2000, i * 2000 + 1200, "译文",
+                       translation_note="请核对", segment_id=f"row-{i}")
+            for i in range(5)
+        ]).to_json()
+        media = self.root / "clip.mp4"
+        media.write_bytes(b"original media")
+        pack_root = self.root / "managed-pack-cache"
+        kwargs = {
+            "model_data": model_data, "all_items": build_review_queue(model_data),
+            "media_path": str(media), "slice_audio": True,
+        }
+
+        def cut(_media, _start, _end, output, **_opts):
+            Path(output).write_bytes(b"RIFF....WAVE")
+            return {"rms_db": -23.0}
+
+        with (
+            patch.object(agent_reviewer, "probe_agent_cli", return_value=(False, "CLI missing")) as probe,
+            patch.object(agent_reviewer, "run_agent_cli", side_effect=RuntimeError("unexpected EOF")) as run,
+            patch("app.thread.review_threads.managed_cli_pack_root", return_value=pack_root),
+            patch("app.core.subtitle_processor.agent_review.packer._extract_row_clip", side_effect=cut) as extract,
+        ):
+            def execute():
+                worker = AgentCliReviewThread(backend="antigravity", custom_template="", export_kwargs=kwargs, chunk_size=2)
+                errors = []
+                worker.error.connect(errors.append)
+                worker.run()
+                return errors
+
+            self.assertEqual(execute(), ["CLI missing"])
+            self.assertFalse(pack_root.exists())
+            run.assert_not_called()
+            probe.return_value = True, "CLI available"
+            self.assertEqual(execute(), ["unexpected EOF"])
+            self.assertEqual(extract.call_count, 2)
+            self.assertEqual(execute(), ["unexpected EOF"])
+            self.assertEqual(extract.call_count, 2)
+            media.write_bytes(b"different media source")
+            execute()
+            self.assertEqual(extract.call_count, 4)
+            execute()
+            self.assertEqual(extract.call_count, 4)
+            self.assertEqual(len(list(pack_root.glob("batch-*"))), 3)
+
     def test_agent_pack_skips_redundant_audio_slice_for_untranslated_and_failed_rows(self):
         model_data = {
             "1": {
@@ -559,9 +632,165 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
         )
         with patch("app.core.bk_asr.row_retranscriber.FasterWhisperASR") as mock_asr:
             mock_asr.return_value = SimpleNamespace(repair_model="large-v3", model_path="large-v3")
-            engine = _build_whisper_engine("dummy.mp4", cfg_obj)
+            engine = _build_whisper_engine("clip.wav", cfg_obj)
         self.assertIsNotNone(engine)
         self.assertEqual(mock_asr.call_args.kwargs["whisper_model"], "large-v3")
+
+    def test_row_relisten_uses_the_extracted_wav_for_a_video_in_both_paths(self):
+        from app.core.bk_asr import row_retranscriber as rr
+
+        video = self.root / "clip.mp4"
+        video.write_bytes(b"video")
+        rows = [(0, "1", 1000, 2000, "台詞")]
+
+        def extract(_media, _start, _end, target, **_options):
+            target.write_bytes(b"RIFF")
+            return {}
+
+        def build(clip, _config):
+            self.assertTrue(Path(clip).is_file())
+            self.assertEqual(Path(clip).suffix, ".wav")
+            return SimpleNamespace(repair_model="large-v3", model_dir=self.root)
+
+        def decode(_engine, clips, _progress):
+            for clip in clips:
+                clip["whisper"] = "新しい台詞"
+
+        with (
+            patch.object(rr, "_extract_row_clip", side_effect=extract),
+            patch.object(rr, "_build_whisper_engine", side_effect=build) as engine,
+            patch.object(rr, "resolve_qwen_model_dir", return_value=None),
+            patch.object(rr, "_whisper_clips", side_effect=decode) as whisper,
+        ):
+            rr.retranscribe_subtitle_rows(str(video), rows)
+            rr.multipass_retranscribe_rows(str(video), rows)
+        self.assertEqual(engine.call_count, 2)
+        self.assertEqual(whisper.call_count, 2)
+
+    def test_row_relisten_fails_fast_after_first_clip_when_no_local_models(self):
+        from app.core.bk_asr import row_retranscriber as rr
+
+        video = self.root / "clip.mp4"
+        video.write_bytes(b"video")
+        rows = [
+            (0, "1", 1000, 2000, "台詞一"),
+            (1, "2", 3000, 4000, "台詞二"),
+            (2, "3", 5000, 6000, "台詞三"),
+        ]
+        extracted = []
+
+        def extract(_media, s, e, target, **_options):
+            extracted.append((s, e))
+            target.write_bytes(b"RIFF")
+            return {}
+
+        with (
+            patch.object(rr, "_extract_row_clip", side_effect=extract),
+            patch.object(rr, "_build_whisper_engine", return_value=None),
+            patch.object(rr, "resolve_qwen_model_dir", return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "未检测到可用的本地重听模型"):
+                rr.retranscribe_subtitle_rows(str(video), rows)
+            self.assertEqual(len(extracted), 1)
+            extracted.clear()
+            with self.assertRaisesRegex(RuntimeError, "未检测到可用的本地重听模型"):
+                rr.multipass_retranscribe_rows(str(video), rows)
+            self.assertEqual(len(extracted), 1)
+
+    def test_probe_agent_cli_runs_version_once_and_failure_hint_keeps_path_and_detail(self):
+        fake_agy = self.root / "agy.exe"
+        fake_agy.write_bytes(b"MZ")
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="agy 2.1.0\n", stderr="")
+
+        with (
+            patch("shutil.which", return_value=None),
+            patch("app.core.subtitle_processor.agent_reviewer._candidate_cli_paths", return_value=[fake_agy]),
+            patch("app.core.subtitle_processor.agent_reviewer.run_process", side_effect=fake_run),
+        ):
+            ok, detail = agent_reviewer.probe_agent_cli("antigravity")
+
+        self.assertTrue(ok)
+        self.assertIn("2.1.0", detail)
+        self.assertEqual(len(calls), 1)
+
+        pdir = self.root / "pack_hint"
+        pdir.mkdir()
+        info = SimpleNamespace(
+            pack_dir=pdir,
+            manifest_path=pdir / "manifest.json",
+            prompt_path=pdir / "PROMPT.md",
+            decisions_path=pdir / "decisions.json",
+            item_count=2,
+            audio_clip_count=1,
+            batch_id="b-hint",
+        )
+        with (
+            patch("app.core.subtitle_processor.agent_reviewer.resolve_agent_cli_executable", return_value="/usr/bin/agy"),
+            patch(
+                "app.core.subtitle_processor.agent_reviewer.run_process",
+                return_value=subprocess.CompletedProcess(["agy"], 0, stdout="", stderr="headless mode cannot prompt for read_file"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                agent_reviewer.run_agent_cli("antigravity", info)
+        self.assertIn(str(pdir), str(ctx.exception))
+        self.assertIn("read_file", str(ctx.exception))
+
+        with (
+            patch("app.core.subtitle_processor.agent_reviewer.resolve_agent_cli_executable", return_value="/usr/bin/codex"),
+            patch(
+                "app.core.subtitle_processor.agent_reviewer.run_process",
+                return_value=subprocess.CompletedProcess(["codex"], 1, stdout="", stderr="usage limit reached, try again at 10:11 PM"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                agent_reviewer.run_agent_cli("codex", info)
+        self.assertIn("配额", str(ctx.exception))
+        self.assertIn("10:11 PM", str(ctx.exception))
+
+    def test_finalize_managed_cli_pack_preserves_clip_caches_past_empty_failures(self):
+        from app.core.subtitle_processor.agent_review.packer import (
+            _recent_cli_clips,
+            finalize_managed_cli_pack,
+        )
+
+        root = self.root / "managed_cache"
+        root.mkdir()
+        sig = [1, "media.mp4", 100, 200, 300, 1000, False]
+
+        clip_batch = root / "batch-20261127-100000-000001-clip"
+        (clip_batch / "clips").mkdir(parents=True)
+        wav = clip_batch / "clips" / "001_item.wav"
+        wav.write_bytes(b"RIFFWAVE")
+        (clip_batch / "manifest.json").write_text(
+            __import__("json").dumps({
+                "audio_cache_signature": sig,
+                "items": [{
+                    "audio_clip": "clips/001_item.wav",
+                    "audio_start_ms": 1000,
+                    "audio_end_ms": 2000,
+                    "audio_metrics": {"rms_db": -18.0},
+                }],
+            }),
+            encoding="utf-8",
+        )
+        finalize_managed_cli_pack(root, SimpleNamespace(pack_dir=clip_batch))
+
+        for i in range(1, 5):
+            empty_batch = root / f"batch-20261127-10000{i}-000001-empty"
+            (empty_batch / "clips").mkdir(parents=True)
+            (empty_batch / "manifest.json").write_text("{}", encoding="utf-8")
+            finalize_managed_cli_pack(root, SimpleNamespace(pack_dir=empty_batch))
+
+        self.assertTrue(clip_batch.is_dir(), "Empty failed batches must not evict clip-bearing cache")
+        active = root / "batch-20261127-100009-000001-active"
+        (active / "clips").mkdir(parents=True)
+        cached = _recent_cli_clips(active, sig)
+        self.assertIn((1000, 2000), cached)
 
     def test_agent_cli_extracts_json_with_ansi_trailing_text_and_string_structured_output(self):
         payload = {

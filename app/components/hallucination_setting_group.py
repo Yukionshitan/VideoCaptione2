@@ -25,10 +25,21 @@ REASONS = {
     "collapsed_kana_alignment": "日语单假名坍缩重复且词级时间异常",
     "known_phrase_unconfirmed_on_retry": "可疑套话经二次复查未证实，已过滤",
     "known_phrase_verified_real": "套话经二次复查确认为真实对白，已保留",
+    "unlisted_phrase_verified_real": "异常片段经二次复查读音相符，已保留",
+    "phrase_repeated_by_whisper": "仅 Whisper 重听结果相同，保留原文待独立复核",
+    "whisper_retry_diverged": "Whisper 重听与原文不一致，保留原文待独立复核",
+    "whisper_retry_empty_unconfirmed": "Whisper 重听未识别出对白，保留原文待独立复核",
+    "isolated_greeting_with_anomalous_timing": "孤立问候/客套幻觉（词时长或静音间隔异常），已过滤",
+    "unlisted_hallucination_unconfirmed_on_retry": "极端异常低置信片段经二次复查未证实，已过滤",
+    "suspicious_unlisted_retry_failed": "极端异常片段复查失败，保守保留原文",
+    "suspicious_unlisted_unverified": "极端异常片段未进行二次复查，保守保留",
     "suspicious_known_phrase_retry_failed": "可疑套话复查失败，保守保留原文",
     "suspicious_known_phrase_unverified": "可疑套话未进行二次复查，保守保留",
+    "no_overlapping_cues": "异常重复区间已无对应字幕，无需复查",
     "repetition_retry_unavailable": "本地复转写模型不可用，保留原文",
+    "repetition_retry_failed": "复转写未完成，保留原文待复核",
     "repetition_retry_unconfirmed": "复转写没有可用对白，保留原文",
+    "repetition_retry_not_corroborated": "局部重听结果缺少独立模型佐证，请试听核对",
     "repetition_retry_introduced_phrase": "复转写引入了新的套话，保留原文待复核",
     "weak_acoustics_with_anomalous_alignment_and_gaps": "声学证据弱，词时长及上下文异常",
     "outside_scope": "不在当前过滤范围内", "normal_alignment": "词时长未达到异常门槛",
@@ -99,9 +110,11 @@ class HallucinationRecordsDialog(MessageBoxBase):
         diagnostic = report.get("settings", {}).get("diagnostics", False)
         refined = report.get("refined_boundaries", 0)
         refined_part = f" · 断句边界重整 {refined} 处" if refined else ""
+        pending = report.get("unresolved_regions", report.get("unresolved_repetitions", 0)
+                             + report.get("failed_phrase_verifications", 0))
         self.summary.setText(f"{status} · 处理 {report.get('removed_cues', 0)} 条 · "
                              f"复转写 {report.get('repaired_regions', 0)} 处 · "
-                             f"待复核 {report.get('unresolved_repetitions', 0)} 处{refined_part} · "
+                             f"待复核 {pending} 处{refined_part} · "
                              + ("含保留候选的原因" if diagnostic else "开启诊断日志可查看更多保留原因"))
         self.table.setRowCount(len(self.current_decisions))
         ts_font = mono_font(12)

@@ -45,6 +45,31 @@ def _nonverbal_cue(seg):
     return is_nonverbal(seg.text) and (not seg.corrected_text or is_nonverbal(seg.corrected_text))
 
 
+def is_untranslated_vocal_loop(seg):
+    return (
+        seg.review_status != "ignored"
+        and not (seg.translated_text or "").strip()
+        and not _protected(seg)
+        and bool(_KANA_LOOP.fullmatch(normalize(seg.text).translate(_KATAKANA)))
+        and _nonverbal_cue(seg)
+    )
+
+
+def _mark_nonverbal(seg, language):
+    seg.review_status = "ignored"
+    seg.translated_text = ""
+    seg.translation_note = ""
+    seg.translation_basis = seg.basis_text = seg.basis_text_hash = ""
+    seg.translation_language = language
+
+
+def ignore_untranslated_vocal_loops(segments):
+    """Reapply the narrow vocal-loop rule when opening raw files produced before review."""
+    for seg in segments:
+        if is_untranslated_vocal_loop(seg):
+            _mark_nonverbal(seg, seg.translation_language)
+
+
 def recheck_ignored_cues(segments):
     """Release dialogue hidden by an older classifier when reopening an editor project."""
     for seg in segments:
@@ -93,10 +118,6 @@ def classify_for_translation(segments, enabled, language, *, word_timed=False):
         if enabled and word_timed and seg.review_status != "ignored":
             continue
         if enabled and not _protected(seg) and _nonverbal_cue(seg):
-            seg.review_status = "ignored"
-            seg.translated_text = ""
-            seg.translation_note = ""
-            seg.translation_basis = seg.basis_text = seg.basis_text_hash = ""
-            seg.translation_language = language
+            _mark_nonverbal(seg, language)
         elif seg.review_status == "ignored":
             seg.review_status = "pending"

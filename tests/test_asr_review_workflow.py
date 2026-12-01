@@ -21,6 +21,7 @@ from qfluentwidgets.common.config import QConfig
 from app.common.config import cfg
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
 from app.core.subtitle_processor.review_assistant import CandidateComparisonResult
+from app.core.subtitle_processor.translation_state import ProjectTranslationState
 from app.view.home_interface import HomeInterface
 
 
@@ -49,6 +50,53 @@ class _IsolatedCase(unittest.TestCase):
 
 
 class ASRReviewWorkflowTests(_IsolatedCase):
+    def test_timing_repair_batches_queue_refresh_and_revises_each_changed_row(self):
+        home = HomeInterface()
+        self._widgets.append(home)
+        page = home.asr_review_interface
+        workspace = home.subtitle_workspace
+        workspace.model.update_all({
+            str(i + 1): {
+                "start_time": i * 1000, "end_time": i * 1000 + 1200,
+                "original_subtitle": "これが台詞です", "translated_subtitle": "", "segment_id": f"seg-{i}",
+            }
+            for i in range(20)
+        })
+        with patch.object(page, "_refresh_queue", wraps=page._refresh_queue) as refresh:
+            page.auto_fix_btn.click()
+        self.assertEqual(refresh.call_count, 1)
+        self.assertEqual(page.auto_fixed_value_label.text(), "19")
+        self.assertEqual(workspace.model._data["19"]["end_time"], 19000)
+        self.assertEqual([workspace.get_source_revision(f"seg-{i}") for i in range(20)], [1] * 19 + [0])
+
+    def test_asr_handoff_reloads_changed_file_and_blocks_a_stale_project_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subtitle = root / "clip.srt"
+            cue = "1\n00:00:01,000 --> 00:00:02,000\n"
+            subtitle.write_text(cue + "以前の台詞\n", encoding="utf-8")
+            cfg.set(cfg.asr_review_mode, "pro", save=False)
+            home = HomeInterface()
+            self._widgets.append(home)
+            page = home.asr_review_interface
+            translate = home.subtitle_optimization_interface
+            home.switch_to_asr_review(str(subtitle), "")
+
+            state, state_path = ProjectTranslationState.load(str(subtitle))
+            with state.saving(state_path):
+                pass
+            with patch.object(translate, "process") as process, patch("app.view.subtitle_interface.InfoBar.error"):
+                page.proceed_translation_btn.click()
+                process.assert_not_called()
+            self.assertIs(home.stackedWidget.currentWidget(), page)
+
+            home.switch_to_asr_review(str(subtitle), "")
+            subtitle.write_text(cue + "別のアプリから修正した台詞\n", encoding="utf-8")
+            with patch.object(translate, "process") as process:
+                page.proceed_translation_btn.click()
+                process.assert_called_once()
+            self.assertEqual(translate.model._data["1"]["original_subtitle"], "別のアプリから修正した台詞")
+
     def test_six_step_home_layout_shared_workspace_and_single_primary_button(self):
         home = HomeInterface()
         self._widgets.append(home)

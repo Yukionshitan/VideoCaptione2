@@ -162,7 +162,7 @@ class SettingInterface(ScrollArea):
         self.reviewBeforeSynthesisCard = SwitchSettingCard(
             FIF.ACCEPT,
             self.tr("翻译后进入字幕审校"),
-            self.tr("字幕翻译完成后自动进入「5 字幕审校」复核修改，确认后再进入视频合成"),
+            self.tr("字幕翻译完成后自动进入「字幕审校」复核修改，确认后再进入视频合成"),
             cfg.review_before_synthesis,
             self.subtitleGroup,
         )
@@ -204,6 +204,13 @@ class SettingInterface(ScrollArea):
             FIF.SAVE,
             self.tr("工作目录路径"),
             cfg.get(cfg.work_dir),
+            self.saveGroup,
+        )
+        self.autoSaveOnExitCard = SwitchSettingCard(
+            FIF.SAVE,
+            self.tr("退出时自动保存字幕"),
+            self.tr("关闭窗口时自动保存未落盘的字幕修改；仅在任务运行中或发生保存冲突时弹窗确认"),
+            cfg.auto_save_on_exit,
             self.saveGroup,
         )
 
@@ -267,6 +274,7 @@ class SettingInterface(ScrollArea):
         self.subtitleGroup.addSettingCard(self.subtitleAdvancedCard)
 
         self.saveGroup.addSettingCard(self.savePathCard)
+        self.saveGroup.addSettingCard(self.autoSaveOnExitCard)
 
         self.personalGroup.addSettingCard(self.themeCard)
         self.personalGroup.addSettingCard(self.themeColorCard)

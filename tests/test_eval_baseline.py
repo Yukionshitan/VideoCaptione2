@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from scripts.eval_baseline import evaluate_run, main, render_comparison_markdown, to_kana
 

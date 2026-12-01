@@ -14,8 +14,9 @@ sys.path.insert(0, str(ROOT))
 from qt_test_support import application as qt_application
 
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
-from app.core.bk_asr.faster_whisper import FasterWhisperASR
+from app.core.bk_asr.faster_whisper import FasterWhisperASR, clean_cjk_inline_spaces
 from app.core.bk_asr.hallucination_filter import filter_hallucinations
+from app.core.bk_asr.hallucination_phrases import load_phrase_catalog
 from app.core.utils.faster_whisper_runtime import ProgramInfo
 
 
@@ -66,6 +67,77 @@ def repeated_phrase(parts, timings):
 
 
 class HallucinationFilterTests(unittest.TestCase):
+    def test_failed_repeat_decode_is_not_silence_and_looping_repair_is_not_a_replacement(self):
+        cues, item = repeated_phrase(("ご視聴", "ありがとうございました"), [[20, 20]] * 7)
+        config = {"supplementary_signals": True}
+        for reply, reason in ((None, "repetition_retry_failed"), (cues, "repetition_retry_unconfirmed")):
+            with self.subTest(reason=reason):
+                decisions = []
+                kept, removed = filter_hallucinations(
+                    cues, [item], config, language="ja", decisions=decisions,
+                    retranscribe=lambda *_: reply,
+                )
+                self.assertEqual((kept, removed), (cues, []))
+                self.assertEqual(decisions[-1]["reason"], reason)
+        kept, removed = filter_hallucinations(cues, [item], config, language="ja", retranscribe=lambda *_: [])
+        self.assertEqual(kept, [])
+        self.assertEqual(len(removed), len(cues))
+        for other in (None, [], [ASRDataSeg("待って。", cues[0].start_time, cues[-1].end_time)]):
+            with self.subTest(other=other):
+                kept, _ = filter_hallucinations(
+                    cues, [item], config, language="ja",
+                    retranscribe=lambda *_: [], verify_repair=lambda *_: other,
+                )
+                self.assertEqual(kept, [] if other == [] else cues)
+
+    def test_strong_phrase_requires_usable_verification_within_its_interval(self):
+        item = evidence()
+        seg = cue(item)
+        for retry in (None, [ASRDataSeg("あ" * 96, seg.start_time, seg.end_time)]):
+            decisions = []
+            kept, removed = filter_hallucinations(
+                [seg], [item], language="ja", duration=30, decisions=decisions,
+                verify_phrase=lambda *_: retry,
+            )
+            self.assertEqual((kept, removed), ([seg], []))
+            self.assertEqual(decisions[0]["reason"], "suspicious_known_phrase_retry_failed")
+        neighbor = ASRDataSeg(THANKS, seg.end_time, seg.end_time + 400)
+        kept, removed = filter_hallucinations(
+            [seg, neighbor], [item], language="ja", duration=30, verify_phrase=lambda *_: [neighbor],
+        )
+        self.assertEqual(kept, [neighbor])
+        self.assertEqual(len(removed), 1)
+        decisions = []
+        region = (seg.start_time, seg.end_time)
+        kept, removed = filter_hallucinations(
+            [seg], [item], language="ja", duration=30, decisions=decisions,
+            verify_phrase=lambda *_: [seg], verification_sources={region: "whisper"},
+        )
+        self.assertEqual((kept, removed), ([seg], []))
+        self.assertEqual(decisions[0]["reason"], "phrase_repeated_by_whisper")
+        self.assertFalse(decisions[0]["evidence"]["verification_confirmed"])
+
+    def test_isolated_greeting_can_be_confirmed_and_end_of_file_is_not_measured_silence(self):
+        text = "お疲れ様でした。"
+        prev = evidence(text="前の台詞", start=0, end=1, anomalous=False)
+        last = evidence(text=text, start=1.1, end=10.1, words=[], avg_logprob=-0.2)
+        cues = [cue(prev), cue(last)]
+        cfg = {"known_only": True}
+        verify = Mock(return_value=[])
+        self.assertEqual(filter_hallucinations(cues, [prev, last], cfg, language="ja", duration=10.1,
+                                               verify_phrase=verify), (cues, []))
+        verify.assert_not_called()
+        for reply, expected in (([cues[1]], cues), ([], cues[:1]), (None, cues)):
+            kept, _ = filter_hallucinations(cues, [prev, last], cfg, language="ja", duration=25,
+                                            verify_phrase=lambda *_: reply)
+            self.assertEqual(kept, expected)
+
+    def test_long_outro_sequence_with_dialogue_suffix_is_not_a_catalog_phrase(self):
+        catalog = load_phrase_catalog("ja")
+        repeated = THANKS * 64
+        self.assertTrue(catalog.matches(repeated))
+        self.assertFalse(catalog.matches(repeated + "と話した。"))
+
     def test_outro_introduced_by_repair_is_held_for_review(self):
         cues, item = repeated_phrase(["母", "さん", "です"], [[10, 10, 10]] * 8)
         replacement = ASRDataSeg("気まぐれプリンス ご視聴ありがとうございました。",
@@ -233,6 +305,202 @@ class HallucinationFilterTests(unittest.TestCase):
                 self.assertEqual(len(removed), expected_removed)
                 self.assertEqual(len(kept), 1 - expected_removed)
 
+    def test_repetition_repair_tolerates_minor_neighbor_boundary_graze(self):
+        cues, item = repeated_phrase(["貴様", "の", "強さ", "の", "秘密"], [[10, 10, 10, 10, 10]] * 8)
+        loop_end = cues[-1].end_time
+        # Trailing neighbor starts 300ms before the loop ends (dur 4700ms > 4*300ms) -> minor graze
+        neighbor = ASRDataSeg("次の正常な台詞。", loop_end - 300, loop_end + 4400)
+        decisions = []
+        replacement = ASRDataSeg("復元した台詞。", cues[0].start_time, loop_end)
+        kept, removed = filter_hallucinations(
+            [*cues, neighbor], [item], {"supplementary_signals": True},
+            language="ja", decisions=decisions,
+            retranscribe=lambda *_: [replacement],
+        )
+        self.assertEqual(decisions[-1]["decision"], "retranscribed")
+        self.assertEqual([c.text for c in kept], ["復元した台詞。", "次の正常な台詞。"])
+        # Replacement must be clamped so it does not overlap the grazing neighbor
+        self.assertLessEqual(kept[0].end_time, neighbor.start_time)
+        self.assertEqual(len(removed), len(cues))
+
+        # Substantial/interior unmapped overlap (>500ms) must still fail-safe with cue_mapping_mismatch
+        interior = ASRDataSeg("内部の別台詞。", cues[0].start_time + 50, cues[0].start_time + 300)
+        decisions_bad = []
+        kept_bad, removed_bad = filter_hallucinations(
+            [*cues, interior], [item], {"supplementary_signals": True},
+            language="ja", decisions=decisions_bad,
+            retranscribe=lambda *_: [replacement],
+        )
+        self.assertEqual(decisions_bad[-1]["reason"], "cue_mapping_mismatch")
+        self.assertEqual(removed_bad, [])
+        self.assertEqual(kept_bad, [*cues, interior])
+
+    def test_repetition_repair_handles_trailing_punctuation_word_timestamp(self):
+        words = []
+        cues = []
+        t = 10000
+        for idx in range(5):
+            dur = 20 if idx >= 2 else 250
+            w_end = t + dur
+            words.append({"word": "そして", "start": t / 1000, "end": w_end / 1000, "probability": 0.9})
+            p_end = w_end + (540 if idx == 4 else 10)
+            words.append({"word": "...", "start": w_end / 1000, "end": p_end / 1000, "probability": 0.0})
+            cues.append(ASRDataSeg("そして...", t, p_end))
+            t = p_end
+        item = evidence(text="そして..." * 5, start=10.0, end=t / 1000, words=words, compression_ratio=3.5)
+        decisions = []
+        kept, removed = filter_hallucinations(
+            cues, [item], {"supplementary_signals": True},
+            language="ja", decisions=decisions,
+            retranscribe=lambda s, e: [ASRDataSeg("どうして?", s, e)],
+        )
+        self.assertEqual(decisions[-1]["decision"], "retranscribed")
+        self.assertEqual([c.text for c in kept], ["そして...", "そして...", "どうして?"])
+        self.assertEqual(len(removed), 3)
+
+    def test_two_char_rapid_loop_detected_and_empty_overlap_not_unresolved(self):
+        words = [
+            {"word": "OK!", "start": 10.0 + i * 0.4, "end": 10.3 + i * 0.4, "probability": 0.8}
+            for i in range(5)
+        ] + [
+            {"word": "OK!", "start": 14.0, "end": 14.0, "probability": 0.7},
+            {"word": "OK!", "start": 16.0, "end": 16.0, "probability": 0.7},
+            {"word": "OK!", "start": 16.5, "end": 16.5, "probability": 0.7},
+        ]
+        item = evidence(text="OK!" * 8, start=10.0, end=16.5, words=words, compression_ratio=2.2)
+        intact_cues = [ASRDataSeg("OK!", round(w["start"] * 1000), round(w["end"] * 1000)) for w in words[:5]]
+        # When SRT omits 0ms tail words, no cues overlap the loop window -> NOT an unresolved repetition
+        decisions_empty = []
+        kept, removed = filter_hallucinations(
+            intact_cues, [item], {"supplementary_signals": True},
+            language="ja", decisions=decisions_empty,
+            retranscribe=lambda s, e: [],
+        )
+        self.assertEqual(kept, intact_cues)
+        self.assertEqual(removed, [])
+        self.assertFalse(decisions_empty[-1]["repair_candidate"])
+        self.assertEqual(decisions_empty[-1]["reason"], "no_overlapping_cues")
+
+        # When SRT contains collapsed tail cues -> repaired while preserving intact OK! prefix
+        tail_cues = [ASRDataSeg("OK!", 14000, 14020), ASRDataSeg("OK!", 16000, 16020), ASRDataSeg("OK!", 16480, 16500)]
+        decisions_hit = []
+        kept2, removed2 = filter_hallucinations(
+            [*intact_cues, *tail_cues], [item], {"supplementary_signals": True},
+            language="ja", decisions=decisions_hit,
+            retranscribe=lambda s, e: [ASRDataSeg("よし!", s, e)],
+        )
+        self.assertEqual(decisions_hit[-1]["decision"], "retranscribed")
+        self.assertEqual([c.text for c in kept2], ["OK!"] * 5 + ["よし!"])
+        self.assertEqual(len(removed2), 3)
+
+    def test_ja_catalog_v5_combined_outros_and_isolated_greetings_vs_real_speech(self):
+        catalog = load_phrase_catalog("ja")
+        self.assertTrue(catalog.matches("お疲れ様でした。ご視聴ありがとうございました。"))
+        self.assertTrue(catalog.matches("最後までご覧いただきありがとうございます。次の動画で会いましょう!"))
+        self.assertFalse(catalog.matches("お疲れ様でした。"))
+        self.assertTrue(catalog.matches_isolated("お疲れ様でした。"))
+        self.assertTrue(catalog.matches_isolated("おやすみなさい!おやすみなさい!"))
+        self.assertTrue(catalog.matches_isolated("私はあなたを愛しています。"))
+        self.assertTrue(catalog.matches_isolated("おやすみ..."))
+        self.assertFalse(catalog.matches("はい、お疲れ様でした。初出演で感想を聞かせてください。"))
+        self.assertFalse(catalog.matches_isolated("はい、お疲れ様でした。初出演で感想を聞かせてください。"))
+
+        # Combined outro with one-sided long gap + 720ms SRT linger on trailing cue removes BOTH cues cleanly
+        words_121 = [
+            {"word": "最後まで", "start": 20.0, "end": 21.0, "probability": 0.05},
+            {"word": "ご覧", "start": 21.0, "end": 21.5, "probability": 0.7},
+            {"word": "いただき", "start": 21.5, "end": 21.5, "probability": 0.7},
+            {"word": "ありがとうございます。", "start": 21.5, "end": 22.5, "probability": 0.8},
+            {"word": "次", "start": 23.0, "end": 23.8, "probability": 0.2},
+            {"word": "の動画", "start": 23.8, "end": 24.4, "probability": 0.8},
+            {"word": "で", "start": 24.4, "end": 24.4, "probability": 0.7},
+            {"word": "会いましょう!", "start": 24.4, "end": 24.4, "probability": 0.9},
+        ]
+        meta = [
+            evidence(text="前の台詞。", start=1.0, end=3.0, anomalous=False),
+            evidence(
+                text="最後までご覧いただきありがとうございます。次の動画で会いましょう!",
+                start=20.0, end=24.4, words=words_121, avg_logprob=-0.65,
+            ),
+            evidence(text="次の台詞。", start=25.4, end=27.0, anomalous=False),
+        ]
+        cues = [
+            cue(meta[0]),
+            ASRDataSeg("最後までご覧いただきありがとうございます。", 20000, 22500),
+            ASRDataSeg("次の動画で会いましょう!", 23000, 25120),  # +720ms SRT linger before next seg at 25400
+            cue(meta[2]),
+        ]
+        decisions = []
+        kept, removed = filter_hallucinations(
+            cues, meta, {"supplementary_signals": True, "gap_seconds": 1.5},
+            language="ja", duration=60.0, decisions=decisions, verify_phrase=lambda *_: [],
+        )
+        self.assertEqual([c.text for c in kept], ["前の台詞。", "次の台詞。"])
+        self.assertEqual(len(removed), 2)
+        self.assertEqual(decisions[0]["unmatched_cues"], 0)
+
+        # Normal-timed real interview greeting between close dialogue MUST survive
+        real_interview = [
+            evidence(text="今日の撮影どうでしたか?", start=10.0, end=12.0, anomalous=False),
+            evidence(text="お疲れ様でした。", start=12.3, end=13.5, anomalous=False, avg_logprob=-0.2),
+            evidence(text="ありがとうございました。", start=13.8, end=15.0, anomalous=False),
+        ]
+        real_cues = [cue(x) for x in real_interview]
+        kept_real, removed_real = filter_hallucinations(
+            real_cues, real_interview, {"supplementary_signals": True, "gap_seconds": 1.5},
+            language="ja", duration=60.0, verify_phrase=lambda *_: [],
+        )
+        self.assertEqual(kept_real, real_cues)
+        self.assertEqual(removed_real, [])
+
+    def test_stage2_unlisted_extreme_anomaly_requires_verification(self):
+        words = [
+            {"word": "あ", "start": 30.0, "end": 31.1, "probability": 0.07},
+            {"word": "なた", "start": 31.1, "end": 32.2, "probability": 0.02},
+            {"word": "は", "start": 32.2, "end": 32.3, "probability": 0.68},
+            {"word": "何", "start": 32.3, "end": 33.2, "probability": 0.08},
+            {"word": "を", "start": 33.2, "end": 33.8, "probability": 0.48},
+            {"word": "して", "start": 33.8, "end": 34.3, "probability": 0.44},
+            {"word": "います", "start": 34.3, "end": 34.3, "probability": 0.48},
+            {"word": "か?", "start": 34.3, "end": 51.8, "probability": 0.92},
+        ]
+        item = evidence(
+            text="あなたは何をしていますか?", start=30.0, end=51.8,
+            words=words, avg_logprob=-0.99, no_speech_prob=0.1,
+        )
+        seg = cue(item)
+        cfg = {"supplementary_signals": True, "gap_seconds": 1.5}
+
+        # Fail-safe keep without verifier
+        decs_none = []
+        kept_none, rem_none = filter_hallucinations([seg], [item], cfg, language="ja", decisions=decs_none)
+        self.assertEqual((kept_none, rem_none), ([seg], []))
+        self.assertEqual(decs_none[0]["reason"], "suspicious_unlisted_unverified")
+
+        # Keep when Stage-2 confirms real speech
+        kept_ok, rem_ok = filter_hallucinations(
+            [seg], [item], cfg, language="ja",
+            verify_phrase=lambda s, e: [ASRDataSeg("あなたは何をしていますか?", s, e)],
+        )
+        self.assertEqual((kept_ok, rem_ok), ([seg], []))
+
+        # Filter when Stage-2 contradicts
+        kept_bad, rem_bad = filter_hallucinations(
+            [seg], [item], cfg, language="ja", verify_phrase=lambda s, e: [],
+        )
+        self.assertEqual(kept_bad, [])
+        self.assertEqual(rem_bad[0]["reason"], "unlisted_hallucination_unconfirmed_on_retry")
+
+        # Genuine slow speech with healthy avg_logprob=-0.26 is never flagged
+        real_slow = {**item, "avg_logprob": -0.26}
+        called = []
+        kept_real, rem_real = filter_hallucinations(
+            [seg], [real_slow], cfg, language="ja",
+            verify_phrase=lambda s, e: called.append((s, e)) or [],
+        )
+        self.assertEqual((kept_real, rem_real), ([seg], []))
+        self.assertEqual(called, [])
+
 
 class EngineMetadataTests(unittest.TestCase):
     def setUp(self):
@@ -275,6 +543,58 @@ class EngineMetadataTests(unittest.TestCase):
         self.assertEqual(command[command.index("--word_timestamps") + 1], "true")
         self.assertIn("--sentence", command)
         self.assertEqual(command[command.index("--one_word") + 1], "0")
+
+    def test_auto_japanese_spacing_with_filter_disabled_preserves_raw_digest(self):
+        import hashlib
+        self.engine.language = "auto"
+        self.engine.hallucination_config = replace(self.engine.hallucination_config, enabled=False)
+        path = self.audio.with_suffix(".srt")
+        original = ASRData([ASRDataSeg("行 くわよ!", 1000, 2000)]).to_srt()
+        path.write_text(original, encoding="utf-8")
+        path.with_suffix(".json").write_text('{"language":"ja","segments":[]}', encoding="utf-8")
+        output = self.engine._filter_output(path)
+        track = self.engine.last_evidence_track
+        self.assertEqual(self.engine._make_segments(output)[0].text, "行くわよ!")
+        self.assertEqual(track.subtitle_projection.cues[0].text, "行くわよ!")
+        self.assertEqual(track.raw_evidence.raw_srt_sha256, hashlib.sha256(original.encode()).hexdigest())
+
+    def test_newly_available_qwen_changes_auto_language_cache_identity(self):
+        self.engine.language = "auto"
+        key = self.engine._get_key()
+        qwen = Path(self.engine.model_dir) / "sherpa-onnx-qwen3-asr-test"
+        qwen.mkdir()
+        (qwen / "decoder.int8.onnx").touch()
+        self.assertNotEqual(key, self.engine._get_key())
+
+    def test_wrapped_decoder_cue_keeps_both_source_lines_after_filtering(self):
+        self.engine.repair_model = "large-v3"
+        self.engine.shared_split_input = True
+        path = self.audio.with_suffix(".srt")
+        source = "最初の台詞\n次の台詞"
+        wrapped = ASRData([
+            ASRDataSeg(source, 1000, 3000),
+            ASRDataSeg("ご視聴\nありがとうございました。", 10000, 18000),
+        ]).to_srt()
+        path.write_text(wrapped, encoding="utf-8")
+        path.with_suffix(".json").write_text(json.dumps({"language": "ja", "segments": [evidence()]}), encoding="utf-8")
+        with patch.object(self.engine, "_verify_phrases_many", return_value={(10000, 18000): []}):
+            rows = self.engine._make_segments(self.engine._filter_output(path))
+        self.assertEqual([(c.text, c.translated_text or "") for c in rows], [(source, "")])
+        self.assertEqual([c.text for c in self.engine.last_evidence_track.subtitle_projection.cues], [source])
+
+    def test_unmapped_surviving_phrase_is_reported_as_pending_and_not_cached(self):
+        item = evidence()
+        extended = ASRDataSeg(THANKS, 10000, 20000)
+        decisions = []
+        kept, removed = filter_hallucinations(
+            [extended], [item], decisions=decisions, verify_phrase=lambda *_: [],
+        )
+        self.assertEqual((kept, removed), ([extended], []))
+        self.engine._save_filter_report("checked", decisions, removed)
+        summary = self.engine.last_run["hallucination_check"]
+        self.assertEqual(summary["unmapped_regions"], 1)
+        self.assertEqual(summary["unresolved_regions"], 1)
+        self.assertFalse(self.engine._can_cache_result())
 
     def test_run_cleans_before_caching_and_cache_hit_preserves_the_clean_result(self):
         self.engine.repair_model = "large-v3"
@@ -356,6 +676,43 @@ class EngineMetadataTests(unittest.TestCase):
             self.assertTrue(all(attempts))
             single.assert_not_called()
 
+    def test_repair_crosschecks_the_entire_replacement_on_its_own_window(self):
+        cues, item = repeated_phrase(("ご", "め", "んな", "さい"), [
+            (300, 200, 200, 200), (0, 0, 100, 120), (0, 0, 80, 100),
+        ])
+        path = self.audio.with_suffix(".srt")
+        path.write_text(ASRData(cues).to_srt(), encoding="utf-8")
+        path.with_suffix(".json").write_text(json.dumps({"segments": [item]}), encoding="utf-8")
+        self.engine.repair_model = "large-v3"
+        self.engine.shared_split_input = True
+        self.engine.hallucination_config = replace(self.engine.hallucination_config, supplementary_signals=True)
+        span = (cues[1].start_time, cues[-1].end_time)
+        repeated = "何してん、何してん!"
+        for proposed, family, reading, accepted in (
+            (repeated, "whisper", repeated, False),
+            (repeated, "qwen", "ああああああああ。", False),
+            (repeated, "qwen", repeated, True),
+            ("何してん!", "qwen", "ああああああああ。", False),
+            ("はい。", "qwen", "はい、すぐに準備します。", False),
+            ("実際の台詞。", "qwen", "実際の台詞!", True),
+        ):
+            with self.subTest(proposed=proposed, family=family, reading=reading):
+                retry = ASRDataSeg(proposed, *span)
+                def verify(regions, callback, language, *, sources):
+                    self.assertIn(span, regions)
+                    sources[span] = family
+                    return {span: [ASRDataSeg(reading, *span)]}
+
+                with patch.object(self.engine, "_resolve_verify_qwen_dir", return_value=path.parent), \
+                        patch.object(self.engine, "_retranscribe", return_value=[retry]), \
+                        patch.object(self.engine, "_verify_phrases_many", side_effect=verify):
+                    actual = self.engine._make_segments(self.engine._filter_output(path))
+                expected = [cues[0], retry] if accepted else cues
+                self.assertEqual([c.text for c in actual], [c.text for c in expected])
+                self.assertEqual(self.engine._can_cache_result(), accepted)
+                summary = self.engine.last_run["hallucination_check"]
+                self.assertEqual(summary["unresolved_repetitions"], int(not accepted))
+
     def test_local_retranscription_uses_sequential_decoding_and_absolute_timestamps(self):
         self.engine.repair_model = "large-v3"
         self.engine.output_dir = self.audio.parent / "primary-output"
@@ -384,6 +741,28 @@ class EngineMetadataTests(unittest.TestCase):
         original = self.engine._get_key()
         with patch("app.core.bk_asr.faster_whisper.FILTER_VERSION", "new-policy"):
             self.assertNotEqual(original, self.engine._get_key())
+
+    def test_repair_requires_complete_silence_and_rejects_truncated_subtitles(self):
+        self.engine.repair_model = "large-v3"
+        region = (15000, 18000)
+        for srt, segments, code, expected in (
+            ("1\n", [evidence()], 0, None),
+            ("", [evidence()], 0, None),
+            ("", [], 1, None),
+            ("", [], 0, []),
+        ):
+            with self.subTest(srt=srt, segments=segments, code=code):
+                def run(cmd, **_):
+                    if "ffmpeg" in Path(cmd[0]).stem:
+                        return subprocess.CompletedProcess(cmd, 0, "")
+                    audio = Path(cmd[cmd.index("-l") - 1])
+                    audio.with_suffix(".srt").write_text(srt, encoding="utf-8")
+                    audio.with_suffix(".json").write_text(json.dumps({"segments": segments}), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, code, "")
+
+                with patch("app.core.bk_asr.faster_whisper.run_process", side_effect=run):
+                    self.assertEqual(self.engine._retranscribe(*region, None), expected)
+                    self.assertEqual(self.engine._retranscribe_many([region], None)[region], expected)
 
     def test_phrase_verification_distinguishes_silence_from_partial_output(self):
         self.engine.repair_model = "large-v3"
@@ -512,6 +891,62 @@ class EngineMetadataTests(unittest.TestCase):
         repair = self.engine._build_command(str(self.audio), repair_model="large-v3")
         self.assertIn("--ff_vocal_extract", primary)
         self.assertNotIn("--ff_vocal_extract", repair)
+
+    def test_phrase_verification_prefers_qwen_cross_check_and_falls_back_to_whisper(self):
+        self.engine.repair_model = "large-v3"
+        qwen_dir = Path(self.engine.model_dir) / "sherpa-onnx-qwen3-asr-test"
+        qwen_dir.mkdir(parents=True, exist_ok=True)
+        (qwen_dir / "decoder.int8.onnx").write_bytes(b"onnx")
+
+        regions = [(1000, 3000), (5000, 7000), (9000, 11000)]
+        whisper_cmds = []
+        extracted = []
+
+        def fake_run_process(cmd, **kwargs):
+            if "ffmpeg" in Path(cmd[0]).stem:
+                extracted.append((float(cmd[cmd.index("-ss") + 1]), float(cmd[cmd.index("-t") + 1])))
+                Path(cmd[-1]).write_bytes(b"RIFF")
+            else:
+                whisper_cmds.append(cmd)
+                wav = Path(cmd[cmd.index("-l") - 1])
+                wav.with_suffix(".json").write_text(json.dumps({"segments": []}), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        # Qwen answers clip 0 (silence) & clip 1 (confirmed outro), omits clip 2 -> Whisper fallback for clip 2 only
+        fake_qwen_results = {
+            0: {"index": 0, "text": ""},
+            1: {"index": 1, "text": THANKS},
+        }
+        with patch("app.core.bk_asr.faster_whisper.run_process", side_effect=fake_run_process), \
+                patch("app.core.bk_asr.faster_whisper.QwenLocalRunner.run_manifest", return_value=fake_qwen_results) as q_mock:
+            sources = {}
+            answers = self.engine._verify_phrases_many(regions, None, language="ja", sources=sources)
+
+        q_mock.assert_called_once()
+        self.assertEqual(extracted, [(1, 2), (5, 2), (9, 2)])
+        self.assertEqual(sources, dict(zip(regions, ["qwen", "qwen", "whisper"])))
+        self.assertEqual(len(whisper_cmds), 1)
+        self.assertEqual(answers[(1000, 3000)], [])
+        self.assertEqual([c.text for c in answers[(5000, 7000)]], [THANKS])
+        self.assertEqual(answers[(9000, 11000)], [])
+        pv = self.engine.last_run["phrase_verification"]
+        self.assertEqual(pv["engine"], "qwen+whisper")
+        self.assertEqual(pv["qwen_verified"], 2)
+        self.assertEqual(pv["whisper_verified"], 1)
+
+    def test_cjk_inline_space_cleanup_removes_stray_spaces_and_preserves_ascii(self):
+        self.assertEqual(clean_cjk_inline_spaces("もの かしら?"), "ものかしら?")
+        self.assertEqual(clean_cjk_inline_spaces("お 疲れ様でした。"), "お疲れ様でした。")
+        self.assertEqual(clean_cjk_inline_spaces("オ ーロラルネス"), "オーロラルネス")
+        self.assertEqual(clean_cjk_inline_spaces("や、 やめ..."), "や、やめ...")
+        self.assertEqual(clean_cjk_inline_spaces("GIGA 公式の"), "GIGA 公式の")
+        self.assertEqual(clean_cjk_inline_spaces("OK! OK!"), "OK! OK!")
+        srt = ASRData([
+            ASRDataSeg("行 くわよ!", 1000, 2000),
+            ASRDataSeg("OK! OK!", 2500, 3500),
+        ]).to_srt()
+        segs = self.engine._make_segments(srt)
+        self.assertEqual([s.text for s in segs], ["行くわよ!", "OK! OK!"])
 
 
 if __name__ == "__main__":

@@ -7,11 +7,58 @@ from collections import deque
 from pathlib import Path
 from typing import Dict, Literal, Optional
 
+from ..entities import SupportedAudioFormats
 from ..utils.logger import setup_logger
 from ..utils.ass_auto_wrap import auto_wrap_ass_file
 from .cancellation import check_cancelled, run_process, start_process
 
 logger = setup_logger("video_utils")
+
+AUDIO_ONLY_SUFFIXES = frozenset(f".{fmt.value.lower()}" for fmt in SupportedAudioFormats)
+_MEDIA_VIDEO_STREAM_CACHE: Dict[tuple[str, int, int], bool] = {}
+
+
+def _media_cache_key(file_path: str) -> Optional[tuple[str, int, int]]:
+    try:
+        p = Path(file_path)
+        st = p.stat()
+        if not p.is_file():
+            return None
+        return (os.path.normcase(str(p.resolve())), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def register_media_has_video_stream(file_path: Optional[str], has_video: bool) -> None:
+    """Cache probed video-stream presence for a media file so audio-only MP4/MKV containers route to SRT."""
+    if not file_path:
+        return
+    key = _media_cache_key(str(file_path))
+    if key is not None:
+        _MEDIA_VIDEO_STREAM_CACHE[key] = bool(has_video)
+
+
+def is_audio_only_media(file_path: Optional[str], *, probe: bool = True) -> bool:
+    """Return True when the input is an audio-only extension or a container probed to have audio without video."""
+    if not file_path:
+        return False
+    path = Path(str(file_path))
+    if path.suffix.lower() in AUDIO_ONLY_SUFFIXES:
+        return True
+    key = _media_cache_key(str(path))
+    if key is None:
+        return False
+    cached = _MEDIA_VIDEO_STREAM_CACHE.get(key)
+    if cached is not None:
+        return not cached
+    # Real media containers with headers are >= 256 bytes; skip probing tiny placeholder files.
+    if probe and key[1] >= 256:
+        info = get_video_info(str(path))
+        if info is not None:
+            cached = _MEDIA_VIDEO_STREAM_CACHE.get(key)
+            if cached is not None:
+                return not cached
+    return False
 
 
 def video2audio(input_file: str, output: str = "", *, preserve_source_audio=False) -> bool:
@@ -126,6 +173,8 @@ def add_subtitles(
     output_path = Path(output).resolve()
     if not input_path.is_file():
         raise FileNotFoundError(f"输入文件不存在: {input_path}")
+    if is_audio_only_media(str(input_path)):
+        raise ValueError("输入文件为纯音频（无视频画面），无法进行视频字幕合成，请直接使用生成的字幕文件")
     if not subtitle_path.is_file():
         raise FileNotFoundError(f"字幕文件不存在: {subtitle_path}")
     if input_path == output_path:
@@ -249,6 +298,11 @@ def add_subtitles(
             check_cancelled()
             if return_code != 0:
                 details = "\n".join(tail)[-4000:]
+                lowered = details.lower()
+                if "matches no streams" in lowered or "does not contain any stream" in lowered:
+                    raise ValueError(
+                        "输入媒体不包含视频画面（纯音频），无法进行视频字幕合成，请直接使用生成的字幕文件"
+                    )
                 raise RuntimeError(f"FFmpeg 视频合成失败（退出码 {return_code}）\n{details}")
             if not staged_output.is_file() or staged_output.stat().st_size == 0:
                 raise RuntimeError("FFmpeg 未生成有效的视频文件")
@@ -310,6 +364,16 @@ def get_video_info(file_path: str) -> Optional[Dict]:
         if bitrate_match := re.search(r"bitrate: (\d+) kb/s", info):
             video_info_dict["bitrate_kbps"] = int(bitrate_match.group(1))
 
+        # 提取音频流信息
+        audio_stream_match = re.search(
+            r"Stream #.*?Audio: (\w+)(?:\s*\([^)]*\))?(?:.*?(\d+)\s*Hz)?",
+            info,
+        )
+        if audio_stream_match:
+            video_info_dict["audio_codec"] = audio_stream_match.group(1)
+            if audio_stream_match.group(2):
+                video_info_dict["audio_sampling_rate"] = int(audio_stream_match.group(2))
+
         # 提取视频流信息
         if video_stream_match := re.search(
             r"Stream #.*?Video: (\w+)(?:\s*\([^)]*\))?.* (\d+)x(\d+).*?(?:(\d+(?:\.\d+)?)\s*(?:fps|tb[rn]))",
@@ -324,8 +388,11 @@ def get_video_info(file_path: str) -> Optional[Dict]:
                     "fps": float(video_stream_match.group(4)),
                 }
             )
+            register_media_has_video_stream(file_path, True)
         else:
             logger.warning("未找到视频流信息")
+            if audio_stream_match:
+                register_media_has_video_stream(file_path, False)
 
         return video_info_dict
     except Exception as e:

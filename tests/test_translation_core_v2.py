@@ -17,6 +17,8 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import (
     ASRData,
     ASRDataSeg,
@@ -279,6 +281,20 @@ class Phase1ProtocolAndBasisTests(unittest.TestCase):
 
 
 class CrossSessionIdentityRecoveryTests(unittest.TestCase):
+    def test_shifted_repeated_text_matches_only_nearby_anchors(self):
+        count = 300
+        incoming = [ASRDataSeg("はい", i * 1000 + 100, i * 1000 + 800) for i in range(count)]
+        persisted = [
+            PersistedSegmentAnchor(f"seg-{i}", i * 1000, i * 1000 + 700, original_asr_text="はい")
+            for i in reversed(range(count))
+        ]
+        from app.core.subtitle_processor import segment_identity
+
+        with patch.object(segment_identity, "_interval_iou", wraps=segment_identity._interval_iou) as overlap:
+            result = recover_segment_identities(incoming, persisted)
+        self.assertEqual([result.matched[i].segment_id for i in range(count)], [f"seg-{i}" for i in range(count)])
+        self.assertEqual(overlap.call_count, count)
+
     def test_unique_matches_restore_segment_id_and_frozen_status(self):
         persisted = [
             PersistedSegmentAnchor(

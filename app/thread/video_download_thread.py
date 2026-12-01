@@ -18,7 +18,8 @@ class VideoDownloadThread(QThread):
 
     finished = pyqtSignal(
         str
-    )  # 发送下载完成的信号(视频路径, 字幕路径, 缩略图路径, 视频信息)
+    )  # 兼容旧监听器的完成信号(视频路径)
+    download_finished = pyqtSignal(str, str)  # 原子完成信号(视频路径, 本次下载的字幕路径)
     progress = pyqtSignal(int, str)  # 发送下载进度的信号
     error = pyqtSignal(str)  # 发送错误信息的信号
 
@@ -26,12 +27,15 @@ class VideoDownloadThread(QThread):
         super().__init__()
         self.url = url
         self.work_dir = work_dir
+        self.downloaded_subtitle_path = None
 
     def run(self):
         try:
             video_file_path, subtitle_file_path, thumbnail_file_path, info_dict = (
                 self.download()
             )
+            self.downloaded_subtitle_path = str(subtitle_file_path) if subtitle_file_path else None
+            self.download_finished.emit(video_file_path or "", self.downloaded_subtitle_path or "")
             self.finished.emit(video_file_path)
         except Exception as e:
             logger.exception("下载视频失败: %s", str(e))
@@ -144,9 +148,11 @@ class VideoDownloadThread(QThread):
             # 提取视频信息（不下载）
             info_dict = ydl.extract_info(self.url, download=False)
 
-            # 设置动态下载文件夹为视频标题
+            # 设置动态下载文件夹为视频标题 + 视频ID（避免同名视频互覆）
             video_title = self.sanitize_filename(info_dict.get("title", "MyVideo"))
-            video_work_dir = Path(self.work_dir) / self.sanitize_filename(video_title)
+            video_id = self.sanitize_filename(str(info_dict.get("id") or "")) if info_dict.get("id") else ""
+            folder_name = f"{video_title}-{video_id}" if video_id else video_title
+            video_work_dir = Path(self.work_dir) / self.sanitize_filename(folder_name)
             subtitle_language = info_dict.get("language", None)
             if subtitle_language:
                 subtitle_language = subtitle_language.lower().split("-")[0]
@@ -202,7 +208,7 @@ class VideoDownloadThread(QThread):
                         if res := response.text:
                             with open(file_path, "w", encoding="utf-8") as f:
                                 f.write(res)
-                            subtitle_file_path = file_path
+                            subtitle_file_path = str(file_path)
                 else:
                     subtitle_file_path = file_path
                 break

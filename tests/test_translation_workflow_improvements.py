@@ -86,7 +86,8 @@ class SubtitleOutputRulesTests(unittest.TestCase):
             task = TaskFactory.create_transcribe_task(str(video), need_next_task=True)
             out = Path(task.output_path)
             self.assertEqual(out.name, "SPSF-93.raw.srt")
-            self.assertEqual(out.parent, work_dir / "SPSF-93" / "subtitle")
+            self.assertEqual(out.parent, TaskFactory.work_project_dir(str(video)) / "subtitle")
+            self.assertTrue(out.parent.parent.name.startswith("SPSF-93-"))
             self.assertNotIn("✨", task.output_path)
             self.assertNotIn("【原始字幕】", task.output_path)
 
@@ -109,17 +110,28 @@ class SubtitleOutputRulesTests(unittest.TestCase):
             )
             self.assertEqual(Path(hard_task.output_path), raw_srt.parent / "episode01.ass")
 
-            # Soft-subtitle full workflow -> clean .srt beside video (no .ass)
+            # Soft-subtitle full workflow with review enabled -> staged .srt inside work dir until confirmed
             cfg.soft_subtitle.value = True
+            cfg.review_before_synthesis.value = True
+            staged_soft_task = TaskFactory.create_subtitle_task(
+                str(raw_srt), video_path=str(video), need_next_task=True
+            )
+            self.assertEqual(Path(staged_soft_task.output_path), raw_srt.parent / "episode01.srt")
+            self.assertTrue(staged_soft_task.stage_for_review)
+
+            # Soft-subtitle full workflow without review -> clean .srt beside video (no .ass)
+            cfg.review_before_synthesis.value = False
             soft_task = TaskFactory.create_subtitle_task(
                 str(raw_srt), video_path=str(video), need_next_task=True
             )
             self.assertEqual(Path(soft_task.output_path), video.parent / "episode01.srt")
+            self.assertFalse(soft_task.stage_for_review)
 
-            # Explicit soft_subtitle=True (BatchTaskType.TRANS_SUB) overrides cfg
+            # Explicit soft_subtitle=True + stage_for_review=False (BatchTaskType.TRANS_SUB) overrides cfg
             cfg.soft_subtitle.value = False
+            cfg.review_before_synthesis.value = True
             batch_task = TaskFactory.create_subtitle_task(
-                str(raw_srt), video_path=str(video), need_next_task=True, soft_subtitle=True
+                str(raw_srt), video_path=str(video), need_next_task=True, soft_subtitle=True, stage_for_review=False
             )
             self.assertEqual(Path(batch_task.output_path), video.parent / "episode01.srt")
 
@@ -446,9 +458,16 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
             cfg.set(cfg.soft_subtitle, True)
             self.assertEqual(view.confirm_synthesis_btn.text(), "确认字幕并完成")
 
-            saved = view.save_current_subtitle(notify=False)
+            # Intermediate save during review stages .srt in work dir without touching video folder yet
+            staged = view.save_current_subtitle(notify=False)
+            self.assertEqual(Path(staged), ass_path.with_suffix(".srt"))
+            self.assertTrue(Path(staged).is_file())
             expected_srt = video.parent / "movie.srt"
-            self.assertEqual(Path(saved), expected_srt)
+            self.assertFalse(expected_srt.exists())
+
+            # Publishing on review confirmation writes formal .srt beside video
+            published = view.save_current_subtitle(notify=False, freeze_all=True, publish=True)
+            self.assertEqual(Path(published), expected_srt)
             self.assertTrue(expected_srt.is_file())
 
     def test_single_primary_button_invariant_preserved_with_confirm_banner(self):

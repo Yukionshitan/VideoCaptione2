@@ -12,7 +12,7 @@ from openai import BadRequestError
 from PyQt5.QtCore import Qt
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.subtitle_processor.translate import GoogleTranslator, OpenAITranslator
-from app.core.subtitle_processor.translation_alignment import TranslationRow, alignment_issues
+from app.core.subtitle_processor.translation_alignment import TranslationRow, alignment_issues, assess_content_risks
 from app.view.subtitle_interface import SubtitleTableModel
 
 
@@ -35,6 +35,15 @@ def reply(data):
 
 
 class AlignmentTests(unittest.TestCase):
+    def test_chinese_kana_review_respects_target_language_and_verified_names(self):
+        source = "あずさまりのです。"
+        row = TranslationRow(source, "我是梓まりの。")
+        flags = assess_content_risks([source], {0: row}, "简体中文")
+        self.assertTrue(any(f.code == "kana_in_chinese_translation" and f.requires_review for f in flags[0]))
+        for lang, glossary in (("日本語", ()), ("简体中文", [("あずさまりの", "梓まりの")])):
+            flags = assess_content_risks([source], {0: row}, lang, verified_glossary=glossary)
+            self.assertFalse(any(f.code == "kana_in_chinese_translation" for f in flags.get(0, ())))
+
     def test_one_row_can_append_or_prepend_the_neighbor_without_any_serial_shift(self):
         first = "佐々木様、本日は誠に遺憾ながら、"
         second = "当ホテルの永久出禁とさせていただきます。"

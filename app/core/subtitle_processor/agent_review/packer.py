@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
@@ -85,6 +86,7 @@ def select_agent_review_items(
     all_items: Sequence[ReviewQueueItem],
     *,
     selected_rows: Sequence[int] = (),
+    selected_item_ids: Optional[Sequence[str]] = None,
     multipass_cache: Optional[Dict[Tuple[int, int, str], MultiPassRowResult]] = None,
     project_generation: int = 0,
     max_items: Optional[int] = None,
@@ -96,7 +98,21 @@ def select_agent_review_items(
     protected_rows = set()
 
     raw_queue_items: List[Tuple[ReviewQueueItem, bool]] = []
-    if explicit_mode:
+    if selected_item_ids is not None:
+        wanted = set(selected_item_ids)
+        for item in all_items:
+            if item.item_id not in wanted or item.is_dismissed:
+                continue
+            if item.source != "gap":
+                if not 0 <= item.row_index < len(keys):
+                    continue
+                seg = model_data[keys[item.row_index]]
+                if (item.segment_id and seg.get("segment_id") != item.segment_id
+                        or is_row_protected_from_agent(seg, explicitly_selected=True)):
+                    protected_rows.add(item.row_index)
+                    continue
+            raw_queue_items.append((item, True))
+    elif explicit_mode:
         by_row: Dict[int, List[ReviewQueueItem]] = {}
         for it in all_items:
             if not it.is_dismissed and it.row_index >= 0:
@@ -267,6 +283,44 @@ def default_agent_pack_dir(subtitle_path: Optional[str]) -> Path:
     return Path(CACHE_PATH) / "agent_review_packs" / f"review_{ts}"
 
 
+def managed_cli_pack_root(subtitle_path: Optional[str], media_path: Optional[str], session_id: str) -> Path:
+    local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache")
+    key = agent_project_id(subtitle_path, media_path, session_id)
+    return local_data / "VideoCaptioner" / "agent_review" / key
+
+
+def _pack_has_audio_clips(folder: Path) -> bool:
+    clips_dir = folder / "clips"
+    try:
+        return clips_dir.is_dir() and any(clips_dir.glob("*.wav"))
+    except OSError:
+        return False
+
+
+def finalize_managed_cli_pack(root: Path, pack: AgentReviewPackInfo) -> None:
+    """Keep up to three clip-bearing runs and prune redundant empty failed runs."""
+    directory = Path(pack.pack_dir)
+    (directory / ".finished").touch()
+    resolved_root = root.resolve()
+    finished = sorted(root.glob("batch-*/.finished"), reverse=True)
+    with_clips: List[Path] = []
+    empty_runs: List[Path] = []
+    for marker in finished:
+        candidate = marker.parent
+        if _pack_has_audio_clips(candidate):
+            with_clips.append(candidate)
+        else:
+            empty_runs.append(candidate)
+    keep = set(with_clips[:3]) | set(empty_runs[:2]) | {directory}
+    for marker in finished:
+        candidate = marker.parent
+        if candidate in keep or candidate.resolve().parent != resolved_root:
+            continue
+        if candidate.is_symlink() or getattr(candidate.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
+        shutil.rmtree(candidate)
+
+
 def _build_prompt_markdown(
     pack_dir: Path,
     decisions_path: Path,
@@ -396,6 +450,103 @@ def _item_needs_audio_clip(item: AgentPackItem) -> bool:
     return True
 
 
+def _slice_agent_item(item, idx, target_dir, media_path, boost_audio, extract_clip_fn, cached=None):
+    audio_start, audio_end = item.audio_span
+    if audio_end <= audio_start or not _item_needs_audio_clip(item):
+        return False
+    clip_name = _safe_clip_filename(idx, item.item_id)
+    wav_path = target_dir / "clips" / clip_name
+    try:
+        if cached is not None:
+            previous, metrics = cached
+            try:
+                shutil.copy2(previous, wav_path)
+            except OSError:
+                cached = None
+        if cached is None:
+            metrics = extract_clip_fn(
+                str(media_path), audio_start, audio_end, wav_path,
+                pad_ms=AGENT_AUDIO_PADDING_MS, boost_audio=boost_audio,
+            ) or {}
+        if not wav_path.is_file():
+            return False
+        duration = metrics.get("clip_duration_ms")
+        clip_start = max(0, audio_start - AGENT_AUDIO_PADDING_MS)
+        if duration is not None and clip_start + duration + 1 < audio_end:
+            raise ValueError("原声切片在核查时段结束前已到达媒体末尾。")
+        item.audio_clip = f"clips/{clip_name}"
+        item.audio_metrics = metrics
+        return True
+    except Exception as exc:
+        check_cancelled()
+        item.audio_error = str(exc)[:160]
+        wav_path.unlink(missing_ok=True)
+        logger.warning("切分 Agent 音频片段失败 (%s): %s", item.item_id, exc)
+        return False
+
+
+def _recent_cli_clips(directory: Path, signature: list) -> dict:
+    cached = {}
+    scanned_with_clips = 0
+    for marker in sorted(directory.parent.glob("batch-*/.finished"), reverse=True):
+        if scanned_with_clips >= 3:
+            break
+        folder = marker.parent
+        if folder == directory or folder.resolve().parent != directory.parent.resolve():
+            continue
+        if not _pack_has_audio_clips(folder):
+            continue
+        try:
+            manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or manifest.get("audio_cache_signature") != signature:
+            continue
+        rows = manifest.get("items")
+        if not isinstance(rows, list):
+            continue
+        scanned_with_clips += 1
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("audio_clip"), str) or not row["audio_clip"]:
+                continue
+            span = (row.get("audio_start_ms"), row.get("audio_end_ms"))
+            if not all(type(value) is int for value in span) or not isinstance(row.get("audio_metrics"), dict):
+                continue
+            clip = (folder / row["audio_clip"]).resolve()
+            if clip.parent == (folder / "clips").resolve() and clip.suffix == ".wav" and clip.is_file():
+                cached.setdefault(span, (clip, row["audio_metrics"]))
+    return cached
+
+
+def prepare_cli_audio(pack: AgentReviewPackInfo, items: Sequence[AgentPackItem], media_path: str, boost_audio: bool) -> None:
+    """Prepare only the next chunk and publish its clips in the master manifest."""
+    directory = Path(pack.pack_dir)
+    media = Path(media_path).resolve()
+    file_stat = media.stat()
+    signature = [1, os.path.normcase(str(media)), file_stat.st_size, file_stat.st_mtime_ns,
+                 file_stat.st_ino, AGENT_AUDIO_PADDING_MS, boost_audio]
+    manifest = json.loads(pack.manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("audio_cache_signature", signature) != signature:
+        raise RuntimeError("核查期间关联媒体已变化，请重新启动 Agent 裁判。")
+    cached = _recent_cli_clips(directory, signature)
+    item_indices = {item.item_id: i for i, item in enumerate(pack.items, 1)}
+    for item in items:
+        check_cancelled()
+        if not item.audio_clip:
+            _slice_agent_item(item, item_indices[item.item_id], directory, media, boost_audio,
+                              _extract_row_clip, cached.get(item.audio_span))
+    pack.audio_clip_count = sum(bool(item.audio_clip) for item in pack.items)
+    manifest["audio_clips_included"] = pack.audio_clip_count
+    manifest["audio_cache_signature"] = signature
+    manifest["items"] = [item.to_manifest_dict() for item in pack.items]
+    atomic_write_json(pack.manifest_path, manifest, keep_backup=False)
+    pack.prompt_path.write_text(
+        _build_prompt_markdown(directory, pack.decisions_path, target_language=pack.target_language,
+                               batch_id=pack.batch_id, item_count=pack.item_count, audio_clip_count=pack.audio_clip_count),
+        encoding="utf-8",
+    )
+
+
 def build_chunk_subpack(
     master_pack: AgentReviewPackInfo,
     chunk_items: Sequence[AgentPackItem],
@@ -498,6 +649,7 @@ def export_agent_review_pack(
     media_path: Optional[str] = None,
     pack_dir: Optional[Path] = None,
     selected_rows: Sequence[int] = (),
+    selected_item_ids: Optional[Sequence[str]] = None,
     multipass_cache: Optional[Dict[Tuple[int, int, str], MultiPassRowResult]] = None,
     project_generation: int = 0,
     session_id: str = "",
@@ -516,6 +668,7 @@ def export_agent_review_pack(
         model_data,
         all_items,
         selected_rows=selected_rows,
+        selected_item_ids=selected_item_ids,
         multipass_cache=multipass_cache,
         project_generation=project_generation,
         max_items=max_items,
@@ -536,31 +689,8 @@ def export_agent_review_pack(
         if progress:
             pct = 5 + int(55 * idx / max(1, total))
             progress(pct, f"正在打包第 {idx}/{total} 项核查素材…")
-        audio_start, audio_end = item.audio_span
-        if has_media and audio_end > audio_start and _item_needs_audio_clip(item):
-            clip_name = _safe_clip_filename(idx, item.item_id)
-            wav_path = clips_dir / clip_name
-            try:
-                metrics = extract_clip_fn(
-                    str(media_path),
-                    audio_start,
-                    audio_end,
-                    wav_path,
-                    pad_ms=AGENT_AUDIO_PADDING_MS,
-                    boost_audio=boost_audio,
-                )
-                if wav_path.is_file():
-                    clip_duration = (metrics or {}).get("clip_duration_ms")
-                    clip_start = max(0, audio_start - AGENT_AUDIO_PADDING_MS)
-                    if clip_duration is not None and clip_start + clip_duration + 1 < audio_end:
-                        raise ValueError("原声切片在核查时段结束前已到达媒体末尾。")
-                    item.audio_clip = f"clips/{clip_name}"
-                    item.audio_metrics = metrics or {}
-                    clip_count += 1
-            except Exception as exc:
-                item.audio_error = str(exc)[:160]
-                wav_path.unlink(missing_ok=True)
-                logger.warning("切分 Agent 音频片段失败 (%s): %s", item.item_id, exc)
+        if has_media and _slice_agent_item(item, idx, target_dir, media_path, boost_audio, extract_clip_fn):
+            clip_count += 1
 
     manifest_path = target_dir / "manifest.json"
     manifest_payload = {

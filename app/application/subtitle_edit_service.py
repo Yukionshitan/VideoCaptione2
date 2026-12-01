@@ -14,7 +14,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.bk_asr.asr_data import (
+    ASRData,
+    ASRDataSeg,
+    BASIS_STATUS_ALIGNED,
+    compute_basis_text_hash,
+)
 from app.core.bk_asr.gap_review import sync_gap_records
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
@@ -149,8 +154,14 @@ class SubtitleEditService:
         }
         if len(languages) == 1 and None not in languages:
             merged_item["translation_language"] = languages.pop()
-        if first_row.get("source_gap_id"):
-            merged_item["source_gap_id"] = first_row["source_gap_id"]
+        merged_gap_ids: List[str] = []
+        for r in sorted_rows:
+            raw_gid = str(data_list[r].get("source_gap_id") or "")
+            for gid in (part.strip() for part in raw_gid.split(",") if part.strip()):
+                if gid not in merged_gap_ids:
+                    merged_gap_ids.append(gid)
+        if merged_gap_ids:
+            merged_item["source_gap_id"] = ",".join(merged_gap_ids)
 
         selected = set(sorted_rows)
         new_data: Dict[str, dict] = {}
@@ -165,6 +176,7 @@ class SubtitleEditService:
         self.workspace.structural_edit_occurred.emit()
         self.workspace.dirty = True
         self.model.update_all(new_data)
+        self._sync_gap_records_if_present()
         return merged_idx
 
     def update_original(self, row: int, text: str) -> bool:
@@ -200,7 +212,7 @@ class SubtitleEditService:
         if self.workspace.is_processing or self.model is None or self.model.rowCount() == 0:
             return 0
         keys = list(self.model._data.keys())
-        repaired = 0
+        updates = []
         for idx, key in enumerate(keys):
             seg = self.model._data.get(key)
             if not isinstance(seg, dict):
@@ -222,8 +234,10 @@ class SubtitleEditService:
             if next_start is not None and new_end > next_start and next_start > new_start:
                 new_end = next_start
             if new_start != start_ms or new_end != end_ms:
-                if self.update_timing(idx, new_start, new_end):
-                    repaired += 1
+                updates.append((idx, new_start, new_end))
+        repaired = self.model.set_row_timings(updates)
+        if repaired:
+            self.workspace.dirty = True
         return repaired
 
     def apply_retranscribed_rows(
@@ -268,18 +282,36 @@ class SubtitleEditService:
             data_list = list(self.model._data.values())
             first_row = data_list[source_rows[0]]
             new_text = str(merged.get("text") or "").strip()
+            new_translation = str(merged.get("translated_text") or "").strip()
             merged_item = {
                 "start_time": int(merged.get("start_ms", first_row["start_time"])),
                 "end_time": int(merged.get("end_ms", max(data_list[r]["end_time"] for r in source_rows))),
                 "original_subtitle": new_text,
-                "translated_subtitle": "",
+                "translated_subtitle": new_translation,
                 "segment_id": new_segment_id(),
                 "edit_origin": "user_edited",
-                "review_status": "pending",
-                "translation_note": "原文已重听合并替换，请核对或按新原文重译",
+                "review_status": "frozen" if new_translation else "pending",
             }
-            if first_row.get("source_gap_id"):
-                merged_item["source_gap_id"] = first_row["source_gap_id"]
+            if new_translation:
+                merged_item["translation_basis"] = "source"
+                merged_item["basis_text"] = new_text
+                merged_item["basis_text_hash"] = compute_basis_text_hash(new_text)
+                merged_item["basis_status"] = BASIS_STATUS_ALIGNED
+                merged_item["translation_language"] = (
+                    str(merged.get("translation_language") or "").strip()
+                    or self.workspace.effective_target_language()
+                    or "简体中文"
+                )
+            else:
+                merged_item["translation_note"] = "原文已重听合并替换，请核对或按新原文重译"
+            merged_gap_ids: List[str] = []
+            for r in source_rows:
+                raw_gid = str(data_list[r].get("source_gap_id") or "")
+                for gid in (part.strip() for part in raw_gid.split(",") if part.strip()):
+                    if gid not in merged_gap_ids:
+                        merged_gap_ids.append(gid)
+            if merged_gap_ids:
+                merged_item["source_gap_id"] = ",".join(merged_gap_ids)
             selected = set(source_rows)
             new_data = {}
             inserted_index = -1
@@ -318,7 +350,17 @@ class SubtitleEditService:
                 row = self.workspace.row_index_for_segment(str(item["segment_id"]))
             if not (0 <= row < self.model.rowCount()):
                 continue
-            self.model.setData(self.model.index(row, 2), new_text)
+            new_translation = str(item.get("translated_text") or "").strip()
+            if new_translation:
+                self.model.set_row_source_and_translation(
+                    row,
+                    new_text,
+                    new_translation,
+                    target_language=str(item.get("translation_language") or "").strip()
+                    or self.workspace.effective_target_language(),
+                )
+            else:
+                self.model.setData(self.model.index(row, 2), new_text)
             updated_rows.append(row)
         if updated_rows:
             self.workspace.dirty = True

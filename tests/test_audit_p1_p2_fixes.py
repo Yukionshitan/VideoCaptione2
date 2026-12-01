@@ -89,8 +89,11 @@ class AuditP1FixesTests(_IsolatedCase):
             with (
                 patch("app.view.subtitle_interface.SubtitleThread.start"),
                 patch.object(home.subtitle_optimization_interface, "_prepare_audition"),
+                patch.object(ASRData, "from_subtitle_file", wraps=ASRData.from_subtitle_file) as read_subtitle,
             ):
                 home.switch_to_asr_review(str(srt), str(video))
+                self.assertEqual(read_subtitle.call_count, 1)
+            self.assertEqual(home.subtitle_optimization_interface.task.subtitle_data["1"]["end_time"], 3000)
             home.subtitle_optimization_interface.set_processing(False)
 
             disk_text = srt.read_text(encoding="utf-8")
@@ -486,7 +489,7 @@ class AuditP2FixesTests(_IsolatedCase):
             # Both the Shadow disagreement item AND the segment_id-keyed heuristic hallucination item appear
             self.assertEqual(asr_page.queue_table.rowCount(), 2)
 
-            # Click 保留原文 on both -> proceed to real SubtitleInterface.set_task (reloads from disk!)
+            # Apply both decisions, then move the shared project to the translation page.
             self.assertTrue(asr_page.keep_selected_original())
             self.assertTrue(asr_page.keep_selected_original())
             self.assertEqual(asr_page.queue_table.rowCount(), 0)
@@ -497,8 +500,10 @@ class AuditP2FixesTests(_IsolatedCase):
                 asr_page.proceed_translation_btn.click()
             home.subtitle_optimization_interface.set_processing(False)
 
-            # Reloaded workspace MUST retain stable segment_id and BOTH dismissals!
+            # The workspace and the saved project must retain the decisions.
             self.assertEqual(ws.model._data["1"]["segment_id"], sid)
+            state, _ = ProjectTranslationState.load(str(srt), str(video))
+            self.assertEqual(len(state.agent_review_dismissals), 2)
             ws.set_shadow_report(SimpleNamespace(evidence=[ev]))
             self.assertEqual(asr_page.queue_table.rowCount(), 0)
 

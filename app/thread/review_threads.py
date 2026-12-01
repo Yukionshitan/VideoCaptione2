@@ -7,12 +7,18 @@ Extracted from `app/core/subtitle_processor/` so core modules stay decoupled fro
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import pyqtSignal
 
 from app.core.entities import SubtitleConfig
 from app.core.subtitle_processor import agent_reviewer, review_assistant
+from app.core.subtitle_processor.agent_review.packer import (
+    finalize_managed_cli_pack,
+    managed_cli_pack_root,
+    prepare_cli_audio,
+)
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
@@ -71,10 +77,28 @@ class AgentCliReviewThread(CancellableThread):
 
     @cancellable_run
     def run(self):
+        pack_info = None
+        managed_root = None
         try:
+            self.progress.emit(0, "正在检查 Agent CLI…")
+            available, detail = agent_reviewer.probe_agent_cli(self.backend, custom_template=self.custom_template)
+            check_cancelled()
+            if not available:
+                raise RuntimeError(detail)
+
+            export_kwargs = dict(self.export_kwargs)
+            media_path = export_kwargs.get("media_path")
+            slice_audio = export_kwargs.pop("slice_audio", True)
+            boost_audio = bool(export_kwargs.get("boost_audio", False))
+            if export_kwargs.get("pack_dir") is None:
+                managed_root = managed_cli_pack_root(
+                    export_kwargs.get("subtitle_path"), media_path, export_kwargs.get("session_id", ""),
+                )
+                export_kwargs["pack_dir"] = managed_root
             pack_info = agent_reviewer.export_agent_review_pack(
-                **self.export_kwargs,
+                **export_kwargs,
                 cli_run=True,
+                slice_audio=False,
                 progress=lambda pct, msg: self.progress.emit(min(55, pct), msg),
             )
             check_cancelled()
@@ -83,6 +107,11 @@ class AgentCliReviewThread(CancellableThread):
                     (pack_info, agent_reviewer.AgentDecisionBundle(batch_id=pack_info.batch_id))
                 )
                 return
+            prepare_audio = None
+            if slice_audio and media_path and Path(media_path).is_file():
+                def prepare_audio(items):
+                    prepare_cli_audio(pack_info, items, media_path, boost_audio)
+
             bundle = agent_reviewer.run_agent_cli_chunked(
                 self.backend,
                 pack_info,
@@ -90,6 +119,7 @@ class AgentCliReviewThread(CancellableThread):
                 timeout=self.timeout,
                 chunk_size=self.chunk_size,
                 progress=lambda pct, msg: self.progress.emit(pct, msg),
+                prepare_audio=prepare_audio,
             )
             check_cancelled()
             agent_reviewer._publish_agent_cli_result(pack_info, bundle)
@@ -99,6 +129,12 @@ class AgentCliReviewThread(CancellableThread):
             check_cancelled()
             logger.exception("Agent CLI 裁判执行失败 (backend=%s): %s", self.backend, exc)
             self.error.emit(str(exc))
+        finally:
+            if managed_root is not None and pack_info is not None:
+                try:
+                    finalize_managed_cli_pack(managed_root, pack_info)
+                except OSError as exc:
+                    logger.warning("无法清理旧 Agent 核查缓存：%s", exc)
 
 
 class CompareCandidatesThread(CancellableThread):
@@ -148,6 +184,7 @@ class MultiPassRetranscribeThread(CancellableThread):
         include_merged: bool = True,
         include_wide: bool = True,
         auto_chinese_gloss: bool = True,
+        target_language: str = "",
     ):
         super().__init__()
         self.media_path = media_path
@@ -159,6 +196,7 @@ class MultiPassRetranscribeThread(CancellableThread):
         self.include_merged = bool(include_merged)
         self.include_wide = bool(include_wide)
         self.auto_chinese_gloss = bool(auto_chinese_gloss)
+        self.target_language = str(target_language or "")
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -232,7 +270,12 @@ class MultiPassRetranscribeThread(CancellableThread):
                         reqs,
                         subtitle_config=self.subtitle_config,
                         custom_prompt=self.custom_prompt,
+                        target_language=self.target_language,
                         stop_event=self._stop_event,
+                        progress=lambda done, total: self.progress.emit(
+                            88 + int(10 * done / max(1, total)),
+                            f"正在生成中文语境参考 ({done}/{total})…",
+                        ),
                     )
                     for idx, item in enumerate(mp_results):
                         gmap = gloss_by_id.get(str(idx)) or {}

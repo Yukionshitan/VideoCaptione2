@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import threading
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QFont, QKeySequence
+from PyQt5.QtGui import QBrush, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -46,11 +47,19 @@ from app.core.bk_asr.asr_data import ASRDataSeg
 from app.core.bk_asr.row_retranscriber import (
     MultiPassRowResult,
     RowRetranscribeResult,
+    relisten_span_key,
     retranscribe_subtitle_rows,
 )
 from app.core.entities import SubtitleConfig, TranscribeConfig
+from app.core.bk_asr.hallucination_phrases import normalize
 from app.core.subtitle_processor.review_assistant import (
+    PRIORITY_HIGH,
+    PRIORITY_LABELS,
+    PRIORITY_LOW,
+    PRIORITY_MEDIUM,
+    PRIORITY_ORDER,
     gloss_candidates_batch_in_chinese,
+    is_chinese_target_language,
 )
 from app.core.utils.cancellation import check_cancelled
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
@@ -72,20 +81,24 @@ class RowRetranscribeThread(CancellableThread):
         transcribe_config: Optional[TranscribeConfig],
         *,
         boost_audio: bool = False,
+        include_merged: bool = True,
         subtitle_rows: Optional[dict] = None,
         subtitle_config: Optional[SubtitleConfig] = None,
         custom_prompt: str = "",
         auto_chinese_gloss: bool = False,
+        target_language: str = "",
     ):
         super().__init__()
         self.media_path = media_path
         self.rows_payload = list(rows_payload)
         self.transcribe_config = transcribe_config
         self.boost_audio = bool(boost_audio)
+        self.include_merged = bool(include_merged)
         self.subtitle_rows = dict(subtitle_rows or {})
         self.subtitle_config = subtitle_config
         self.custom_prompt = str(custom_prompt or "")
         self.auto_chinese_gloss = bool(auto_chinese_gloss)
+        self.target_language = str(target_language or "")
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -101,6 +114,7 @@ class RowRetranscribeThread(CancellableThread):
                 self.transcribe_config,
                 progress=lambda pct, msg: self.progress.emit(min(85, int(pct * 0.85)) if self.auto_chinese_gloss else pct, msg),
                 boost_audio=self.boost_audio,
+                include_merged=self.include_merged,
             )
             check_cancelled()
             if self.auto_chinese_gloss and results and self.subtitle_config is not None:
@@ -140,7 +154,12 @@ class RowRetranscribeThread(CancellableThread):
                         reqs,
                         subtitle_config=self.subtitle_config,
                         custom_prompt=self.custom_prompt,
+                        target_language=self.target_language,
                         stop_event=self._stop_event,
+                        progress=lambda done, total: self.progress.emit(
+                            90 + int(8 * done / max(1, total)),
+                            f"正在生成中文参考 ({done}/{total})…",
+                        ),
                     )
                     for idx, item in enumerate(results):
                         setattr(item, "chinese_gloss_map", glosses.get(str(idx)) or {})
@@ -167,6 +186,9 @@ class RowRetranscribeDialog(QDialog):
         custom_prompt: str = "",
         multipass_mode: bool = False,
         auto_chinese_gloss: bool = True,
+        target_language: str = "",
+        cached_results: Optional[dict] = None,
+        on_results_ready: Optional[Callable[[list, str], None]] = None,
     ):
         super().__init__(parent)
         self.media_path = media_path
@@ -175,8 +197,15 @@ class RowRetranscribeDialog(QDialog):
         self.subtitle_rows = dict(subtitle_rows or {})
         self.subtitle_config = subtitle_config
         self.custom_prompt = str(custom_prompt or "")
+        cfg_lang = getattr(subtitle_config, "target_language", None) if subtitle_config is not None else None
+        self._target_language = str(target_language or getattr(cfg_lang, "value", cfg_lang) or "简体中文").strip()
         self._default_multipass = bool(multipass_mode)
         self._default_auto_gloss = bool(auto_chinese_gloss and subtitle_config is not None)
+        self._cached_results: dict = dict(cached_results or {})
+        self._on_results_ready = on_results_ready
+        self._pending_cached_entries: list = []
+        self._active_run_mode: str = ""
+        self.restored_from_cache: bool = False
         self.results: List[RowRetranscribeResult] = []
         self._multipass_details: List[Optional[MultiPassRowResult]] = []
         self.retranslate_after_accept = False
@@ -241,6 +270,17 @@ class RowRetranscribeDialog(QDialog):
         self.auto_chinese_checkbox.setToolTip(self.tr("重听完成后一次批量将所有新候选译成中文，方便不懂外语直接勾选"))
         tb.addWidget(self.auto_chinese_checkbox)
 
+        target_is_zh = is_chinese_target_language(self._target_language)
+        self.reuse_gloss_checkbox = CheckBox(self.tr("复用参考译文省 API"), self.toolbar_card)
+        self.reuse_gloss_checkbox.setChecked(target_is_zh)
+        self.reuse_gloss_checkbox.setEnabled(target_is_zh)
+        self.reuse_gloss_checkbox.setToolTip(
+            self.tr("采用时，若选中原文已有中文参考译文，直接填入译文不再重复调用翻译 API；未匹配或手改过的行仍会自动补译")
+            if target_is_zh
+            else self.tr("当前项目目标语言不是中文，采用后将按目标语言调用翻译 API")
+        )
+        tb.addWidget(self.reuse_gloss_checkbox)
+
         self.context_preview = CheckBox(self.tr("试听含前后 1s 语境"), self.toolbar_card)
         self.context_preview.setChecked(True)
         tb.addWidget(self.context_preview)
@@ -251,7 +291,8 @@ class RowRetranscribeDialog(QDialog):
         self.rerun_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.rerun_btn, 12)
         self.rerun_btn.setEnabled(False)
-        self.rerun_btn.clicked.connect(self._start_worker)
+        self.rerun_btn.setToolTip(self.tr("忽略已保存缓存，重新提取原声并运行本地重听模型"))
+        self.rerun_btn.clicked.connect(lambda: self._start_worker(force=True))
         tb.addWidget(self.rerun_btn)
         layout.addWidget(self.toolbar_card)
 
@@ -327,7 +368,9 @@ class RowRetranscribeDialog(QDialog):
         self.stop_listen_btn = TransparentPushButton(FIF.PAUSE, self.tr("停止试听"), self)
         self.cancel_btn = PushButton(self.tr("取消"), self)
         self.apply_only_btn = PushButton(self.tr("仅替换原文"), self)
-        self.apply_and_translate_btn = PrimaryPushButton(FIF.SYNC, self.tr("替换原文并重新翻译"), self)
+        self.apply_and_translate_btn = PrimaryPushButton(FIF.SYNC, self.tr("替换原文并补齐译文"), self)
+        self.reuse_gloss_checkbox.stateChanged.connect(lambda *_: self._update_apply_button_label())
+        self._update_apply_button_label()
         for btn in (
             self.listen_btn,
             self.stop_listen_btn,
@@ -366,43 +409,236 @@ class RowRetranscribeDialog(QDialog):
             f"RowRetranscribeDialog {{ background-color: {rgba_css(DesignTokens.surface_dialog())}; }}"
         )
 
-    def _start_worker(self):
+    def _current_cache_mode(self) -> str:
+        if self.multipass_relisten.isChecked():
+            return "multipass"
+        return "single_boost" if self.boost_relisten.isChecked() else "single"
+
+    @staticmethod
+    def _rebind_cached_entry(
+        entry: MultiPassRowResult | RowRetranscribeResult,
+        *,
+        row_index: int,
+        row_key: str,
+        source_rows: Tuple[int, ...],
+    ) -> MultiPassRowResult | RowRetranscribeResult:
+        payload = {
+            **entry.to_dict(),
+            "row_index": int(row_index),
+            "row_key": str(row_key),
+            "source_rows": [int(r) for r in source_rows],
+        }
+        if isinstance(entry, MultiPassRowResult):
+            return MultiPassRowResult.from_dict(payload)
+        return RowRetranscribeResult.from_dict(payload)
+
+    def _match_cached_payload(
+        self, mode: str
+    ) -> Tuple[list, List[Tuple[int, str, int, int, str]]]:
+        """Partition `rows_payload` into cached entries (rebound to current rows) and uncached rows."""
+        if not self._cached_results:
+            return [], list(self.rows_payload)
+        expected_cls = MultiPassRowResult if mode == "multipass" else RowRetranscribeResult
+        items = sorted(self.rows_payload, key=lambda item: (item[0], item[2]))
+        cached_entries: list = []
+        missing_payload: List[Tuple[int, str, int, int, str]] = []
+
+        for row_index, row_key, start_ms, end_ms, current_text in items:
+            span_key = relisten_span_key(start_ms, end_ms, current_text, is_merged=False)
+            hit = self._cached_results.get(f"{mode}|{span_key}")
+            if isinstance(hit, expected_cls):
+                cached_entries.append(
+                    self._rebind_cached_entry(
+                        hit,
+                        row_index=row_index,
+                        row_key=row_key,
+                        source_rows=(row_index,),
+                    )
+                )
+            else:
+                missing_payload.append((row_index, row_key, start_ms, end_ms, current_text))
+
+        if len(items) >= 2:
+            row_indices = [item[0] for item in items]
+            contiguous = row_indices == list(range(row_indices[0], row_indices[-1] + 1))
+            merged_start = min(item[2] for item in items)
+            merged_end = max(item[3] for item in items)
+            if contiguous and 0 < (merged_end - merged_start) <= 45_000:
+                merged_key = f"{items[0][1]}–{items[-1][1]} (合并整段)"
+                merged_current = " / ".join(dict.fromkeys(item[4].strip() for item in items if item[4].strip()))
+                merged_span = relisten_span_key(merged_start, merged_end, merged_current, is_merged=True)
+                merged_hit = self._cached_results.get(f"{mode}|{merged_span}")
+                if isinstance(merged_hit, expected_cls):
+                    cached_entries.insert(
+                        0,
+                        self._rebind_cached_entry(
+                            merged_hit,
+                            row_index=-1,
+                            row_key=merged_key,
+                            source_rows=tuple(row_indices),
+                        ),
+                    )
+        return cached_entries, missing_payload
+
+    def _persist_results(self, raw_results: list, mode: str) -> None:
+        if not raw_results or not mode:
+            return
+        for entry in raw_results:
+            if not isinstance(entry, (MultiPassRowResult, RowRetranscribeResult)) or not entry.decode_succeeded:
+                continue
+            span_key = relisten_span_key(
+                entry.start_ms,
+                entry.end_ms,
+                entry.current_text,
+                is_merged=bool(entry.is_merged),
+            )
+            self._cached_results[f"{mode}|{span_key}"] = entry
+        if self._on_results_ready is not None:
+            try:
+                self._on_results_ready(list(raw_results), mode)
+            except Exception:
+                pass
+
+    def _render_results(
+        self,
+        raw_results: list,
+        *,
+        from_cache: bool = False,
+        partial_cached_count: int = 0,
+    ) -> None:
+        ordered = sorted(
+            (r for r in raw_results if isinstance(r, (MultiPassRowResult, RowRetranscribeResult))),
+            key=lambda r: (0 if r.is_merged else 1, r.row_index, r.start_ms),
+        )
+        deduped: list = []
+        seen_keys: set[tuple] = set()
+        for entry in ordered:
+            dedup_key = (bool(entry.is_merged), int(entry.row_index), tuple(entry.source_rows))
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            deduped.append(entry)
+
+        normalized: List[RowRetranscribeResult] = []
+        mp_details: List[Optional[MultiPassRowResult]] = []
+        for entry in deduped:
+            if isinstance(entry, MultiPassRowResult):
+                normalized.append(entry.to_row_result())
+                mp_details.append(entry)
+            else:
+                normalized.append(entry)
+                mp_details.append(None)
+
+        self.results = normalized
+        self._multipass_details = mp_details
+        self.restored_from_cache = bool(from_cache)
+        self._populate_table()
+        if self.results:
+            self.table.selectRow(0)
+            self._update_row_actions(0)
+            self.listen_btn.setEnabled(True)
+            self.cancel_btn.setText(self.tr("关闭"))
+            self.cancel_btn.setToolTip(
+                self.tr("关闭弹窗；重听结果已自动保存，稍后可在核查页直接查看或再次打开批量重听")
+            )
+            if from_cache:
+                self.status_label.setText(
+                    self.tr(f"已恢复上次保存的重听结果（共 {len(self.results)} 项）。可直接勾选替换，或点击「重新识别」刷新。")
+                )
+            elif partial_cached_count > 0:
+                self.status_label.setText(
+                    self.tr(
+                        f"重听完成（共 {len(self.results)} 项，其中 {partial_cached_count} 项直接复用已保存结果，新结果已自动保存）。"
+                        "勾选满意的行一键替换，或直接关闭稍后处理。"
+                    )
+                )
+            elif self._on_results_ready is not None:
+                self.status_label.setText(
+                    self.tr(
+                        f"重听完成（共 {len(self.results)} 项，结果已自动保存，关闭弹窗或软件后下次无需重跑）。"
+                        "结合最右侧「中文参考」与试听，勾选满意的行一键替换即可。"
+                    )
+                )
+            else:
+                self.status_label.setText(
+                    self.tr(f"重听完成（共 {len(self.results)} 项）。结合最右侧「中文参考」与试听，勾选满意的行一键替换即可。")
+                )
+        else:
+            self.status_label.setText(self.tr("没有可重听的字幕行"))
+        self._sync_apply_enabled()
+
+    def _start_worker(self, *, force: bool = False):
         self._stop_workers()
         self._compare_cache.clear()
+        self._pending_cached_entries = []
+        self.restored_from_cache = False
         self.compare_chinese_btn.setEnabled(False)
         self.compare_result_label.hide()
         self.audio_player.stop()
+
+        mode = self._current_cache_mode()
+        self._active_run_mode = mode
+        run_payload = list(self.rows_payload)
+        include_merged = True
+
+        if not force and self._cached_results and run_payload:
+            cached_entries, missing_payload = self._match_cached_payload(mode)
+            if cached_entries and not missing_payload:
+                self.busy_bar.stop()
+                self.busy_bar.hide()
+                self.rerun_btn.setEnabled(True)
+                self._render_results(cached_entries, from_cache=True)
+                return
+            if cached_entries and missing_payload:
+                self._pending_cached_entries = cached_entries
+                run_payload = missing_payload
+                include_merged = False
+
         self.busy_bar.show()
         self.busy_bar.start()
         self.rerun_btn.setEnabled(False)
         self.apply_only_btn.setEnabled(False)
         self.apply_and_translate_btn.setEnabled(False)
         self.listen_btn.setEnabled(False)
-        self.status_label.setText(
-            self.tr("正在运行多路重听（标准 + 轻声增强 + 扩窗）并准备中文参考…")
-            if self.multipass_relisten.isChecked()
-            else self.tr("正在提取原声并运行本地重听模型…")
+        self.cancel_btn.setText(self.tr("取消"))
+        self.cancel_btn.setToolTip("")
+        cached_prefix = (
+            f"已命中 {len(self._pending_cached_entries)} 项保存结果，正补充重听其余 {len(run_payload)} 行…"
+            if self._pending_cached_entries
+            else ""
         )
+        if cached_prefix:
+            self.status_label.setText(self.tr(cached_prefix))
+        else:
+            self.status_label.setText(
+                self.tr("正在运行多路重听（标准 + 轻声增强 + 扩窗）并准备中文参考…")
+                if self.multipass_relisten.isChecked()
+                else self.tr("正在提取原声并运行本地重听模型…")
+            )
         if self.multipass_relisten.isChecked():
             self.worker = MultiPassRetranscribeThread(
                 self.media_path,
-                self.rows_payload,
+                run_payload,
                 self.transcribe_config,
                 subtitle_rows=self.subtitle_rows,
                 subtitle_config=self.subtitle_config,
                 custom_prompt=self.custom_prompt,
+                include_merged=include_merged,
                 auto_chinese_gloss=self.auto_chinese_checkbox.isChecked(),
+                target_language=self._target_language,
             )
         else:
             self.worker = RowRetranscribeThread(
                 self.media_path,
-                self.rows_payload,
+                run_payload,
                 self.transcribe_config,
                 boost_audio=self.boost_relisten.isChecked(),
+                include_merged=include_merged,
                 subtitle_rows=self.subtitle_rows,
                 subtitle_config=self.subtitle_config,
                 custom_prompt=self.custom_prompt,
                 auto_chinese_gloss=self.auto_chinese_checkbox.isChecked(),
+                target_language=self._target_language,
             )
         self.worker.progress.connect(self._on_retranscribe_progress)
         self.worker.finished.connect(self._on_finished)
@@ -422,8 +658,16 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.stop()
         self.busy_bar.hide()
         self.rerun_btn.setEnabled(True)
-        self.status_label.setText(self.tr("重听失败：") + message)
-        self._update_row_actions(self.table.currentRow())
+        pending = list(self._pending_cached_entries)
+        self._pending_cached_entries = []
+        if pending:
+            self._render_results(pending, from_cache=True)
+            self.status_label.setText(
+                self.tr(f"其余行重听失败（已恢复 {len(pending)} 项已保存结果）：") + message
+            )
+        else:
+            self.status_label.setText(self.tr("重听失败：") + message)
+            self._update_row_actions(self.table.currentRow())
 
     @pyqtSlot(list)
     def _on_finished(self, results: List[RowRetranscribeResult]):
@@ -433,28 +677,13 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.stop()
         self.busy_bar.hide()
         self.rerun_btn.setEnabled(True)
-        normalized: List[RowRetranscribeResult] = []
-        mp_details: List[Optional[MultiPassRowResult]] = []
-        for entry in results or ():
-            if isinstance(entry, MultiPassRowResult):
-                normalized.append(entry.to_row_result())
-                mp_details.append(entry)
-            else:
-                normalized.append(entry)
-                mp_details.append(None)
-        self.results = normalized
-        self._multipass_details = mp_details
-        self._populate_table()
-        if self.results:
-            self.table.selectRow(0)
-            self._update_row_actions(0)
-            self.listen_btn.setEnabled(True)
-            self.status_label.setText(
-                self.tr(f"重听完成（共 {len(self.results)} 项）。结合最右侧「中文参考」与试听，勾选满意的行一键替换即可。")
-            )
-        else:
-            self.status_label.setText(self.tr("没有可重听的字幕行"))
-        self._sync_apply_enabled()
+        fresh_results = list(results or ())
+        mode = self._active_run_mode or self._current_cache_mode()
+        self._persist_results(fresh_results, mode)
+        pending = list(self._pending_cached_entries)
+        self._pending_cached_entries = []
+        combined = pending + fresh_results
+        self._render_results(combined, from_cache=False, partial_cached_count=len(pending))
 
     @staticmethod
     def _format_span(row_key: str, start_ms: int, end_ms: int) -> str:
@@ -768,9 +997,55 @@ class RowRetranscribeDialog(QDialog):
         self.retranslate_after_accept = True
         self.accept()
 
+    def _update_apply_button_label(self):
+        if self.reuse_gloss_checkbox.isEnabled() and self.reuse_gloss_checkbox.isChecked():
+            self.apply_and_translate_btn.setText(self.tr("替换原文并补齐译文"))
+            self.apply_and_translate_btn.setToolTip(
+                self.tr("优先直接复用已有中文参考译文（省 API），仅对无参考译文或手动改写的行调用翻译 API")
+            )
+        else:
+            self.apply_and_translate_btn.setText(self.tr("替换原文并重新翻译"))
+            self.apply_and_translate_btn.setToolTip(
+                self.tr("替换选中原文，并对所有勾选行重新调用翻译 API")
+            )
+
+    def _gloss_for_text(self, row: int, text: str) -> str:
+        target = (text or "").strip()
+        if not target or not (0 <= row < len(self.results)):
+            return ""
+        target_norm = normalize(target)
+        mp = self._multipass_details[row] if row < len(self._multipass_details) else None
+        if mp is not None and mp.candidates:
+            for cand in mp.candidates:
+                if cand.chinese_gloss and cand.text.strip() == target:
+                    return cand.chinese_gloss.strip()
+            if target_norm:
+                for cand in mp.candidates:
+                    if cand.chinese_gloss and normalize(cand.text) == target_norm:
+                        return cand.chinese_gloss.strip()
+        item = self.results[row]
+        gmap = getattr(item, "chinese_gloss_map", None) or {}
+        if isinstance(gmap, dict) and gmap:
+            direct = gmap.get(target)
+            if isinstance(direct, dict) and str(direct.get("chinese") or "").strip():
+                return str(direct["chinese"]).strip()
+            if target_norm:
+                for cand_txt, entry in gmap.items():
+                    if isinstance(entry, dict) and normalize(cand_txt) == target_norm:
+                        zh = str(entry.get("chinese") or "").strip()
+                        if zh:
+                            return zh
+        return ""
+
     def selected_replacements(self) -> List[dict]:
         """Return adopted row replacement payloads."""
         chosen: List[dict] = []
+        reuse_gloss = (
+            self.retranslate_after_accept
+            and self.reuse_gloss_checkbox.isEnabled()
+            and self.reuse_gloss_checkbox.isChecked()
+            and is_chinese_target_language(self._target_language)
+        )
         for row, item in enumerate(self.results):
             chk = self.table.item(row, 0)
             text_item = self.table.item(row, 5)
@@ -779,16 +1054,20 @@ class RowRetranscribeDialog(QDialog):
             new_text = text_item.text().strip()
             if not new_text:
                 continue
-            chosen.append(
-                {
-                    "is_merged": item.is_merged,
-                    "row_index": item.row_index,
-                    "source_rows": item.source_rows,
-                    "start_ms": item.start_ms,
-                    "end_ms": item.end_ms,
-                    "text": new_text,
-                }
-            )
+            payload = {
+                "is_merged": item.is_merged,
+                "row_index": item.row_index,
+                "source_rows": item.source_rows,
+                "start_ms": item.start_ms,
+                "end_ms": item.end_ms,
+                "text": new_text,
+            }
+            if reuse_gloss:
+                gloss = self._gloss_for_text(row, new_text)
+                if gloss:
+                    payload["translated_text"] = gloss
+                    payload["translation_language"] = self._target_language
+            chosen.append(payload)
         return chosen
 
     def _stop_workers(self):
@@ -828,3 +1107,611 @@ class RowRetranscribeDialog(QDialog):
         self._stop_workers()
         self.audio_player.cleanup()
         super().closeEvent(event)
+
+
+RELISTEN_BUCKET_TRANSLATION = "translation"
+RELISTEN_BUCKET_ASR = "asr"
+RELISTEN_BUCKET_OTHER = "other"
+
+RELISTEN_BUCKET_ORDER = (
+    RELISTEN_BUCKET_TRANSLATION,
+    RELISTEN_BUCKET_ASR,
+    RELISTEN_BUCKET_OTHER,
+)
+
+RELISTEN_BUCKET_LABELS = {
+    RELISTEN_BUCKET_TRANSLATION: "译文与校正",
+    RELISTEN_BUCKET_ASR: "ASR 异常",
+    RELISTEN_BUCKET_OTHER: "其他核查项",
+}
+
+_SCOPE_PRIORITY_TONES = {
+    PRIORITY_HIGH: "danger",
+    PRIORITY_MEDIUM: "warning",
+    PRIORITY_LOW: "neutral",
+}
+
+
+def _fmt_ms_compact(ms: int) -> str:
+    ms = max(0, int(ms))
+    total_s = ms // 1000
+    m, s = divmod(total_s, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+@dataclass
+class RelistenCandidateRow:
+    """One deduplicated subtitle row candidate available for batch re-listening."""
+
+    row_index: int
+    row_key: str
+    start_ms: int
+    end_ms: int
+    original_text: str
+    translated_text: str = ""
+    is_ignored: bool = False
+    is_cached: bool = False
+    category_priorities: Dict[str, str] = field(default_factory=dict)
+    category_details: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    is_preselected: bool = False
+
+    def effective_priority(self, buckets: Optional[Set[str]] = None) -> Optional[str]:
+        if buckets is None:
+            prios = list(self.category_priorities.values())
+        else:
+            prios = [
+                self.category_priorities[b]
+                for b in buckets
+                if b in self.category_priorities
+            ]
+        if not prios:
+            return None
+        return min(prios, key=lambda p: PRIORITY_ORDER.get(p, 99))
+
+    def display_category_label(self, buckets: Optional[Set[str]] = None) -> str:
+        active = (
+            [b for b in RELISTEN_BUCKET_ORDER if b in self.category_priorities]
+            if buckets is None
+            else [b for b in RELISTEN_BUCKET_ORDER if b in buckets and b in self.category_priorities]
+        )
+        if not active:
+            return "手动选中" if self.is_preselected else "字幕行"
+        return " / ".join(RELISTEN_BUCKET_LABELS.get(b, b) for b in active)
+
+    def display_summary(self, buckets: Optional[Set[str]] = None) -> str:
+        active = (
+            [b for b in RELISTEN_BUCKET_ORDER if b in self.category_priorities]
+            if buckets is None
+            else [b for b in RELISTEN_BUCKET_ORDER if b in buckets and b in self.category_priorities]
+        )
+        if active:
+            best_bucket = min(
+                active,
+                key=lambda b: PRIORITY_ORDER.get(self.category_priorities.get(b, PRIORITY_LOW), 99),
+            )
+            title, summary = self.category_details.get(best_bucket, ("", ""))
+            if summary:
+                return f"{title} ｜ {summary}" if title and title not in summary else summary
+            if title:
+                return title
+        return self.translated_text or self.original_text or "（无文本）"
+
+
+class BatchRelistenScopeDialog(QDialog):
+    """Interactive scope & row picker launched before running batch local re-listening."""
+
+    def __init__(
+        self,
+        candidates: Sequence[RelistenCandidateRow],
+        parent=None,
+        *,
+        initial_filter: str = "all",
+        initial_high_only: bool = False,
+        has_preselected: bool = False,
+        has_gap_only_tab: bool = False,
+    ):
+        super().__init__(parent)
+        self._all_candidates: List[RelistenCandidateRow] = list(candidates)
+        self._initial_filter = str(initial_filter or "all")
+        self._initial_high_only = bool(initial_high_only)
+        self._has_preselected = bool(
+            has_preselected and any(c.is_preselected for c in self._all_candidates)
+        )
+        self._has_gap_only_tab = bool(has_gap_only_tab)
+        self._has_other_bucket = any(
+            RELISTEN_BUCKET_OTHER in c.category_priorities for c in self._all_candidates
+        )
+        self._visible_rows: List[RelistenCandidateRow] = []
+        self._manually_unchecked: Set[int] = set()
+        self._manually_checked: Set[int] = set()
+        self._populating = False
+
+        self.setWindowTitle(self.tr("选择批量重听范围"))
+        self.resize(880, 560)
+        self.setMinimumSize(700, 440)
+        self._init_ui()
+        apply_page_font(self)
+        self._apply_initial_filters()
+        self._apply_theme_style()
+        _connect_theme_listener(self, self._apply_theme_style)
+        self._refresh_table()
+
+    def _init_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(10)
+
+        self.title_label = BodyLabel(self.tr("选择要批量重听的字幕行"), self)
+        setFont(self.title_label, 16, QFont.DemiBold)
+        hint_text = (
+            self.tr("漏句候选请使用顶部「漏句复查」；下方可按分类与优先级自由组合筛选已有字幕行并逐行勾选。")
+            if self._has_gap_only_tab
+            else self.tr("可按来源分类与优先级别自由组合（例如「译文与校正」+「高优先」），也可在下方逐行勾选或取消。")
+        )
+        self.subtitle_label = CaptionLabel(hint_text, self)
+        self.subtitle_label.setWordWrap(True)
+        layout.addWidget(self.title_label)
+        layout.addWidget(self.subtitle_label)
+
+        # Scope filter card
+        self.filter_card = SurfaceCard(self, subtle=True, radius=RADIUS_MD)
+        fc_layout = QVBoxLayout(self.filter_card)
+        fc_layout.setContentsMargins(14, 10, 14, 10)
+        fc_layout.setSpacing(8)
+
+        # Optional preselected-only row (shown when user multi-selected rows before opening)
+        self.preselected_only_cb: Optional[CheckBox] = None
+        if self._has_preselected:
+            pre_cnt = sum(1 for c in self._all_candidates if c.is_preselected)
+            pre_row = QHBoxLayout()
+            pre_row.setContentsMargins(0, 0, 0, 0)
+            pre_row.setSpacing(10)
+            self.preselected_only_cb = CheckBox(
+                self.tr(f"仅显示刚选中的 {pre_cnt} 行"), self.filter_card
+            )
+            self.preselected_only_cb.setChecked(True)
+            self.preselected_only_cb.stateChanged.connect(self._on_scope_filter_changed)
+            pre_hint = CaptionLabel(
+                self.tr("（取消勾选可改按下方分类与优先级自由选择）"), self.filter_card
+            )
+            pre_row.addWidget(self.preselected_only_cb)
+            pre_row.addWidget(pre_hint)
+            pre_row.addStretch(1)
+            fc_layout.addLayout(pre_row)
+
+        # Category checkboxes row
+        cat_row = QHBoxLayout()
+        cat_row.setContentsMargins(0, 0, 0, 0)
+        cat_row.setSpacing(14)
+        cat_caption = CaptionLabel(self.tr("来源分类："), self.filter_card)
+        cat_caption.setFixedWidth(68)
+        cat_row.addWidget(cat_caption)
+
+        self.cat_translation_cb = CheckBox(self.tr("译文与校正"), self.filter_card)
+        self.cat_asr_cb = CheckBox(self.tr("ASR 异常"), self.filter_card)
+        self.cat_other_cb = CheckBox(self.tr("其他核查项"), self.filter_card)
+        self._category_checkboxes: Dict[str, CheckBox] = {
+            RELISTEN_BUCKET_TRANSLATION: self.cat_translation_cb,
+            RELISTEN_BUCKET_ASR: self.cat_asr_cb,
+            RELISTEN_BUCKET_OTHER: self.cat_other_cb,
+        }
+        for bucket, cb in self._category_checkboxes.items():
+            cb.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+            cb.stateChanged.connect(self._on_scope_filter_changed)
+            if bucket == RELISTEN_BUCKET_OTHER and not self._has_other_bucket:
+                cb.hide()
+            else:
+                cat_row.addWidget(cb)
+        cat_row.addStretch(1)
+        fc_layout.addLayout(cat_row)
+
+        # Priority checkboxes row
+        prio_row = QHBoxLayout()
+        prio_row.setContentsMargins(0, 0, 0, 0)
+        prio_row.setSpacing(14)
+        prio_caption = CaptionLabel(self.tr("优先级别："), self.filter_card)
+        prio_caption.setFixedWidth(68)
+        prio_row.addWidget(prio_caption)
+
+        self.prio_high_cb = CheckBox(self.tr("高优先"), self.filter_card)
+        self.prio_medium_cb = CheckBox(self.tr("中优先"), self.filter_card)
+        self.prio_low_cb = CheckBox(self.tr("低风险"), self.filter_card)
+        self._priority_checkboxes: Dict[str, CheckBox] = {
+            PRIORITY_HIGH: self.prio_high_cb,
+            PRIORITY_MEDIUM: self.prio_medium_cb,
+            PRIORITY_LOW: self.prio_low_cb,
+        }
+        for cb in self._priority_checkboxes.values():
+            cb.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+            cb.stateChanged.connect(self._on_scope_filter_changed)
+            prio_row.addWidget(cb)
+        prio_row.addStretch(1)
+        fc_layout.addLayout(prio_row)
+
+        # Options + quick select buttons row
+        opt_row = QHBoxLayout()
+        opt_row.setContentsMargins(0, 0, 0, 0)
+        opt_row.setSpacing(12)
+        self.exclude_ignored_cb = CheckBox(self.tr("排除已标为免译/拟声"), self.filter_card)
+        self.exclude_ignored_cb.setChecked(True)
+        self.exclude_ignored_cb.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.exclude_ignored_cb.stateChanged.connect(self._on_scope_filter_changed)
+
+        self.skip_cached_cb = CheckBox(self.tr("仅选未缓存行"), self.filter_card)
+        self.skip_cached_cb.setChecked(False)
+        self.skip_cached_cb.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.skip_cached_cb.setToolTip(
+            self.tr("自动取消勾选已有重听缓存的行，只勾选尚未重听的行")
+        )
+        self.skip_cached_cb.stateChanged.connect(self._on_skip_cached_changed)
+
+        self.select_all_btn = TransparentPushButton(self.tr("全选当前列表"), self.filter_card)
+        self.clear_all_btn = TransparentPushButton(self.tr("取消全选"), self.filter_card)
+        for btn in (self.select_all_btn, self.clear_all_btn):
+            btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+            setFont(btn, 12)
+        self.select_all_btn.clicked.connect(self._select_all_visible)
+        self.clear_all_btn.clicked.connect(self._clear_all_visible)
+
+        opt_row.addWidget(self.exclude_ignored_cb)
+        opt_row.addWidget(self.skip_cached_cb)
+        opt_row.addStretch(1)
+        opt_row.addWidget(self.select_all_btn)
+        opt_row.addWidget(self.clear_all_btn)
+        fc_layout.addLayout(opt_row)
+
+        layout.addWidget(self.filter_card)
+
+        # Preview table with per-row checkboxes
+        self.table = TableWidget(self)
+        self.table.setColumnCount(6)
+        self.table.setHorizontalHeaderLabels([
+            self.tr("选"),
+            self.tr("级别"),
+            self.tr("分类"),
+            self.tr("行 / 时间"),
+            self.tr("核查摘要 / 文本"),
+            self.tr("重听状态"),
+        ])
+        apply_table_polish(self.table, radius=RADIUS_MD)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(True)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(42)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(1, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(2, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(3, QHeaderView.Fixed)
+        hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(5, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 44)
+        self.table.setColumnWidth(1, 72)
+        self.table.setColumnWidth(2, 108)
+        self.table.setColumnWidth(3, 132)
+        self.table.setColumnWidth(5, 84)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.cellDoubleClicked.connect(self._toggle_visual_row)
+        layout.addWidget(self.table, 1)
+
+        # Bottom summary & action buttons (strictly 1 PrimaryPushButton)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        self.summary_label = CaptionLabel("", self)
+        self.summary_label.setWordWrap(True)
+        self.cancel_btn = PushButton(self.tr("取消"), self)
+        self.start_btn = PrimaryPushButton(FIF.MICROPHONE, self.tr("开始批量重听"), self)
+        self.cancel_btn.setFixedHeight(CONTROL_HEIGHT)
+        self.start_btn.setFixedHeight(CONTROL_HEIGHT)
+        self.start_btn.setDefault(True)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.start_btn.clicked.connect(self.accept)
+        bottom.addWidget(self.summary_label, 1)
+        bottom.addWidget(self.cancel_btn)
+        bottom.addWidget(self.start_btn)
+        layout.addLayout(bottom)
+
+        self._space_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self.table)
+        self._space_shortcut.setContext(Qt.WidgetShortcut)
+        self._space_shortcut.activated.connect(self._toggle_current_row)
+
+    def _apply_theme_style(self) -> None:
+        self.setStyleSheet(
+            f"BatchRelistenScopeDialog {{ background-color: {rgba_css(DesignTokens.surface_dialog())}; }}"
+        )
+        muted = rgba_css(DesignTokens.text_muted())
+        self.subtitle_label.setStyleSheet(f"color: {muted};")
+        self.summary_label.setStyleSheet(f"color: {muted};")
+        if self._visible_rows:
+            self._restyle_table_badges()
+
+    def _active_category_buckets(self) -> Set[str]:
+        return {
+            bucket
+            for bucket, cb in self._category_checkboxes.items()
+            if cb.isChecked() and (bucket != RELISTEN_BUCKET_OTHER or self._has_other_bucket)
+        }
+
+    def _active_priorities(self) -> Set[str]:
+        return {prio for prio, cb in self._priority_checkboxes.items() if cb.isChecked()}
+
+    def _is_preselected_only(self) -> bool:
+        return bool(self.preselected_only_cb is not None and self.preselected_only_cb.isChecked())
+
+    def _base_pool(self) -> List[RelistenCandidateRow]:
+        exclude_ign = self.exclude_ignored_cb.isChecked()
+        return [
+            c
+            for c in self._all_candidates
+            if not (exclude_ign and c.is_ignored)
+        ]
+
+    def _apply_initial_filters(self) -> None:
+        if self._has_preselected and all(
+            c.is_ignored for c in self._all_candidates if c.is_preselected
+        ):
+            self.exclude_ignored_cb.blockSignals(True)
+            self.exclude_ignored_cb.setChecked(False)
+            self.exclude_ignored_cb.blockSignals(False)
+        pool = self._base_pool()
+        avail_buckets = {
+            b for b in RELISTEN_BUCKET_ORDER
+            if any(b in c.category_priorities for c in pool)
+        }
+        if self._initial_filter == "translation" and RELISTEN_BUCKET_TRANSLATION in avail_buckets:
+            checked_buckets = {RELISTEN_BUCKET_TRANSLATION}
+        elif self._initial_filter == "asr" and RELISTEN_BUCKET_ASR in avail_buckets:
+            checked_buckets = {RELISTEN_BUCKET_ASR}
+        else:
+            checked_buckets = set(avail_buckets) or {RELISTEN_BUCKET_TRANSLATION, RELISTEN_BUCKET_ASR}
+
+        for bucket, cb in self._category_checkboxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(bucket in checked_buckets)
+            cb.blockSignals(False)
+
+        # Compute priority counts within initially checked buckets
+        prio_counts = {PRIORITY_HIGH: 0, PRIORITY_MEDIUM: 0, PRIORITY_LOW: 0}
+        for c in pool:
+            eff = c.effective_priority(checked_buckets)
+            if eff in prio_counts:
+                prio_counts[eff] += 1
+
+        if self._initial_high_only or self._initial_filter == "high":
+            checked_prios = {PRIORITY_HIGH}
+        elif prio_counts[PRIORITY_HIGH] > 0:
+            checked_prios = {PRIORITY_HIGH}
+        elif prio_counts[PRIORITY_MEDIUM] > 0:
+            checked_prios = {PRIORITY_MEDIUM}
+        elif prio_counts[PRIORITY_LOW] > 0:
+            checked_prios = {PRIORITY_LOW}
+        else:
+            checked_prios = {PRIORITY_HIGH, PRIORITY_MEDIUM}
+
+        for prio, cb in self._priority_checkboxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(prio in checked_prios)
+            cb.blockSignals(False)
+
+    def _is_row_checked(self, row: RelistenCandidateRow) -> bool:
+        if row.row_index in self._manually_unchecked:
+            return False
+        if row.row_index in self._manually_checked:
+            return True
+        if self.skip_cached_cb.isChecked() and row.is_cached:
+            return False
+        return True
+
+    def _on_scope_filter_changed(self, *_args) -> None:
+        self._refresh_table()
+
+    def _on_skip_cached_changed(self, *_args) -> None:
+        # Clear manual overrides on cached rows so toggling "仅选未缓存行" takes immediate effect
+        for c in self._all_candidates:
+            if c.is_cached:
+                self._manually_checked.discard(c.row_index)
+                self._manually_unchecked.discard(c.row_index)
+        self._refresh_table()
+
+    def _refresh_table(self) -> None:
+        preselected_only = self._is_preselected_only()
+        for cb in self._category_checkboxes.values():
+            cb.setEnabled(not preselected_only)
+        for cb in self._priority_checkboxes.values():
+            cb.setEnabled(not preselected_only)
+
+        pool = self._base_pool()
+        # Update category counts
+        for bucket, cb in self._category_checkboxes.items():
+            cnt = sum(1 for c in pool if bucket in c.category_priorities)
+            cb.setText(f"{RELISTEN_BUCKET_LABELS[bucket]} ({cnt})")
+
+        # Update priority counts within currently checked categories
+        active_buckets = self._active_category_buckets()
+        prio_counts = {PRIORITY_HIGH: 0, PRIORITY_MEDIUM: 0, PRIORITY_LOW: 0}
+        for c in pool:
+            eff = c.effective_priority(active_buckets)
+            if eff in prio_counts:
+                prio_counts[eff] += 1
+        for prio, cb in self._priority_checkboxes.items():
+            cb.setText(f"{PRIORITY_LABELS[prio]} ({prio_counts[prio]})")
+
+        # Filter visible rows
+        active_prios = self._active_priorities()
+        matched: List[Tuple[int, int, int, RelistenCandidateRow, Optional[str]]] = []
+        for c in pool:
+            if preselected_only:
+                if not c.is_preselected:
+                    continue
+                eff = c.effective_priority(None)
+                matched.append((PRIORITY_ORDER.get(eff, 3), c.start_ms, c.row_index, c, eff))
+            else:
+                eff = c.effective_priority(active_buckets)
+                if eff is None or eff not in active_prios:
+                    continue
+                matched.append((PRIORITY_ORDER.get(eff, 3), c.start_ms, c.row_index, c, eff))
+
+        matched.sort(key=lambda item: (item[0], item[1], item[2]))
+        self._visible_rows = [item[3] for item in matched]
+        display_buckets = None if preselected_only else active_buckets
+
+        self._populating = True
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(self._visible_rows))
+            m_font = mono_font(11)
+            for r, (_ord, _st, _ri, cand, eff_prio) in enumerate(matched):
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                chk_item.setCheckState(Qt.Checked if self._is_row_checked(cand) else Qt.Unchecked)
+                self.table.setItem(r, 0, chk_item)
+
+                prio_text = PRIORITY_LABELS.get(eff_prio, "手动") if eff_prio else "手动"
+                prio_item = QTableWidgetItem(prio_text)
+                prio_item.setTextAlignment(Qt.AlignCenter)
+                self._style_priority_cell(prio_item, eff_prio)
+                self.table.setItem(r, 1, prio_item)
+
+                cat_item = QTableWidgetItem(cand.display_category_label(display_buckets))
+                cat_item.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(r, 2, cat_item)
+
+                span_item = QTableWidgetItem(f"第 {cand.row_key} 行 · {_fmt_ms_compact(cand.start_ms)}")
+                span_item.setFont(m_font)
+                span_item.setTextAlignment(Qt.AlignCenter)
+                self.table.setItem(r, 3, span_item)
+
+                summary = cand.display_summary(display_buckets)
+                sum_item = QTableWidgetItem(summary)
+                sum_item.setToolTip(summary)
+                self.table.setItem(r, 4, sum_item)
+
+                cache_item = QTableWidgetItem(self.tr("已有缓存") if cand.is_cached else self.tr("待重听"))
+                cache_item.setTextAlignment(Qt.AlignCenter)
+                self._style_cache_cell(cache_item, cand.is_cached)
+                self.table.setItem(r, 5, cache_item)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self._populating = False
+
+        self._update_summary_and_buttons()
+
+    @staticmethod
+    def _style_priority_cell(item: QTableWidgetItem, priority: Optional[str]) -> None:
+        tone = _SCOPE_PRIORITY_TONES.get(priority, "neutral") if priority else "neutral"
+        palette = DesignTokens.semantic(tone)
+        item.setForeground(QBrush(palette["text"]))
+        item.setBackground(QBrush(palette["bg"]))
+
+    @staticmethod
+    def _style_cache_cell(item: QTableWidgetItem, is_cached: bool) -> None:
+        if is_cached:
+            palette = DesignTokens.semantic("success")
+            item.setForeground(QBrush(palette["text"]))
+        else:
+            item.setForeground(QBrush(DesignTokens.text_muted()))
+
+    def _restyle_table_badges(self) -> None:
+        display_buckets = None if self._is_preselected_only() else self._active_category_buckets()
+        for r, cand in enumerate(self._visible_rows):
+            prio_item = self.table.item(r, 1)
+            if prio_item is not None:
+                self._style_priority_cell(prio_item, cand.effective_priority(display_buckets))
+            cache_item = self.table.item(r, 5)
+            if cache_item is not None:
+                self._style_cache_cell(cache_item, cand.is_cached)
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._populating or item.column() != 0:
+            return
+        r = item.row()
+        if not (0 <= r < len(self._visible_rows)):
+            return
+        row_idx = self._visible_rows[r].row_index
+        if item.checkState() == Qt.Checked:
+            self._manually_unchecked.discard(row_idx)
+            self._manually_checked.add(row_idx)
+        else:
+            self._manually_checked.discard(row_idx)
+            self._manually_unchecked.add(row_idx)
+        self._update_summary_and_buttons()
+
+    def _toggle_visual_row(self, row: int, column: int = 0) -> None:
+        if column == 0 or not (0 <= row < len(self._visible_rows)):
+            return
+        chk = self.table.item(row, 0)
+        if chk is not None:
+            chk.setCheckState(Qt.Unchecked if chk.checkState() == Qt.Checked else Qt.Checked)
+
+    def _toggle_current_row(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._visible_rows):
+            chk = self.table.item(row, 0)
+            if chk is not None:
+                chk.setCheckState(Qt.Unchecked if chk.checkState() == Qt.Checked else Qt.Checked)
+
+    def _select_all_visible(self) -> None:
+        for cand in self._visible_rows:
+            self._manually_unchecked.discard(cand.row_index)
+            self._manually_checked.add(cand.row_index)
+        self._sync_visible_check_states()
+
+    def _clear_all_visible(self) -> None:
+        for cand in self._visible_rows:
+            self._manually_checked.discard(cand.row_index)
+            self._manually_unchecked.add(cand.row_index)
+        self._sync_visible_check_states()
+
+    def _sync_visible_check_states(self) -> None:
+        self._populating = True
+        try:
+            for r, cand in enumerate(self._visible_rows):
+                chk = self.table.item(r, 0)
+                if chk is not None:
+                    chk.setCheckState(Qt.Checked if self._is_row_checked(cand) else Qt.Unchecked)
+        finally:
+            self._populating = False
+        self._update_summary_and_buttons()
+
+    def _update_summary_and_buttons(self) -> None:
+        chosen = [c for c in self._visible_rows if self._is_row_checked(c)]
+        total_vis = len(self._visible_rows)
+        n_chosen = len(chosen)
+        n_cached = sum(1 for c in chosen if c.is_cached)
+        n_fresh = n_chosen - n_cached
+
+        self.select_all_btn.setEnabled(total_vis > 0 and n_chosen < total_vis)
+        self.clear_all_btn.setEnabled(n_chosen > 0)
+        self.start_btn.setEnabled(n_chosen > 0)
+        self.start_btn.setText(
+            self.tr(f"开始批量重听 ({n_chosen} 行)") if n_chosen > 0 else self.tr("开始批量重听")
+        )
+
+        if total_vis == 0:
+            self.summary_label.setText(self.tr("当前筛选条件下没有可重听的字幕行，请勾选上方分类或优先级"))
+        elif n_chosen == 0:
+            self.summary_label.setText(self.tr(f"当前列表共 {total_vis} 行，请至少勾选 1 行开始批量重听"))
+        elif n_fresh == 0:
+            self.summary_label.setText(
+                self.tr(f"已选 {n_chosen} / {total_vis} 行（全部命中已保存缓存，将秒开查看结果）")
+            )
+        elif n_cached > 0:
+            extra = " · 数量较多，结果会自动保存，随时可取消" if n_fresh > 30 else ""
+            self.summary_label.setText(
+                self.tr(f"已选 {n_chosen} / {total_vis} 行（需新重听 {n_fresh} 行 · 复用已保存缓存 {n_cached} 行{extra}）")
+            )
+        else:
+            extra = " · 数量较多，结果会自动保存，随时可取消" if n_fresh > 30 else ""
+            self.summary_label.setText(
+                self.tr(f"已选 {n_chosen} / {total_vis} 行（将全部多路重听并自动保存结果{extra}）")
+            )
+
+    def selected_rows(self) -> List[int]:
+        """Return sorted subtitle row indices currently visible and checked."""
+        return sorted(c.row_index for c in self._visible_rows if self._is_row_checked(c))

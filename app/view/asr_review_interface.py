@@ -185,7 +185,6 @@ class ASRReviewInterface(QWidget):
         self._items: List[ReviewQueueItem] = []
         self._selected_item: Optional[ReviewQueueItem] = None
         self._auto_fixed_count: int = 0
-        self._dismissals_dirty: bool = False
         self._queue_refresh_pending: bool = False
         self._pending_translation: Optional[Tuple[str, str]] = None
         self._compare_worker: Optional[CompareCandidatesThread] = None
@@ -313,8 +312,10 @@ class ASRReviewInterface(QWidget):
         self.queue_table.setColumnCount(3)
         self.queue_table.setHorizontalHeaderLabels([self.tr("风险"), self.tr("时间段"), self.tr("核查项")])
         self.queue_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.queue_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.queue_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.queue_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.queue_table.customContextMenuRequested.connect(self._show_queue_context_menu)
         self.queue_table.verticalHeader().setVisible(False)
         header = self.queue_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -477,6 +478,7 @@ class ASRReviewInterface(QWidget):
         self.keep_original_btn.clicked.connect(self.keep_selected_original)
         self.adopt_candidate_btn.clicked.connect(self.adopt_selected_candidate)
         self.queue_table.currentCellChanged.connect(self._on_queue_row_changed)
+        self.queue_table.itemSelectionChanged.connect(self._on_queue_selection_changed)
 
         self.workspace.project_loaded.connect(self._on_project_loaded)
         self.workspace.processing_changed.connect(self._on_processing_changed)
@@ -493,7 +495,6 @@ class ASRReviewInterface(QWidget):
         self._cancel_compare_worker()
         self._pending_translation = None
         self._auto_fixed_count = 0
-        self._dismissals_dirty = False
         self._queue_refresh_pending = False
         self._refresh_queue()
 
@@ -581,14 +582,14 @@ class ASRReviewInterface(QWidget):
 
         self._pending_translation = None
         self._auto_fixed_count = 0
-        self._dismissals_dirty = False
 
+        err_parent = self if self.isVisible() else (self.parentWidget() or self)
         if not file_path or not Path(file_path).is_file():
             InfoBar.error(
                 self.tr("加载字幕失败"),
                 self.tr("找不到转录生成的字幕文件，已中止进入下一步"),
                 duration=5000,
-                parent=self,
+                parent=err_parent,
             )
             return active_mode
 
@@ -596,6 +597,7 @@ class ASRReviewInterface(QWidget):
             self.project_service.load_subtitle_project(
                 file_path,
                 video_path=video_path or None,
+                restore_reviewed=False,
             )
         except Exception as exc:
             self._pending_translation = None
@@ -603,7 +605,7 @@ class ASRReviewInterface(QWidget):
                 self.tr("加载字幕失败"),
                 str(exc),
                 duration=5000,
-                parent=self,
+                parent=err_parent,
             )
             return active_mode
 
@@ -617,15 +619,16 @@ class ASRReviewInterface(QWidget):
             repaired = self.edit_service.auto_fix_timing_anomalies()
             if repaired:
                 self._auto_fixed_count += repaired
+                self.auto_fixed_tile.set_value(self._auto_fixed_count)
                 try:
                     self.project_service.save_project_subtitle(
                         self.workspace.subtitle_path,
                         freeze_all=False,
                         is_main_output=False,
                         layout=self.workspace.source_subtitle_layout,
+                        require_unchanged_source=True,
                     )
                 except Exception as exc:
-                    self._refresh_queue()
                     InfoBar.error(
                         self.tr("保存时间轴修复失败"),
                         str(exc),
@@ -633,8 +636,7 @@ class ASRReviewInterface(QWidget):
                         parent=self,
                     )
                     return active_mode
-
-        self._refresh_queue()
+                self.workspace.dirty = False
 
         if active_mode in ("fast", "smart"):
             self.proceed_to_translation.emit(str(file_path), str(video_path or ""))
@@ -650,6 +652,39 @@ class ASRReviewInterface(QWidget):
 
     def stop_audition(self) -> None:
         self.audition_controller.stop()
+
+    def save_source_subtitle(self, *, error_parent=None) -> bool:
+        """Persist raw source/timing edits back to the loaded source subtitle file."""
+        sub_path = self.workspace.subtitle_path or ""
+        if (self.is_processing or not self.workspace.editing_source_subtitle
+                or not sub_path or not Path(sub_path).is_file()):
+            return False
+        try:
+            self.project_service.save_project_subtitle(
+                sub_path,
+                freeze_all=False,
+                is_main_output=False,
+                layout=self.workspace.source_subtitle_layout,
+                require_unchanged_source=True,
+            )
+            self.workspace.dirty = False
+            return True
+        except Exception as error:
+            InfoBar.error(
+                self.tr("保存原文修改失败"),
+                str(error),
+                duration=5000,
+                parent=error_parent or self,
+            )
+            return False
+
+    def save_review_dismissals(self, *, error_parent=None) -> bool:
+        try:
+            self.project_service.save_review_state_only()
+            return True
+        except Exception as error:
+            InfoBar.error(self.tr("保存核查状态失败"), str(error), duration=5000, parent=error_parent or self)
+            return False
 
     def _emit_proceed_to_translation(self) -> None:
         if self.is_processing:
@@ -673,34 +708,11 @@ class ASRReviewInterface(QWidget):
             )
             return
 
-        if self.workspace.dirty and Path(sub_path).is_file():
-            try:
-                self.project_service.save_project_subtitle(
-                    sub_path,
-                    freeze_all=False,
-                    is_main_output=False,
-                    layout=self.workspace.source_subtitle_layout,
-                )
-                self._dismissals_dirty = False
-            except Exception as error:
-                InfoBar.error(
-                    self.tr("保存原文修改失败"),
-                    str(error),
-                    duration=5000,
-                    parent=self,
-                )
+        if self.workspace.dirty and self.workspace.editing_source_subtitle and Path(sub_path).is_file():
+            if not self.save_source_subtitle():
                 return
-        elif self._dismissals_dirty and Path(sub_path).is_file():
-            try:
-                self.project_service.save_review_state_only(sub_path)
-                self._dismissals_dirty = False
-            except Exception as error:
-                InfoBar.error(
-                    self.tr("保存核查状态失败"),
-                    str(error),
-                    duration=5000,
-                    parent=self,
-                )
+        elif self.workspace.review_metadata_dirty and Path(sub_path).is_file():
+            if not self.save_review_dismissals():
                 return
 
         self.proceed_to_translation.emit(str(sub_path), str(vid_path or ""))
@@ -856,7 +868,7 @@ class ASRReviewInterface(QWidget):
         repaired = self.edit_service.auto_fix_timing_anomalies()
         if repaired:
             self._auto_fixed_count += repaired
-            self._refresh_queue()
+            self.auto_fixed_tile.set_value(self._auto_fixed_count)
             InfoBar.success(
                 self.tr("时间轴自动修复完成"),
                 self.tr(f"已修复 {repaired} 处时间轴重叠或边界异常"),
@@ -986,55 +998,117 @@ class ASRReviewInterface(QWidget):
                 return item.row_index
         return -1
 
+    def _selected_queue_items(self) -> List[ReviewQueueItem]:
+        rows = sorted(
+            {
+                idx.row()
+                for idx in self.queue_table.selectedIndexes()
+                if 0 <= idx.row() < len(self._items)
+            }
+        )
+        if rows:
+            return [self._items[r] for r in rows]
+        if self._selected_item is not None and self._selected_item in self._items:
+            return [self._selected_item]
+        return []
+
+    def _on_queue_selection_changed(self) -> None:
+        selected = self._selected_queue_items()
+        count = len(selected)
+        if count > 1:
+            adoptable = sum(
+                1
+                for item in selected
+                if bool(self._candidate_text_for(item))
+                and (self._can_adopt_gap(item) if item.source == "gap" else self._resolve_live_row(item) >= 0)
+            )
+            self.keep_original_btn.setText(self.tr(f"批量保留原文 ({count})"))
+            self.adopt_candidate_btn.setText(self.tr(f"批量采纳候选 ({adoptable})"))
+            self.keep_original_btn.setEnabled(not self.is_processing)
+            self.adopt_candidate_btn.setEnabled(not self.is_processing and adoptable > 0)
+        else:
+            self.keep_original_btn.setText(self.tr("保留原文"))
+            self.adopt_candidate_btn.setText(self.tr("采纳候选"))
+            if count == 1:
+                self._render_item(selected[0])
+
+    def _show_queue_context_menu(self, pos) -> None:
+        selected = self._selected_queue_items()
+        if self.is_processing or not selected:
+            return
+        menu = RoundMenu(parent=self)
+        keep_act = Action(
+            FIF.ACCEPT,
+            self.tr(f"保留原文 ({len(selected)})") if len(selected) > 1 else self.tr("保留原文"),
+        )
+        keep_act.triggered.connect(self.keep_selected_original)
+        menu.addAction(keep_act)
+
+        adoptable = sum(
+            1
+            for item in selected
+            if bool(self._candidate_text_for(item))
+            and (self._can_adopt_gap(item) if item.source == "gap" else self._resolve_live_row(item) >= 0)
+        )
+        adopt_act = Action(
+            FIF.EDIT,
+            self.tr(f"采纳候选 ({adoptable})") if len(selected) > 1 else self.tr("采纳候选"),
+        )
+        adopt_act.setEnabled(adoptable > 0)
+        adopt_act.triggered.connect(self.adopt_selected_candidate)
+        menu.addAction(adopt_act)
+
+        menu.addSeparator()
+        sel_all_act = Action(FIF.CHECKBOX, self.tr("全选队列"))
+        sel_all_act.triggered.connect(self.queue_table.selectAll)
+        menu.addAction(sel_all_act)
+        menu.exec(self.queue_table.viewport().mapToGlobal(pos))
+
     def keep_selected_original(self) -> bool:
-        """Keep original ASR text intact and dismiss the selected source review item."""
-        if self.is_processing or self._selected_item is None:
+        """Keep original ASR text intact and dismiss the selected source review item(s)."""
+        selected = self._selected_queue_items()
+        if self.is_processing or not selected:
             return False
-        item = self._selected_item
-        key = item.dismissal_key or item.item_id
-        if item.source == "gap" and item.gap_id:
-            self.review_service.dismiss_gap_cue(item.gap_id, item.raw_ref)
-        self.review_service.dismiss_item(key)
-        self._dismissals_dirty = True
-        self._refresh_queue()
+        self.review_service.dismiss_review_items(
+            (item.dismissal_key or item.item_id for item in selected),
+            gaps=((item.gap_id, item.raw_ref) for item in selected if item.source == "gap" and item.gap_id),
+        )
         return True
 
     def adopt_selected_candidate(self) -> bool:
-        """Adopt the secondary ASR candidate via Application Services (updates `original_subtitle`)."""
-        if self.is_processing:
+        """Adopt the secondary ASR candidate(s) via Application Services (updates `original_subtitle`)."""
+        selected = self._selected_queue_items()
+        if self.is_processing or not selected:
             return False
-        item = self._selected_item
-        if item is None:
-            return False
-        cand_text = self._candidate_text_for(item)
-        if not cand_text:
-            return False
-        if item.source == "gap":
-            if not self._can_adopt_gap(item):
-                self._refresh_queue()
-                return False
-            self.review_service.accept_gap_cue(
-                cue=item.raw_ref,
-                text=cand_text,
-                start_ms=item.start_ms,
-                end_ms=item.end_ms,
-                gap_id=item.gap_id,
-            )
-            self.review_service.dismiss_item(item.dismissal_key or item.item_id)
-            self._dismissals_dirty = True
-            self._refresh_queue()
-            return True
-
-        live_row = self._resolve_live_row(item)
-        if live_row < 0:
-            self._refresh_queue()
-            return False
-        ok = self.edit_service.update_original(live_row, cand_text)
-        if ok:
-            self.review_service.dismiss_item(item.dismissal_key or item.item_id)
-            self._dismissals_dirty = True
-            self._refresh_queue()
-        return ok
+        adopted_any = False
+        dismiss_keys: List[str] = []
+        for item in selected:
+            cand_text = self._candidate_text_for(item)
+            if not cand_text:
+                continue
+            if item.source == "gap":
+                if not self._can_adopt_gap(item):
+                    continue
+                self.review_service.accept_gap_cue(
+                    cue=item.raw_ref,
+                    text=cand_text,
+                    start_ms=item.start_ms,
+                    end_ms=item.end_ms,
+                    gap_id=item.gap_id,
+                )
+                dismiss_keys.append(item.dismissal_key or item.item_id)
+                adopted_any = True
+                continue
+            live_row = self._resolve_live_row(item)
+            if live_row < 0:
+                continue
+            if self.edit_service.update_original(live_row, cand_text):
+                dismiss_keys.append(item.dismissal_key or item.item_id)
+                adopted_any = True
+        if dismiss_keys:
+            self.review_service.dismiss_review_items(dismiss_keys)
+        self._refresh_queue()
+        return adopted_any
 
     def _context_neighbors(self, item: ReviewQueueItem) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
         keys = list(self.model._data.keys())

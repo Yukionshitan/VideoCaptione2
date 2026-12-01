@@ -624,6 +624,9 @@ class TranscribeTask:
     # 是否需要执行下一个任务（字幕处理）
     need_next_task: bool = False
 
+    # 由视频下载步骤明确返回的字幕文件路径（仅当非空且存在时才复用，禁止盲扫目录）
+    downloaded_subtitle_path: Optional[str] = None
+
     transcribe_config: Optional[TranscribeConfig] = None
 
 
@@ -645,6 +648,9 @@ class SubtitleTask:
 
     # 是否需要执行下一个任务（视频合成）
     need_next_task: bool = True
+
+    # 软字幕开启审校时，翻译结果先暂存工作目录，确认审校后再发布到视频旁
+    stage_for_review: bool = False
 
     subtitle_config: Optional[SubtitleConfig] = None
 
@@ -731,6 +737,7 @@ class BatchTaskStatus(Enum):
 
     WAITING = "等待中"
     RUNNING = "处理中"
+    NEEDS_REVIEW = "待补翻"
     COMPLETED = "已完成"
     FAILED = "失败"
 

@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QSignalBlocker, QThread, pyqtSignal
 from PyQt5.QtGui import QShowEvent
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -676,9 +676,10 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
 
 
 class FasterWhisperSettingWidget(QWidget):
+    _applying_preset = False
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._applying_preset = False
         self.setup_ui()
         self._connect_signals()
 
@@ -715,11 +716,12 @@ class FasterWhisperSettingWidget(QWidget):
             self.tr("选择完整的 XXL 安装目录中的程序，可切换备份版和候选版"),
             "faster-whisper-xxl.exe", self.setting_group,
         )
-        self.preset_card = ComboBoxSettingCard(
-            cfg.faster_whisper_preset, FIF.SETTING, self.tr("转录预设"),
+        self.preset_card = MyComboBoxSettingCard(
+            FIF.SETTING, self.tr("转录预设"),
             self.tr("可选通用或“轻声对白”场景预设，切换前请先下载对应模型"),
             ["自定义", *PRESETS], self.setting_group,
         )
+        self.preset_card.setCurrentText(cfg.faster_whisper_preset.value)
         self.batched_card = SwitchSettingCard(
             FIF.SPEED_HIGH, self.tr("GPU 批量推理"),
             self.tr("并行处理语音片段；关闭后按顺序识别"),
@@ -917,6 +919,7 @@ class FasterWhisperSettingWidget(QWidget):
         self.vocal_separation_card.currentIndexChanged.connect(self._on_vocal_mode_changed)
         cfg.faster_whisper_ff_mdx_kim2.valueChanged.connect(self._sync_vocal_mode_from_cfg)
         cfg.faster_whisper_preserve_source_audio.valueChanged.connect(self._sync_vocal_mode_from_cfg)
+        self.preset_card.currentTextChanged.connect(lambda name: cfg.set(cfg.faster_whisper_preset, name))
         cfg.faster_whisper_preset.valueChanged.connect(self._apply_preset)
         for item in (
             cfg.faster_whisper_model, cfg.faster_whisper_device,
@@ -980,6 +983,11 @@ class FasterWhisperSettingWidget(QWidget):
             cfg.set(cfg.faster_whisper_preset, "自定义")
 
     def _apply_preset(self, name):
+        # Another open settings page can already have rejected this selection.
+        if name != cfg.faster_whisper_preset.value:
+            return
+        with QSignalBlocker(self.preset_card.comboBox):
+            self.preset_card.setCurrentText(name)
         if name not in PRESETS or self._applying_preset:
             return
         preset = PRESETS[name]
@@ -987,7 +995,7 @@ class FasterWhisperSettingWidget(QWidget):
             cfg.set(cfg.faster_whisper_preset, "自定义")
             self.show_error_info(self.tr("请先在模型管理中下载模型：") + preset["model"])
             return
-        self._applying_preset = True
+        FasterWhisperSettingWidget._applying_preset = True
         try:
             cfg.set(cfg.faster_whisper_model, FasterWhisperModelEnum(preset["model"]))
             cfg.set(cfg.faster_whisper_device, "cuda")
@@ -1001,7 +1009,7 @@ class FasterWhisperSettingWidget(QWidget):
                 cfg.set(cfg.faster_whisper_ff_mdx_kim2, preset["ff_mdx_kim2"])
             cfg.set(cfg.faster_whisper_ff_speechnorm, preset.get("ff_speechnorm", False))
         finally:
-            self._applying_preset = False
+            FasterWhisperSettingWidget._applying_preset = False
         self._sync_vocal_mode_from_cfg()
 
     def _on_vad_filter_changed(self, checked: bool):

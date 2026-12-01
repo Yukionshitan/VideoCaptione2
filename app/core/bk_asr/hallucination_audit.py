@@ -26,12 +26,20 @@ def write_report(path: Path, report: dict):
 
 def load_reports(directory=None, limit=50):
     directory = Path(directory) if directory is not None else AUDIT_DIRECTORY
-    paths = sorted(directory.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    paths = sorted(
+        (path for path in directory.glob("*.json") if not path.name.endswith(".evidence.json")),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
     reports = []
-    for path in paths[:limit]:
+    for path in paths:
+        if len(reports) >= limit:
+            break
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(report, dict):
+                if "evidence_schema_version" in report and "decisions" not in report:
+                    continue
                 if isinstance(report.get("refinement_events"), list):
                     report["refined_boundaries"] = changed_boundaries(report["refinement_events"])
                 reports.append(report)

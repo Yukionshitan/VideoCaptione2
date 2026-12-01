@@ -69,6 +69,9 @@ class RetranslateRowsThread(CancellableThread):
     def for_workspace(cls, workspace: SubtitleWorkspace, rows: list[int], media_path: str | None):
         source = workspace.subtitle_path
         subtitle_config = TaskFactory.create_subtitle_task(file_path=source or "subtitle.srt").subtitle_config
+        project_lang = workspace.effective_target_language()
+        if project_lang:
+            subtitle_config.target_language = project_lang
         context, _ = ProjectTranslationContext.load(source, media_path)
         prompt = context.compile_prompt_text() if context.exists_on_disk else workspace.custom_prompt_text
         project_label = context.project_label if context.exists_on_disk else ""

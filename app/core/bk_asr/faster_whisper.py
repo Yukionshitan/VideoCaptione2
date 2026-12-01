@@ -23,6 +23,7 @@ from .hallucination_settings import FILTER_PRESETS, HallucinationConfig
 from .hallucination_phrases import load_phrase_catalog
 from .hallucination_audit import AUDIT_DIRECTORY, changed_boundaries, write_report
 from .japanese_segment_refiner import REFINER_VERSION, JapaneseSegmentRefiner
+from .qwen_runner import QWEN_MODEL_FOLDER_ALIASES, QwenLocalRunner, resolve_qwen_model_dir
 from .segmentation_router import POST_FILTER_RAW_PROJECTION_VERSION
 from app.config import BIN_PATH, MODEL_PATH
 from app.core.entities import (
@@ -32,6 +33,20 @@ from app.core.entities import (
 from app.core.utils.cancellation import check_cancelled, run_process, start_process
 
 logger = setup_logger("faster_whisper")
+
+_CJK_CHAR = r"\u3040-\u30ff\u3400-\u9fff\uf900-\ufaffー々〆ヵヶ"
+_CJK_PUNCT = r"、。，．！？…・"
+_NON_SPEECH_PREFIXES = ("【", "[", "(", "（")
+_CJK_INLINE_SPACE_RE = re.compile(
+    rf"(?<=[{_CJK_CHAR}{_CJK_PUNCT}])[ \t]+(?=[{_CJK_CHAR}])"
+)
+
+
+def clean_cjk_inline_spaces(text: str) -> str:
+    """Remove stray ASCII spaces injected between CJK characters by Faster-Whisper-XXL."""
+    if not text or (" " not in text and "\t" not in text):
+        return text
+    return _CJK_INLINE_SPACE_RE.sub("", text)
 
 
 def _parse_progress(output):
@@ -291,8 +306,13 @@ class FasterWhisperASR(BaseASR):
 
         return cmd
 
+    def _clean_decoder_spacing(self, srt: str, language: str) -> str:
+        if (language or "").split("-")[0].lower() in ("ja", "zh") and not self.need_word_time_stamp:
+            return clean_cjk_inline_spaces(srt)
+        return srt
+
     def _make_segments(self, resp_data: str) -> list[ASRDataSeg]:
-        asr_data = ASRData.from_srt(resp_data)
+        asr_data = ASRData.from_srt(self._clean_decoder_spacing(resp_data, self.language), layout="仅原文")
         # 过滤掉纯音乐标记
         filtered_segments = []
         invalid_timing = 0
@@ -301,12 +321,7 @@ class FasterWhisperASR(BaseASR):
                 invalid_timing += 1
                 continue
             text = seg.text.strip()
-            if not (
-                text.startswith("【")
-                or text.startswith("[")
-                or text.startswith("(")
-                or text.startswith("（")
-            ):
+            if not text.startswith(_NON_SPEECH_PREFIXES):
                 filtered_segments.append(seg)
         if invalid_timing:
             logger.warning("跳过 %s 条零时长或倒序的识别片段", invalid_timing)
@@ -340,14 +355,26 @@ class FasterWhisperASR(BaseASR):
                          for item in decisions)
         refinement_events = list(refinement_events or ())
         refined_count = changed_boundaries(refinement_events)
-        failed_verifications = sum(item["reason"] == "suspicious_known_phrase_retry_failed" for item in decisions)
-        report_suffix = "-unresolved" if unresolved or failed_verifications else ""
+        failed_verifications = sum(
+            item["reason"] in (
+                "suspicious_known_phrase_retry_failed",
+                "suspicious_unlisted_retry_failed",
+                "phrase_repeated_by_whisper",
+                "whisper_retry_diverged",
+                "whisper_retry_empty_unconfirmed",
+            )
+            for item in decisions
+        )
+        unmapped_regions = sum(bool(item.get("unmatched_cues")) for item in decisions)
+        unresolved_regions = unresolved + failed_verifications + unmapped_regions
+        report_suffix = "-unresolved" if unresolved_regions else ""
         report_path = self.audit_dir / f"{self._get_key()}{report_suffix}.json"
         self.last_run["hallucination_check"] = {
             "version": FILTER_VERSION, "refiner_version": REFINER_VERSION,
             "status": status, "removed_cues": len(removed),
             "repaired_regions": repaired, "unresolved_repetitions": unresolved,
             "failed_phrase_verifications": failed_verifications,
+            "unmapped_regions": unmapped_regions, "unresolved_regions": unresolved_regions,
             "refined_boundaries": refined_count,
             "report_path": str(report_path),
         }
@@ -364,6 +391,7 @@ class FasterWhisperASR(BaseASR):
             "audio_duration_seconds": duration, "removed_cues": len(removed),
             "repaired_regions": repaired, "unresolved_repetitions": unresolved,
             "failed_phrase_verifications": failed_verifications,
+            "unmapped_regions": unmapped_regions, "unresolved_regions": unresolved_regions,
             "refined_boundaries": refined_count,
             "decisions": decisions, "refinement_events": refinement_events,
         }
@@ -402,6 +430,11 @@ class FasterWhisperASR(BaseASR):
         return data
 
     def _evidence_cache_path(self, cache_key: str) -> Path:
+        from app.config import CACHE_PATH
+
+        return Path(CACHE_PATH) / "asr_evidence_cache" / f"{cache_key}.evidence.json"
+
+    def _legacy_evidence_cache_path(self, cache_key: str) -> Path:
         return self.audit_dir / f"{cache_key}.evidence.json"
 
     def _save_cached_evidence(self, cache_key: str, track: ASREvidenceTrack) -> None:
@@ -415,10 +448,12 @@ class FasterWhisperASR(BaseASR):
         track = super()._load_cached_evidence(cache_key)
         if track is not None:
             return track
-        sidecar = ASREvidenceTrack.load(self._evidence_cache_path(cache_key))
-        if sidecar is not None:
-            sidecar.recovered_from_cache = True
-        return sidecar
+        for candidate in (self._evidence_cache_path(cache_key), self._legacy_evidence_cache_path(cache_key)):
+            sidecar = ASREvidenceTrack.load(candidate)
+            if sidecar is not None:
+                sidecar.recovered_from_cache = True
+                return sidecar
+        return None
 
     def _restore_cached_data(self, cache_key: str) -> Optional[ASRData]:
         current = super()._restore_cached_data(cache_key)
@@ -432,7 +467,33 @@ class FasterWhisperASR(BaseASR):
 
     def _can_cache_result(self):
         check = self.last_run.get("hallucination_check", {})
-        return not (check.get("unresolved_repetitions") or check.get("failed_phrase_verifications"))
+        return not check.get("unresolved_regions")
+
+    def _read_repair_clip(self, audio, clip_start, start_ms, end_ms, *, completed):
+        metadata = json.loads(audio.with_suffix(".json").read_text(encoding="utf-8-sig"))
+        segments = metadata.get("segments") if isinstance(metadata, dict) else None
+        if not isinstance(segments, list):
+            raise ValueError("复查输出缺少识别片段列表")
+        language = metadata.get("language") or self.language
+        srt = audio.with_suffix(".srt").read_text(encoding="utf-8-sig")
+        cues = read_srt_cues(self._clean_decoder_spacing(srt, language))
+        if not cues:
+            return [] if completed and not segments else None
+
+        decisions = []
+        kept, _ = filter_hallucinations(
+            [cue for cue in cues if not cue.text.lstrip().startswith(_NON_SPEECH_PREFIXES)],
+            segments, self.hallucination_config, language=language, catalog=self.phrase_catalog,
+            decisions=decisions,
+        )
+        if any(item.get("repair_candidate")
+               and item["start_ms"] + clip_start < end_ms and item["end_ms"] + clip_start > start_ms
+               for item in decisions):
+            return None
+        result = [ASRDataSeg(cue.text, cue.start_time + clip_start, cue.end_time + clip_start) for cue in kept]
+        if not completed and not any(cue.start_time < end_ms and start_ms < cue.end_time for cue in result):
+            return None
+        return result
 
     def _retranscribe(self, start_ms, end_ms, callback):
         context_ms = 8000
@@ -460,26 +521,12 @@ class FasterWhisperASR(BaseASR):
                     timeout=120, creationflags=creationflags, env=env,
                     heartbeat=(lambda elapsed: callback(99, f"复查异常片段（已用 {int(elapsed)} 秒）")) if callback else None,
                 )
-                srt_path, json_path = audio.with_suffix(".srt"), audio.with_suffix(".json")
-                if result.returncode or not srt_path.is_file() or not json_path.is_file():
+                if result.returncode:
                     logger.warning("片段复转写未生成字幕（退出码 %s）：%s",
                                    result.returncode, result.stdout.strip()[-600:])
                     return None
-                srt = srt_path.read_text(encoding="utf-8-sig")
-                metadata = json.loads(json_path.read_text(encoding="utf-8-sig"))
-            decisions = []
-            kept, _ = filter_hallucinations(
-                self._make_segments(srt), metadata["segments"], self.hallucination_config,
-                language=metadata.get("language") or self.language, catalog=self.phrase_catalog,
-                decisions=decisions,
-            )
-            if any(item.get("repair_candidate")
-                   and item["start_ms"] + clip_start < end_ms and item["end_ms"] + clip_start > start_ms
-                   for item in decisions):
-                return None
-            return [ASRDataSeg(cue.text, cue.start_time + clip_start, cue.end_time + clip_start)
-                    for cue in kept]
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                return self._read_repair_clip(audio, clip_start, start_ms, end_ms, completed=True)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
             logger.warning("片段复转写失败，保留原文（%s–%s 毫秒）", start_ms, end_ms, exc_info=True)
             return None
 
@@ -527,12 +574,14 @@ class FasterWhisperASR(BaseASR):
                         callback(99, f"复查异常片段 {offset + written}/{len(regions)}（已用 {int(time.monotonic() - started)} 秒）")
 
                 batches += 1
+                completed = False
                 try:
                     result = run_process(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          encoding="utf-8", errors="replace", env=env,
                                          creationflags=creationflags, timeout=min(900, 120 * len(clips)),
                                          heartbeat=heartbeat)
-                    if result.returncode:
+                    completed = result.returncode == 0
+                    if not completed:
                         logger.warning("复查进程退出码 %s，保留未完成片段的原文", result.returncode)
                 except (OSError, subprocess.SubprocessError):
                     logger.warning("复查未全部完成，保留未确认片段的原文", exc_info=True)
@@ -540,20 +589,10 @@ class FasterWhisperASR(BaseASR):
                 for audio, start_ms, end_ms, clip_start in clips:
                     check_cancelled()
                     try:
-                        srt = audio.with_suffix(".srt").read_text(encoding="utf-8-sig")
-                        metadata = json.loads(audio.with_suffix(".json").read_text(encoding="utf-8-sig"))
-                        decisions = []
-                        kept, _ = filter_hallucinations(
-                            self._make_segments(srt), metadata["segments"], self.hallucination_config,
-                            language=metadata.get("language") or self.language, catalog=self.phrase_catalog,
-                            decisions=decisions,
+                        answers[(start_ms, end_ms)] = self._read_repair_clip(
+                            audio, clip_start, start_ms, end_ms, completed=completed,
                         )
-                        if not any(item.get("repair_candidate") and item["start_ms"] + clip_start < end_ms
-                                   and item["end_ms"] + clip_start > start_ms for item in decisions):
-                            answers[(start_ms, end_ms)] = [
-                                ASRDataSeg(cue.text, cue.start_time + clip_start, cue.end_time + clip_start)
-                                for cue in kept]
-                    except (OSError, ValueError, KeyError, TypeError):
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
                         logger.warning("复查片段输出不可用，保留原文（%s–%s 毫秒）", start_ms, end_ms)
                 heartbeat(time.monotonic() - started)
         self.last_run["repair"] = {"regions": len(regions), "model_loads": batches,
@@ -561,23 +600,56 @@ class FasterWhisperASR(BaseASR):
         logger.info("异常片段复查耗时 %s", json.dumps(self.last_run["repair"], ensure_ascii=False))
         return answers
 
-    def _verify_phrases_many(self, regions, callback):
-        """Run fast independent decoding on short clips around suspicious known phrases."""
+    def _resolve_verify_qwen_dir(self) -> Optional[Path]:
+        """Resolve local Qwen3-ASR directory while respecting isolated custom `model_dir`."""
+        if self.model_dir and str(self.model_dir).strip():
+            explicit = Path(self.model_dir)
+            try:
+                if explicit.resolve() == Path(MODEL_PATH).resolve():
+                    return resolve_qwen_model_dir(explicit)
+            except OSError:
+                pass
+            for cand in (explicit, *(explicit / alias for alias in QWEN_MODEL_FOLDER_ALIASES)):
+                if (cand / "decoder.int8.onnx").is_file():
+                    return cand
+            if explicit.is_dir():
+                for child in sorted(explicit.glob("sherpa-onnx-qwen3-asr*")):
+                    if child.is_dir() and (child / "decoder.int8.onnx").is_file():
+                        return child
+            return None
+        return resolve_qwen_model_dir()
+
+    def _verify_phrases_many(self, regions, callback, language=None, *, sources=None):
+        """Run fast independent decoding on short clips around suspicious phrases.
+
+        For Japanese, prefers local Qwen3-ASR for cross-model verification so Whisper
+        does not echo its own hallucinated outros, falling back to Faster-Whisper if
+        Qwen3-ASR is unavailable or fails on any clip.
+        """
         regions = list(dict.fromkeys(regions))
         answers = {region: None for region in regions}
-        if not regions or not self.repair_model:
+        if sources is None:
+            sources = {}
+        lang_code = (language or self.language or "").split("-")[0].lower()
+        qwen_dir = self._resolve_verify_qwen_dir() if lang_code == "ja" else None
+        if not regions or (not self.repair_model and qwen_dir is None):
             return answers
         started = time.monotonic()
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
-        batch_size = 24 if "audio [audio ...]" in self.program_info.help_text else 1
+        batch_size = 24 if (qwen_dir is not None or "audio [audio ...]" in self.program_info.help_text) else 1
+        qwen_verified = 0
+        whisper_verified = 0
         for offset in range(0, len(regions), batch_size):
             check_cancelled()
             with tempfile.TemporaryDirectory(prefix="faster-whisper-verify-") as folder:
                 clips = []
                 for index, (start_ms, end_ms) in enumerate(regions[offset:offset + batch_size], offset):
-                    clip_start = max(0, start_ms - 1500)
-                    clip_end = end_ms + 1500
+                    # Qwen returns one untimed reading for the entire file. A padded
+                    # clip would attribute the neighboring dialogue to this interval.
+                    pad = 0 if qwen_dir is not None else (500 if end_ms - start_ms >= 25000 else 1500)
+                    clip_start = max(0, start_ms - pad)
+                    clip_end = end_ms + pad
                     audio = Path(folder) / f"verify-{index:04d}.wav"
                     try:
                         run_process(
@@ -593,46 +665,91 @@ class FasterWhisperASR(BaseASR):
                         logger.warning("无法提取套话核验片段 %s，保守保留原文", index + 1, exc_info=True)
                 if not clips:
                     continue
-                cmd = self._build_command(clips[0][0], repair_model=self.repair_model)
-                for flag, value in (("--temperature", "0"), ("--beam_size", "1"), ("--best_of", "1")):
-                    if self.program_info.supports(flag) and flag not in cmd:
-                        cmd.extend([flag, value])
-                position = cmd.index(str(clips[0][0]))
-                cmd[position:position + 1] = [str(clip[0]) for clip in clips]
-                if callback:
-                    callback(99, f"二次核验疑似幻觉套话（{len(clips)} 处）")
-                try:
-                    result = run_process(
-                        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        encoding="utf-8", errors="replace", env=env,
-                        creationflags=creationflags, timeout=min(300, 90 + 20 * len(clips)),
-                    )
-                    if result.returncode:
-                        logger.warning("套话核验进程退出码 %s，保留未完成片段原文", result.returncode)
-                        continue
-                except (OSError, subprocess.SubprocessError):
-                    logger.warning("套话核验未全部完成，保守保留原文", exc_info=True)
-                    continue
-                for audio, start_ms, end_ms, clip_start in clips:
-                    check_cancelled()
-                    srt_file = audio.with_suffix(".srt")
+                whisper_clips = clips
+                if qwen_dir is not None:
+                    if callback:
+                        callback(99, f"跨模型核验疑似幻觉（{len(clips)} 处）")
+                    manifest = [
+                        {"index": idx, "path": str(audio), "whisper": ""}
+                        for idx, (audio, *_rest) in enumerate(clips)
+                    ]
+                    qwen_results = {}
                     try:
-                        srt = srt_file.read_text(encoding="utf-8-sig") if srt_file.is_file() else ""
-                        if not srt.strip():
-                            metadata = json.loads(audio.with_suffix(".json").read_text(encoding="utf-8-sig"))
-                            if isinstance(metadata, dict) and metadata.get("segments") == []:
-                                answers[(start_ms, end_ms)] = []
+                        qwen_results = QwenLocalRunner(model_dir=qwen_dir).run_manifest(
+                            manifest,
+                            Path(folder),
+                            timeout_base=90,
+                            timeout_per_clip=20,
+                            max_timeout=300,
+                        )
+                    except (OSError, subprocess.SubprocessError, ValueError):
+                        logger.warning("Qwen 跨模型核验未完成，回退 Whisper 核验", exc_info=True)
+                    whisper_clips = []
+                    for idx, clip in enumerate(clips):
+                        audio, start_ms, end_ms, clip_start = clip
+                        row = qwen_results.get(idx)
+                        if isinstance(row, dict) and isinstance(row.get("text"), str):
+                            q_text = row["text"].strip()
+                            answers[(start_ms, end_ms)] = (
+                                [ASRDataSeg(q_text, start_ms, end_ms)] if q_text else []
+                            )
+                            sources[(start_ms, end_ms)] = "qwen"
+                            qwen_verified += 1
+                        else:
+                            whisper_clips.append(clip)
+                if not whisper_clips or not self.repair_model:
+                    continue
+                whisper_batch = len(whisper_clips) if "audio [audio ...]" in self.program_info.help_text else 1
+                for w_offset in range(0, len(whisper_clips), whisper_batch):
+                    sub_clips = whisper_clips[w_offset:w_offset + whisper_batch]
+                    cmd = self._build_command(sub_clips[0][0], repair_model=self.repair_model)
+                    for flag, value in (("--temperature", "0"), ("--beam_size", "1"), ("--best_of", "1")):
+                        if self.program_info.supports(flag) and flag not in cmd:
+                            cmd.extend([flag, value])
+                    position = cmd.index(str(sub_clips[0][0]))
+                    cmd[position:position + 1] = [str(clip[0]) for clip in sub_clips]
+                    if callback:
+                        callback(99, f"二次核验疑似幻觉套话（{len(sub_clips)} 处）")
+                    try:
+                        result = run_process(
+                            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding="utf-8", errors="replace", env=env,
+                            creationflags=creationflags, timeout=min(300, 90 + 20 * len(sub_clips)),
+                        )
+                        if result.returncode:
+                            logger.warning("套话核验进程退出码 %s，保留未完成片段原文", result.returncode)
                             continue
-                        # A malformed or truncated SRT cannot establish silence.
-                        cues = read_srt_cues(srt)
-                        answers[(start_ms, end_ms)] = [
-                            ASRDataSeg(cue.text, cue.start_time + clip_start, cue.end_time + clip_start)
-                            for cue in cues
-                        ]
-                    except (OSError, ValueError):
-                        logger.warning("套话核验结果解析失败，保留原文（%s–%s 毫秒）", start_ms, end_ms)
+                    except (OSError, subprocess.SubprocessError):
+                        logger.warning("套话核验未全部完成，保守保留原文", exc_info=True)
+                        continue
+                    for audio, start_ms, end_ms, clip_start in sub_clips:
+                        check_cancelled()
+                        srt_file = audio.with_suffix(".srt")
+                        try:
+                            srt = srt_file.read_text(encoding="utf-8-sig") if srt_file.is_file() else ""
+                            if not srt.strip():
+                                metadata = json.loads(audio.with_suffix(".json").read_text(encoding="utf-8-sig"))
+                                if isinstance(metadata, dict) and metadata.get("segments") == []:
+                                    answers[(start_ms, end_ms)] = []
+                                    sources[(start_ms, end_ms)] = "whisper"
+                                    whisper_verified += 1
+                                continue
+                            # A malformed or truncated SRT cannot establish silence.
+                            cues = read_srt_cues(srt)
+                            answers[(start_ms, end_ms)] = [
+                                ASRDataSeg(cue.text, cue.start_time + clip_start, cue.end_time + clip_start)
+                                for cue in cues
+                            ]
+                            sources[(start_ms, end_ms)] = "whisper"
+                            whisper_verified += 1
+                        except (OSError, ValueError):
+                            logger.warning("套话核验结果解析失败，保留原文（%s–%s 毫秒）", start_ms, end_ms)
+        engines = [name for name, count in (("qwen", qwen_verified), ("whisper", whisper_verified)) if count]
         self.last_run["phrase_verification"] = {
             "regions": len(regions),
+            "engine": "+".join(engines) if engines else ("qwen" if qwen_dir is not None else "whisper"),
+            "qwen_verified": qwen_verified,
+            "whisper_verified": whisper_verified,
             "seconds": round(time.monotonic() - started, 3),
         }
         return answers
@@ -653,13 +770,17 @@ class FasterWhisperASR(BaseASR):
                 except (OSError, ValueError, TypeError):
                     raw_metadata_segments = None
 
-        if not self.hallucination_config.enabled:
-            self._save_filter_report("disabled", [], [])
+        display_srt = self._clean_decoder_spacing(srt, detected_language)
+        if not self.hallucination_config.enabled or raw_metadata_segments is None:
+            status = "disabled" if not self.hallucination_config.enabled else "metadata_unavailable"
+            if status == "metadata_unavailable" and self._has_word_metadata:
+                logger.warning("识别结果缺少可用的词级信息，跳过幻觉检查")
+            self._save_filter_report(status, [], [], duration)
             self.last_evidence_track = build_from_faster_whisper(
                 metadata_segments=raw_metadata_segments,
-                kept_segments=self._make_segments(srt),
+                kept_segments=self._make_segments(display_srt),
                 raw_srt=srt,
-                filter_status="disabled",
+                filter_status=status,
                 hallucination_filter_version=FILTER_VERSION,
                 refiner_version=REFINER_VERSION,
                 audio_sha256=self.audio_sha256,
@@ -671,57 +792,50 @@ class FasterWhisperASR(BaseASR):
                 detected_language=detected_language,
                 audio_duration_seconds=duration,
             )
-            return srt
-        if not self._has_word_metadata:
-            self._save_filter_report("metadata_unavailable", [], [])
-            self.last_evidence_track = build_from_faster_whisper(
-                metadata_segments=None,
-                kept_segments=self._make_segments(srt),
-                raw_srt=srt,
-                filter_status="metadata_unavailable",
-                hallucination_filter_version=FILTER_VERSION,
-                refiner_version=REFINER_VERSION,
-                audio_sha256=self.audio_sha256,
-                audio_crc32=self.crc32_hex,
-                config_hash=self._config_hash(),
-                cache_key=self._get_key(),
-                model_name=str(self.model_path),
-                language=self.language,
-                detected_language=detected_language,
-                audio_duration_seconds=duration,
-            )
-            return srt
+            return display_srt
         decisions = []
         refinement_events = []
         try:
-            metadata = json.loads(output_path.with_suffix(".json").read_text(encoding="utf-8-sig"))
-            raw_metadata_segments = metadata["segments"]
-            original = ASRData.from_srt(srt)
-            detected_language = metadata.get("language") or self.language
+            original = ASRData.from_srt(display_srt, layout="仅原文")
             retranscribe = (lambda start, end: self._retranscribe(start, end, callback)) if self.repair_model else None
             verify_phrase = None
-            if self.repair_model:
+            verify_repair = None
+            verification_sources = {}
+            can_crosscheck = (
+                (detected_language or "").split("-")[0].lower() == "ja"
+                and self._resolve_verify_qwen_dir() is not None
+            )
+            if self.repair_model or can_crosscheck:
                 repair_regions = []
                 verify_regions = []
                 filter_hallucinations(
-                    original.segments, metadata["segments"], self.hallucination_config,
+                    original.segments, raw_metadata_segments, self.hallucination_config,
                     language=detected_language, duration=duration,
                     catalog=self.phrase_catalog,
-                    retranscribe=lambda start, end: repair_regions.append((start, end)),
+                    retranscribe=(lambda start, end: repair_regions.append((start, end))) if self.repair_model else None,
                     verify_phrase=lambda start, end: verify_regions.append((start, end)),
                 )
-                if "audio [audio ...]" in self.program_info.help_text:
+                if self.repair_model and "audio [audio ...]" in self.program_info.help_text:
                     answers = self._retranscribe_many(repair_regions, callback)
                     retranscribe = lambda start, end: answers.get((start, end))
+                if can_crosscheck:
+                    verify_regions.extend(repair_regions)
                 if verify_regions:
-                    verified = self._verify_phrases_many(verify_regions, callback)
+                    verified = self._verify_phrases_many(verify_regions, callback, language=detected_language,
+                                                         sources=verification_sources)
                     verify_phrase = lambda start, end: verified.get((start, end))
+                    if can_crosscheck and repair_regions:
+                        def verify_repair(start, end):
+                            if verification_sources.get((start, end)) == "qwen":
+                                return verified.get((start, end))
+                            return None
             check_cancelled()
             kept, removed = filter_hallucinations(
-                original.segments, metadata["segments"], self.hallucination_config,
+                original.segments, raw_metadata_segments, self.hallucination_config,
                 language=detected_language, duration=duration,
                 catalog=self.phrase_catalog, decisions=decisions,
-                retranscribe=retranscribe, verify_phrase=verify_phrase,
+                retranscribe=retranscribe, verify_phrase=verify_phrase, verification_sources=verification_sources,
+                verify_repair=verify_repair,
             )
             skip_legacy_refiner = (
                 self.segmentation_backend == SEGMENTATION_BACKEND_DP_EXPERIMENTAL or self.shared_split_input
@@ -729,13 +843,13 @@ class FasterWhisperASR(BaseASR):
             if detected_language == "ja" and not self.need_word_time_stamp and not skip_legacy_refiner:
                 kept, refinement_events = JapaneseSegmentRefiner(
                     max_chars=self.max_line_width
-                ).refine(kept, metadata["segments"])
+                ).refine(kept, raw_metadata_segments)
         except (OSError, ValueError, KeyError, TypeError):
             logger.warning("识别结果缺少可用的词级信息，跳过幻觉检查", exc_info=True)
             self._save_filter_report("metadata_unavailable", [], [], duration)
             self.last_evidence_track = build_from_faster_whisper(
                 metadata_segments=None,
-                kept_segments=self._make_segments(srt),
+                kept_segments=self._make_segments(display_srt),
                 raw_srt=srt,
                 filter_status="metadata_unavailable",
                 hallucination_filter_version=FILTER_VERSION,
@@ -749,7 +863,7 @@ class FasterWhisperASR(BaseASR):
                 detected_language=detected_language,
                 audio_duration_seconds=duration,
             )
-            return srt
+            return display_srt
         self._save_filter_report("checked", decisions, removed, duration, refinement_events=refinement_events)
         for item in removed:
             if item["decision"] != "retranscribed":
@@ -764,7 +878,8 @@ class FasterWhisperASR(BaseASR):
             for item in decisions:
                 if item["decision"] == "kept" and not item.get("repair_candidate"):
                     logger.info("保留识别候选 %s", json.dumps(item, ensure_ascii=False))
-        final_srt = ASRData(kept).to_srt() if (removed or refinement_events) else srt
+        final_srt = (self._clean_decoder_spacing(ASRData(kept).to_srt(), detected_language)
+                     if removed or refinement_events else display_srt)
         self.last_evidence_track = build_from_faster_whisper(
             metadata_segments=raw_metadata_segments,
             kept_segments=self._make_segments(final_srt),
@@ -880,8 +995,8 @@ class FasterWhisperASR(BaseASR):
                     message = f"识别完成（{label}，过滤 {check.get('removed_cues', 0)} 条"
                     if check.get("repaired_regions"):
                         message += f"，复转写 {check['repaired_regions']} 处"
-                    if check.get("unresolved_repetitions"):
-                        message += f"，{check['unresolved_repetitions']} 处待人工复核"
+                    if check.get("unresolved_regions"):
+                        message += f"，{check['unresolved_regions']} 处待人工复核"
                     callback(100, message + "）")
                     return result
                 if oom and self.auto_reduce_batch and active_batch and active_batch > 1:
@@ -906,10 +1021,13 @@ class FasterWhisperASR(BaseASR):
 
     def _identity_payload(self, *, native_words=False) -> str:
         cmd = self._build_command("", native_words=native_words)
+        language = (self.language or "").split("-")[0].lower()
+        qwen_dir = (self._resolve_verify_qwen_dir()
+                    if self.hallucination_config.enabled and language in ("", "auto", "ja") else None)
         return json.dumps(
             [cmd, self.program_info.fingerprint, self.auto_reduce_batch, FILTER_VERSION, REFINER_VERSION,
              self.hallucination_config.to_dict(), self.phrase_catalog.fingerprint,
-             str(self.repair_model),
+             str(self.repair_model), str(qwen_dir or ""),
              "multi-file-repair-v2"],
             ensure_ascii=False, sort_keys=True,
         )

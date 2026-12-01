@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -607,6 +608,8 @@ class AgentReviewerUITests(_IsolatedCase):
                 return fake_bundle
 
             with (
+                patch.dict(os.environ, {"LOCALAPPDATA": str(base / "local")}),
+                patch("app.core.subtitle_processor.agent_reviewer.probe_agent_cli", return_value=(True, "ok")),
                 patch("app.core.subtitle_processor.agent_reviewer.run_agent_cli", side_effect=complete_batch),
                 patch("app.view.subtitle_review_interface.InfoBar.success"),
             ):

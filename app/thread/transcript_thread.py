@@ -59,19 +59,42 @@ class TranscriptThread(CancellableThread):
     def service_manager(self, value):
         self._service_manager = value
 
+    def _validate_output_target(
+        self,
+        output_path: Path,
+        video_path: Path,
+        config,
+        existing_state: ProjectTranslationState,
+        *,
+        evidence_track=None,
+    ) -> None:
+        media_sibling_srt = video_path.parent / f"{video_path.stem}.srt"
+        if (
+            output_path.is_file()
+            and os.path.normcase(os.path.abspath(str(output_path)))
+            == os.path.normcase(os.path.abspath(str(media_sibling_srt)))
+        ):
+            raise RuntimeError(
+                self.tr("目标路径与媒体旁已有字幕冲突，已阻止覆盖：{0}").format(output_path.name)
+            )
+        if extract_protected_segment_ids(existing_state):
+            requested_dp = normalize_segmentation_backend(
+                getattr(config, "segmentation_backend", None)
+            ) == SEGMENTATION_BACKEND_DP_EXPERIMENTAL
+            if requested_dp or is_dp_segmented_track(evidence_track):
+                raise RuntimeError(
+                    self.tr("当前项目包含已人工编辑或冻结的字幕，禁止后台 DP 重分句自动覆盖")
+                )
+            raise RuntimeError(
+                self.tr("当前项目包含已人工编辑或冻结的字幕，已阻止重新转录覆盖原始字幕")
+            )
+
     @cancellable_run
     def run(self):
         temp_file = None
         try:
             logger.info(f"\n===========转录任务开始===========")
             logger.info(f"时间：{datetime.datetime.now()}")
-
-            # 检查是否已经存在字幕文件
-            # if Path(self.task.output_path).exists():
-            #     logger.info("字幕文件已存在，跳过转录")
-            #     self.progress.emit(100, self.tr("字幕已存在"))
-            #     self.finished.emit(self.task)
-            #     return
 
             # 检查视频文件是否存在
             video_path = Path(self.task.file_path)
@@ -91,27 +114,26 @@ class TranscriptThread(CancellableThread):
                         self.tr("公益ASR服务已达到每日使用限制，建议使用本地转录")
                     )
 
-            # 检查是否存在下载的字幕文件（对于视频url的任务，前面可能已下载字幕文件）
-            if self.task.need_next_task:
-                subtitle_dir = Path(self.task.file_path).parent / "subtitle"
-                downloaded_subtitles = (
-                    list(subtitle_dir.glob("【下载字幕】*"))
-                    if subtitle_dir.exists()
-                    else []
-                )
-                if downloaded_subtitles:
+            # 仅沿用本次视频下载步骤明确返回的字幕文件（禁止盲扫目录以免误用别片字幕）
+            downloaded_subtitle = getattr(self.task, "downloaded_subtitle_path", None)
+            if self.task.need_next_task and downloaded_subtitle:
+                subtitle_file = Path(downloaded_subtitle)
+                if subtitle_file.is_file():
                     check_cancelled()
-                    subtitle_file = downloaded_subtitles[0]
-                    self.task.output_path = str(
-                        subtitle_file
-                    )  # 设置task输出路径为下载的字幕文件
+                    self.task.output_path = str(subtitle_file)
                     logger.info(
-                        f"字幕文件已下载，跳过转录。找到下载的字幕文件：{subtitle_file}"
+                        f"字幕文件已下载，跳过转录。使用本次下载的字幕文件：{subtitle_file}"
                     )
                     self.progress.emit(100, self.tr("字幕已下载"))
                     remember_media(subtitle_file, video_path)
                     self.finished.emit(self.task)
                     return
+
+            # 开工前先检查输出目标与受保护行，避免耗完音频提取与 ASR 才拒绝落盘
+            output_path = Path(self.task.output_path)
+            config = self.task.transcribe_config
+            pre_state, _pre_state_path = ProjectTranslationState.load(str(output_path), str(video_path))
+            self._validate_output_target(output_path, video_path, config, pre_state)
 
             self.progress.emit(0, self.tr("提取音频中"))
             logger.info(f"开始转换音频")
@@ -123,7 +145,6 @@ class TranscriptThread(CancellableThread):
             )
             temp_file.close()
             with measure_stage(logger, "audio_extraction"):
-                config = self.task.transcribe_config
                 preserve_audio = (config.transcribe_model == TranscribeModelEnum.FASTER_WHISPER
                                   and config.faster_whisper_ff_mdx_kim2
                                   and config.faster_whisper_preserve_source_audio)
@@ -153,18 +174,14 @@ class TranscriptThread(CancellableThread):
 
             # 保存字幕文件
             self.progress.emit(99, self.tr("保存字幕中"))
-            output_path = Path(self.task.output_path)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             check_cancelled()
             evidence_track = getattr(asr_data, "evidence_track", None)
             existing_state, state_path = ProjectTranslationState.load(str(output_path), str(video_path))
-            requested_dp = normalize_segmentation_backend(
-                getattr(config, "segmentation_backend", None)
-            ) == SEGMENTATION_BACKEND_DP_EXPERIMENTAL
             with existing_state.saving(state_path):
-                if (output_path.is_file() and (requested_dp or is_dp_segmented_track(evidence_track))
-                        and extract_protected_segment_ids(existing_state)):
-                    raise RuntimeError(self.tr("当前项目包含已人工编辑或冻结的字幕，禁止后台 DP 重分句自动覆盖"))
+                self._validate_output_target(
+                    output_path, video_path, config, existing_state, evidence_track=evidence_track
+                )
                 asr_data.to_srt(save_path=str(output_path))
                 if evidence_track is not None:
                     try:

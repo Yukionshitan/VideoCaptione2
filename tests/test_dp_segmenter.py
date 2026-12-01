@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import (
     ASRDataSeg,
     TIMING_ORIGIN_ESTIMATED,

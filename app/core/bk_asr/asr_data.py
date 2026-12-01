@@ -160,6 +160,12 @@ def _srt_layout_path(path):
     return Path(str(path) + ".layout.json")
 
 
+def _publish_subtitle_text(path: str, content: str) -> None:
+    from app.core.utils.atomic_io import atomic_write_text
+
+    atomic_write_text(path, content, encoding="utf-8")
+
+
 def _srt_layout_cache_path(content_sha256: str) -> Path:
     from app.config import CACHE_PATH
 
@@ -213,6 +219,37 @@ class ASRDataSeg:
         self.source_word_ids = [str(wid) for wid in (source_word_ids or ()) if wid]
         self.start_time = start_time
         self.end_time = end_time
+
+    def copy_with(self, **changes) -> "ASRDataSeg":
+        """Return a copy of this segment preserving all lineage and review metadata."""
+        fields = {
+            "text": self.text,
+            "start_time": self.start_time,
+            "end_time": self.end_time,
+            "translated_text": self.translated_text,
+            "corrected_text": self.corrected_text,
+            "translation_note": self.translation_note,
+            "original_asr_text": self.original_asr_text,
+            "segment_id": self.segment_id,
+            "source_gap_id": self.source_gap_id,
+            "translation_basis": self.translation_basis,
+            "basis_text": self.basis_text,
+            "basis_text_hash": self.basis_text_hash,
+            "basis_status": self.basis_status,
+            "edit_origin": self.edit_origin,
+            "review_status": self.review_status,
+            "translation_language": self.translation_language,
+            "row_version": self.row_version,
+            "timing_origin": self.timing_origin,
+            "source_word_ids": list(self.source_word_ids),
+        }
+        unknown = set(changes) - set(fields)
+        if unknown:
+            raise TypeError(
+                f"ASRDataSeg.copy_with() got unexpected keyword arguments: {sorted(unknown)}"
+            )
+        fields.update(changes)
+        return ASRDataSeg(**fields)
 
     def to_srt_ts(self) -> str:
         """Convert to SRT timestamp format"""
@@ -571,8 +608,7 @@ class ASRData:
             # 处理Windows长路径问题
             save_path = handle_long_path(save_path)
 
-            with open(save_path, "w", encoding="utf-8") as f:
-                f.write(srt_text)
+            _publish_subtitle_text(save_path, srt_text)
             self._save_ignored_rows(save_path, srt_text)
             if multiline:
                 _save_srt_layout(save_path, srt_text, layout, breaks)
@@ -714,8 +750,7 @@ class ASRData:
             # 处理Windows长路径问题
             save_path = handle_long_path(save_path)
 
-            with open(save_path, "w", encoding="utf-8") as f:
-                f.write(ass_content)
+            _publish_subtitle_text(save_path, ass_content)
             self._save_ignored_rows(save_path, ass_content)
         return ass_content
 

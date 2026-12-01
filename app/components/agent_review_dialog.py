@@ -143,6 +143,9 @@ class AgentReviewConfigDialog(QDialog):
         self.boost_audio_checkbox.setChecked(bool(cfg.agent_review_boost_audio.value))
         layout.addWidget(self.slice_audio_checkbox)
         layout.addWidget(self.boost_audio_checkbox)
+        self.high_priority_checkbox = CheckBox(self.tr("自动裁判仅发送高优先级项（手动多选不受限）"), self)
+        self.high_priority_checkbox.setChecked(cfg.agent_review_high_priority_only.value)
+        layout.addWidget(self.high_priority_checkbox)
 
         tip = CaptionLabel(
             self.tr("提示：即使未安装 agy 命令行，也可使用「导出核查包」把音频切片直接交给桌面版 Antigravity 试听，再点「导入裁决」一键应用。"),
@@ -207,4 +210,5 @@ class AgentReviewConfigDialog(QDialog):
         cfg.set(cfg.agent_review_custom_cmd, self.custom_cmd_edit.text().strip())
         cfg.set(cfg.agent_review_slice_audio, self.slice_audio_checkbox.isChecked())
         cfg.set(cfg.agent_review_boost_audio, self.boost_audio_checkbox.isChecked())
+        cfg.set(cfg.agent_review_high_priority_only, self.high_priority_checkbox.isChecked())
         self.accept()

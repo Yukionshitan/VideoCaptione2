@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 import wave
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.bk_asr.gap_review import (
     assign_gap_ids,

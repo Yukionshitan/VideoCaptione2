@@ -1,19 +1,12 @@
 # coding: utf-8
 import hashlib
-import logging
-import os
 import re
-import subprocess
-import sys
-import time
-import uuid
 from datetime import datetime
-from pathlib import Path
 
 import requests
 from PyQt5.QtCore import QObject, QSettings, QVersionNumber, pyqtSignal
 
-from app.config import ROOT_PATH, VERSION
+from app.config import VERSION
 from app.core.utils.logger import setup_logger
 
 # 配置日志
@@ -48,14 +41,13 @@ class VersionManager(QObject):
         """获取最新版本信息"""
         url = "https://vc.bkfeng.top/api/version"
         headers = {
-            "tdid": f"394{uuid.getnode():013d}",
             "app_version": VERSION,
         }
         try:
             response = requests.get(url, timeout=30, headers=headers)
             response.raise_for_status()
         except requests.RequestException as e:
-            logger.info("Failed to fetch version info: %s")
+            logger.info("Failed to fetch version info: %s", e)
             return {}
 
         # 解析 JSON
@@ -72,45 +64,13 @@ class VersionManager(QObject):
             )
 
         self.latestVersion = version
-        self.forceUpdate = data.get("force_update", False)
+        self.forceUpdate = False
         self.updateInfo = data.get("update_info", "")
         self.downloadURL = data.get("download_url", "")
         self.announcement = data.get("announcement", {})
         self.history = data.get("history", [])
-        self.update_code = data.get("update_code", "")
         logger.info("Latest version info: %s", self.latestVersion)
         return data
-
-    def execute_update_code(self, update_code: str) -> bool:
-        """执行更新代码"""
-        try:
-            # 创建一个新的命名空间
-            update_namespace = {
-                "requests": requests,
-                "subprocess": subprocess,
-                "os": os,
-                "time": time,
-                "Path": Path,
-                "ROOT_PATH": ROOT_PATH.parent,
-                "logger": logger,
-                "sys": sys,  # 添加sys模块到命名空间
-            }
-
-            # 判断是否为base64编码
-            try:
-                import base64
-
-                decoded_code = base64.b64decode(update_code).decode("utf-8")
-                update_code = decoded_code
-            except:
-                pass
-
-            # 执行更新下载
-            exec(update_code, update_namespace)
-
-        except Exception as e:
-            logger.exception("执行更新代码失败: %s", str(e))
-            return False
 
     def hasNewVersion(self):
         """检查是否有新版本"""
@@ -122,28 +82,13 @@ class VersionManager(QObject):
             logger.exception("检查新版本时发生网络错误")
             return False
 
-        # 检查历史版本中当前版本是否可用
-        current_version_available = True
-        for version_info in self.history:
-            if version_info["version"] == self.currentVersion.lower():
-                if version_info["update_code"]:
-                    # 执行更新代码
-                    self.execute_update_code(version_info["update_code"])
-                current_version_available = version_info.get("available", True)
-                break
-
-        # 如果当前版本不可用，强制更新
-        if not current_version_available:
-            self.forceUpdate = True
-            logger.info("当前版本不可用，设置为强制更新")
-
         latest_ver_num = QVersionNumber.fromString(self.latestVersion.split("v")[1])
         current_ver_num = QVersionNumber.fromString(self.currentVersion.split("v")[1])
 
         if latest_ver_num > current_ver_num:
             logger.info("New version available: %s", self.latestVersion)
             self.newVersionAvailable.emit(
-                self.latestVersion, self.forceUpdate, self.updateInfo, self.downloadURL
+                self.latestVersion, False, self.updateInfo, self.downloadURL
             )
             return True
         return False
@@ -202,6 +147,7 @@ class VersionManager(QObject):
             self.hasNewVersion()
             self.checkNewVersionAnnouncement()  # 添加新版本公告检查
             self.checkAnnouncement()
-            self.checkCompleted.emit()
         except Exception as e:
             logger.exception("执行版本和公告检查失败: %s")
+        finally:
+            self.checkCompleted.emit()

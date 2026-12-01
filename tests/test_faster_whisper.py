@@ -226,6 +226,28 @@ class OutputParserTests(unittest.TestCase):
 
 
 class UITests(unittest.TestCase):
+    def test_two_settings_pages_reject_missing_preset_once(self):
+        from PyQt5 import sip
+        from qfluentwidgets.common.config import QConfig
+        from app.common.config import cfg
+        from app.components.FasterWhisperSettingWidget import FasterWhisperSettingWidget
+        with (tempfile.TemporaryDirectory() as directory, patch.object(QConfig, "save"),
+              patch("app.components.FasterWhisperSettingWidget.MODEL_PATH", Path(directory)),
+              patch.object(FasterWhisperSettingWidget, "show_error_info") as error):
+            previous = cfg.faster_whisper_preset.value
+            pages = [FasterWhisperSettingWidget(), FasterWhisperSettingWidget()]
+            try:
+                cfg.set(cfg.faster_whisper_preset, "自定义")
+                error.reset_mock()
+                pages[0].preset_card.setCurrentText("兼容")
+                self.assertEqual(cfg.faster_whisper_preset.value, "自定义")
+                self.assertTrue(all(p.preset_card.comboBox.currentText() == "自定义" for p in pages))
+                error.assert_called_once()
+            finally:
+                for page in pages:
+                    sip.delete(page)
+                cfg.set(cfg.faster_whisper_preset, previous)
+
     def test_batch_controls_presets_and_task_configuration(self):
         from PyQt5.QtWidgets import QApplication
         from PyQt5 import sip
@@ -238,24 +260,27 @@ class UITests(unittest.TestCase):
         items = [getattr(type(cfg), name) for name in dir(type(cfg))]
         items = [item for item in items if hasattr(item, "serialize") and hasattr(item, "value")]
         original = [(item, item.value) for item in items]
-        with patch.object(QConfig, "save"):
+        model_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("large-v1", "large-v3-turbo", "large-v3"):
+            model = model_root / f"faster-whisper-{name}"
+            model.mkdir()
+            (model / "model.bin").touch()
+        with patch.object(QConfig, "save"), patch("app.components.FasterWhisperSettingWidget.MODEL_PATH", model_root):
             widget = FasterWhisperSettingWidget()
             try:
                 cfg.set(cfg.faster_whisper_preset, "兼容")
                 self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V1)
-                if (ROOT / "AppData/models/faster-whisper-large-v3-turbo/model.bin").is_file():
-                    cfg.set(cfg.faster_whisper_preset, "快速候选")
-                    self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3_TURBO)
-                    self.assertTrue(cfg.faster_whisper_batched.value)
-                    self.assertEqual(cfg.faster_whisper_batch_size.value, 4)
-                if (ROOT / "AppData/models/faster-whisper-large-v3/model.bin").is_file():
-                    cfg.set(cfg.faster_whisper_preset, "均衡候选")
-                    self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
-                    self.assertTrue(cfg.faster_whisper_batched.value)
-                    self.assertEqual(cfg.faster_whisper_batch_size.value, 16)
-                    cfg.set(cfg.faster_whisper_preset, "精度候选")
-                    self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
-                    self.assertFalse(cfg.faster_whisper_batched.value)
+                cfg.set(cfg.faster_whisper_preset, "快速候选")
+                self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3_TURBO)
+                self.assertTrue(cfg.faster_whisper_batched.value)
+                self.assertEqual(cfg.faster_whisper_batch_size.value, 4)
+                cfg.set(cfg.faster_whisper_preset, "均衡候选")
+                self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
+                self.assertTrue(cfg.faster_whisper_batched.value)
+                self.assertEqual(cfg.faster_whisper_batch_size.value, 16)
+                cfg.set(cfg.faster_whisper_preset, "精度候选")
+                self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
+                self.assertFalse(cfg.faster_whisper_batched.value)
                 cfg.set(cfg.faster_whisper_preset, "兼容")
                 cfg.set(cfg.faster_whisper_batch_size, 32)
                 self.assertEqual(cfg.faster_whisper_preset.value, "自定义")
@@ -279,9 +304,7 @@ class UITests(unittest.TestCase):
                 widget.resize(1100, 1500)
                 widget.show()
                 app.processEvents()
-                output = ROOT / "benchmarks" / "ui-settings.png"
-                output.parent.mkdir(exist_ok=True)
-                widget.grab().save(str(output))
+                self.assertTrue(widget.grab().save(str(model_root / "ui-settings.png")))
             finally:
                 sip.delete(widget)
                 for item, value in original:

@@ -33,6 +33,7 @@ from app.core.entities import (
     VIDEO_CODECS,
 )
 from app.core.task_factory import TaskFactory
+from app.core.utils.video_utils import is_audio_only_media
 from app.thread.video_synthesis_thread import VideoSynthesisThread
 
 
@@ -316,6 +317,15 @@ class VideoSynthesisInterface(QWidget):
                 parent=self,
             )
             return None
+        if is_audio_only_media(video_file) and self.subtitle_mode_combo.currentIndex() == 0:
+            InfoBar.warning(
+                self.tr("纯音频文件无法烧录硬字幕"),
+                self.tr("当前输入不含视频画面，已生成独立字幕文件，无需视频合成"),
+                duration=4000,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return None
         return TaskFactory.create_synthesis_task(
             video_file, subtitle_file,
             synthesis_config=SynthesisConfig(
@@ -380,6 +390,12 @@ class VideoSynthesisInterface(QWidget):
     def process(self):
         self.start_video_synthesis(need_create_task=False)
 
+    def closeEvent(self, event):
+        worker = getattr(self, "video_synthesis_thread", None)
+        if worker is not None and worker.isRunning():
+            worker.stop()
+        super().closeEvent(event)
+
     def on_video_synthesis_finished(self, task):
         self.set_processing(False)
         if not task.synthesis_config.need_video:
@@ -387,8 +403,15 @@ class VideoSynthesisInterface(QWidget):
             return
         if task.synthesis_config.soft_subtitle:
             self.task_progress.finish(self.tr("字幕文件已就绪"))
+            self.status_label.setToolTip(str(task.subtitle_path))
+            self.finished.emit()
+            InfoBar.success(
+                self.tr("字幕文件已就绪"), str(task.subtitle_path),
+                duration=4500, position=InfoBarPosition.TOP, parent=self,
+            )
             return
         self.task_progress.finish(self.tr("合成完成"))
+        self.finished.emit()
         self.open_video_folder()
         InfoBar.success(
             self.tr("成功"),

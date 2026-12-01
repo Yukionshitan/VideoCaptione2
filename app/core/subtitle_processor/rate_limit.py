@@ -18,6 +18,7 @@ from openai import APIConnectionError, RateLimitError
 
 
 OVERLOAD_STATUSES = (429, 503)
+MAX_RETRY_AFTER_SECONDS = 120.0
 
 
 def normalize_llm_credentials(base_url: Optional[str], api_key: Optional[str]) -> tuple[str, str]:
@@ -241,12 +242,22 @@ class RateLimitRegistry:
 class LLMRequestRunner:
     """Make every SDK request consume a permit and apply one retry policy per job."""
 
-    def __init__(self, bucket, stop_event, logger, *, stage: str, cancel_message: str):
+    def __init__(
+        self,
+        bucket,
+        stop_event,
+        logger,
+        *,
+        stage: str,
+        cancel_message: str,
+        max_retry_after: float = MAX_RETRY_AFTER_SECONDS,
+    ):
         self.bucket = bucket
         self.stop_event = stop_event
         self.logger = logger
         self.stage = stage
         self.cancel_message = cancel_message
+        self.max_retry_after = float(max_retry_after)
         self.fatal_error = None
         self.start_pass()
 
@@ -301,7 +312,20 @@ class LLMRequestRunner:
                         shared_cooldown = status in OVERLOAD_STATUSES
                         attempts = rate_retries if rate_limited else transient_retries
                         budget = max_rate_limit_retries if rate_limited else max_transient_retries
-                        delay = parse_retry_after(error, max_delay=threading.TIMEOUT_MAX - 1)
+                        raw_retry_after = parse_retry_after(error, max_delay=threading.TIMEOUT_MAX - 1)
+                        if raw_retry_after is not None and raw_retry_after > self.max_retry_after:
+                            if shared_cooldown:
+                                self._overload_status = status
+                            self.logger.warning(
+                                "LLM 服务端要求等待过久 stage=%s kind=%s status=%s retry_after=%.1fs cap=%.1fs",
+                                self.stage, metric_field, status, raw_retry_after, self.max_retry_after,
+                            )
+                            reason = f"HTTP {status}" if status else type(error).__name__
+                            raise BatchTransportError(
+                                f"LLM 服务限流等待时间过长（{reason}，服务端要求等待 {int(round(raw_retry_after))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）",
+                                status_code=status,
+                            ) from error
+                        delay = raw_retry_after
                         if delay is None:
                             base = {429: 8.0, 503: 15.0}.get(status, 1.5)
                             delay = compute_backoff(attempts, base=base, cap=90.0 if shared_cooldown else 8.0)
@@ -344,6 +368,37 @@ class LLMRequestRunner:
                 self.check_running()
 
 
+def _usage_int(obj: Any, attr: str) -> int:
+    if obj is None:
+        return 0
+    val = obj.get(attr, 0) if isinstance(obj, dict) else getattr(obj, attr, 0)
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def extract_cached_prompt_tokens(usage: Any) -> int:
+    """Extract server-side prompt-cache hit tokens across OpenAI, DeepSeek, Claude, and Gemini gateways."""
+    if usage is None:
+        return 0
+    details = (
+        usage.get("prompt_tokens_details")
+        if isinstance(usage, dict)
+        else getattr(usage, "prompt_tokens_details", None)
+    )
+    cached = _usage_int(details, "cached_tokens")
+    if cached > 0:
+        return cached
+    for field_name in ("prompt_cache_hit_tokens", "cache_read_input_tokens", "cached_tokens"):
+        cached = _usage_int(usage, field_name)
+        if cached > 0:
+            return cached
+    return 0
+
+
 @dataclass
 class TranslationMetrics:
     """Thread-safe observability counters for one translator execution."""
@@ -362,6 +417,7 @@ class TranslationMetrics:
     cache_misses: int = 0
     frozen_skips: int = 0
     prompt_tokens: int = 0
+    cached_prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     elapsed_seconds: float = 0.0
@@ -382,11 +438,15 @@ class TranslationMetrics:
         usage = getattr(response, "usage", None)
         if usage is None:
             return
-        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-        ct = int(getattr(usage, "completion_tokens", 0) or 0)
-        tt = int(getattr(usage, "total_tokens", 0) or (pt + ct))
+        pt = _usage_int(usage, "prompt_tokens")
+        ct = _usage_int(usage, "completion_tokens")
+        tt = _usage_int(usage, "total_tokens") or (pt + ct)
+        cached_pt = extract_cached_prompt_tokens(usage)
+        if pt > 0:
+            cached_pt = min(pt, cached_pt)
         with self._lock:
             self.prompt_tokens += pt
+            self.cached_prompt_tokens += cached_pt
             self.completion_tokens += ct
             self.total_tokens += tt
 
@@ -394,4 +454,7 @@ class TranslationMetrics:
         with self._lock:
             data = asdict(self)
         data.pop("_lock", None)
+        pt = int(data.get("prompt_tokens", 0) or 0)
+        cached_pt = int(data.get("cached_prompt_tokens", 0) or 0)
+        data["prompt_cache_hit_ratio"] = round(cached_pt / pt, 4) if pt > 0 else 0.0
         return data

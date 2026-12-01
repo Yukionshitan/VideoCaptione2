@@ -343,7 +343,11 @@ class HomeAndSettingsRedesignTests(_IsolatedUITestCase):
             vid.write_bytes(b"mp4")
             aud.write_bytes(b"wav")
 
-            with patch("app.view.task_creation_interface.RECENT_TASKS_PATH", recent_file):
+            model = Path(tmp) / "faster-whisper-large-v3-turbo"
+            model.mkdir()
+            (model / "model.bin").touch()
+            with (patch("app.view.task_creation_interface.RECENT_TASKS_PATH", recent_file),
+                  patch("app.components.FasterWhisperSettingWidget.MODEL_PATH", Path(tmp))):
                 home = TaskCreationInterface()
                 self._widgets.append(home)
 
@@ -420,15 +424,30 @@ class HomeAndSettingsRedesignTests(_IsolatedUITestCase):
         self.assertFalse(isDarkTheme())
         self.assertIn("black", settings.personalGroup.styleSheet().lower())
 
+        def wait_expand_done(card_widget, timeout_ms: int = 1200):
+            ani = getattr(card_widget, "expandAni", None)
+            if ani is not None and ani.state() == ani.Running:
+                loop = QEventLoop()
+                ani.finished.connect(loop.quit)
+                QTimer.singleShot(timeout_ms, loop.quit)
+                loop.exec_()
+                try:
+                    ani.finished.disconnect(loop.quit)
+                except TypeError:
+                    pass
+                self.app.processEvents()
+            else:
+                wait_ms(260)
+
         for card in expand_cards:
             header_h = card.card.height()
             self.assertEqual(card.height(), header_h)
             card.setExpand(True)
-            wait_ms(260)
+            wait_expand_done(card)
             self.assertTrue(card.isExpand)
             self.assertEqual(card.height(), header_h + card._content_height())
             card.setExpand(False)
-            wait_ms(260)
+            wait_expand_done(card)
             self.assertFalse(card.isExpand)
             self.assertEqual(card.height(), header_h)
 

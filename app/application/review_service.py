@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.application.subtitle_edit_service import SubtitleEditService
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
@@ -136,30 +136,38 @@ class ReviewService:
         self.workspace.dismiss_review_item(item_id)
 
     def dismiss_gap_cue(self, gap_id: str, cue: Any = None) -> None:
-        """Mark a gap candidate as dismissed in workspace scan rows and persisted gap records."""
+        self.dismiss_review_items((), gaps=((gap_id, cue),))
+
+    def dismiss_review_items(self, keys: Iterable[str], *, gaps: Iterable[Tuple[str, Any]] = ()) -> int:
+        """Dismiss alert IDs and gap records before notifying the review queues once."""
         if self.workspace.is_processing:
-            return
-        resolved_gap_id = str(gap_id or getattr(cue, "gap_id", "") or "").strip()
-        if cue is not None and hasattr(cue, "resolution"):
-            cue.resolution = "dismissed"
-        remaining = [
-            c
-            for c in self.workspace.gap_scan_rows
-            if c is not cue and (not resolved_gap_id or getattr(c, "gap_id", "") != resolved_gap_id)
-        ]
+            return 0
+        keys = tuple(keys)
+        gaps = tuple((str(gap_id or getattr(cue, "gap_id", "") or "").strip(), cue) for gap_id, cue in gaps)
+        added = self.workspace.dismiss_review_items(keys, notify=not gaps)
+        if gaps or (added and self.workspace.persistent_review_dismissals.intersection(keys)):
+            self.workspace.review_metadata_dirty = True
+        if not gaps:
+            return added
+
         records = {r["gap_id"]: dict(r) for r in self.workspace.gap_records if r.get("gap_id")}
-        if resolved_gap_id:
-            if hasattr(cue, "to_record"):
-                rec = dict(cue.to_record())
-                rec["resolution"] = "dismissed"
-                records[resolved_gap_id] = rec
-            elif resolved_gap_id in records:
-                records[resolved_gap_id]["resolution"] = "dismissed"
+        gap_ids = {gap_id for gap_id, _ in gaps if gap_id}
+        cue_ids = {id(cue) for _, cue in gaps if cue is not None}
+        for gap_id, cue in gaps:
+            if hasattr(cue, "resolution"):
+                cue.resolution = "dismissed"
+            if gap_id and hasattr(cue, "to_record"):
+                records[gap_id] = dict(cue.to_record(), resolution="dismissed")
+            elif gap_id in records:
+                records[gap_id]["resolution"] = "dismissed"
+        remaining = [cue for cue in self.workspace.gap_scan_rows
+                     if id(cue) not in cue_ids and getattr(cue, "gap_id", "") not in gap_ids]
         current = ASRData.from_json(self.model._data).segments if self.model is not None else []
         self.workspace.set_gap_review_state(
             sync_gap_records(records.values(), current),
             scan_rows=remaining,
         )
+        return added
 
     def undismiss_item(self, item_id: str) -> None:
         self.workspace.undismiss_review_item(item_id)
@@ -214,6 +222,7 @@ class ReviewService:
         target_language: str,
         current_alert_keys: Dict[str, str],
         auto_apply_confidences: Sequence[str] = ("high",),
+        allow_destructive_on_user_edited: bool = False,
     ) -> AgentApplyOutcome:
         """Apply an `AgentDecisionBundle` through `SubtitleWorkspace` with full undo snapshot."""
         new_data, remaining_gaps, updated_gap_records, summary = apply_agent_decisions_to_model_data(
@@ -226,6 +235,7 @@ class ReviewService:
             current_alert_keys=current_alert_keys,
             target_language=target_language,
             auto_apply_confidences=auto_apply_confidences,
+            allow_destructive_on_user_edited=allow_destructive_on_user_edited,
         )
 
         for advice in summary.advisories.values():

@@ -4,7 +4,9 @@
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
@@ -12,10 +14,12 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from qt_test_support import application as qt_application
 
 from app.application import ProjectService, ReviewService, SubtitleEditService
+from app.common.config import cfg
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, BASIS_STATUS_SOURCE_CHANGED
 from app.core.bk_asr.gap_verifier import GapReviewCue, TIER_AGREED
 from app.core.subtitle_workspace import SubtitleWorkspace
+from app.core.subtitle_processor.translation_state import ProjectTranslationState
 
 
 class ApplicationServicesTests(unittest.TestCase):
@@ -113,6 +117,211 @@ class ApplicationServicesTests(unittest.TestCase):
             self.assertEqual(saved.target_path, str(src))
             self.assertFalse(self.ws.dirty)
             self.assertEqual(self.ws.model._data["1"]["review_status"], "frozen")
+
+    def test_raw_reopen_recovers_draft_and_saves_formal_output(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cfg, "skip_nonverbal_translation", SimpleNamespace(value=True)):
+            raw = Path(tmp) / "demo.raw.srt"
+            original = ASRData([
+                ASRDataSeg("これが台詞です", 0, 1000),
+                ASRDataSeg("ああ ああああ", 1100, 2000),
+                ASRDataSeg("ああ、本当ですか？", 2100, 3000),
+            ]).to_srt()
+            raw.write_text(original, encoding="utf-8")
+            self.project.load_subtitle_project(str(raw))
+            self.assertEqual(self.ws.model._data["2"]["review_status"], "ignored")
+            self.assertNotEqual(self.ws.model._data["3"].get("review_status"), "ignored")
+            self.assertTrue(self.edit.update_translation(0, "真正的对白"))
+            self.assertEqual(self.edit.delete_rows([2]), 1)
+            self.project.save_review_draft()
+            self.assertEqual(raw.read_text(encoding="utf-8"), original)
+
+            reopened = SubtitleWorkspace(model=SubtitleTableModel(""))
+            reopened.project_service.load_subtitle_project(str(raw))
+            self.assertTrue(reopened.dirty)
+            self.assertEqual(reopened.model.rowCount(), 2)
+            self.assertEqual(reopened.model._data["1"]["translated_subtitle"], "真正的对白")
+            with self.assertRaisesRegex(ValueError, "原始转录字幕只能保存原文"):
+                reopened.project_service.save_project_subtitle(str(raw), layout="原文在上")
+            saved = reopened.project_service.save_project_subtitle(layout="原文在上", freeze_all=True)
+            self.assertEqual(Path(saved.target_path), raw.with_name("demo.srt"))
+            self.assertEqual(raw.read_text(encoding="utf-8"), original)
+            text = Path(saved.target_path).read_text(encoding="utf-8")
+            self.assertIn("真正的对白", text)
+            self.assertNotIn("ああ ああああ", text)
+
+    def test_draft_from_an_older_project_revision_does_not_replace_live_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "demo.srt"
+            ASRData([ASRDataSeg("元の台詞", 0, 1000)]).to_srt(save_path=str(source))
+            self.project.load_subtitle_project(str(source))
+            self.edit.update_original(0, "保存前の修正")
+            self.project.save_review_draft()
+            state, state_path = ProjectTranslationState.load(str(source))
+            state.save(state_path)
+
+            reopened = SubtitleWorkspace(model=SubtitleTableModel(""))
+            stale_drafts = []
+            reopened.review_draft_stale.connect(stale_drafts.append)
+            reopened.project_service.load_subtitle_project(str(source))
+            self.assertFalse(reopened.dirty)
+            self.assertEqual(reopened.model._data["1"]["original_subtitle"], "元の台詞")
+            self.assertEqual(len(stale_drafts), 1)
+            self.assertTrue(Path(stale_drafts[0]).is_file())
+
+    def test_failed_subtitle_replace_keeps_the_previous_file_and_pending_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "demo.srt"
+            ASRData([ASRDataSeg("元の台詞", 0, 1000)]).to_srt(save_path=str(source))
+            original = source.read_bytes()
+            self.project.load_subtitle_project(str(source))
+            self.edit.update_original(0, "保存待ちの修正")
+            with patch("app.core.bk_asr.asr_data.os.replace", side_effect=PermissionError("locked SRT")):
+                with self.assertRaises(PermissionError):
+                    self.project.save_project_subtitle()
+            self.assertEqual(source.read_bytes(), original)
+            self.assertTrue(self.ws.dirty)
+            self.assertTrue(self.project.save_review_draft())
+
+    def test_reopen_saved_review_and_import_bilingual_output_without_layout_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "demo.raw.srt"
+            ASRData([
+                ASRDataSeg("元の台詞", 0, 1000),
+                ASRDataSeg("削除した台詞", 1100, 2000),
+            ]).to_srt(save_path=str(raw))
+            original = raw.read_bytes()
+            self.project.load_subtitle_project(str(raw))
+            self.edit.update_translation(0, "正确的对白")
+            self.edit.update_translation(1, "应删除的对白")
+            self.ws.model._data["2"]["review_status"] = "pending"
+            self.project.save_project_subtitle(layout="译文在上")
+            self.edit.delete_rows([1])
+            self.edit.update_original(0, "修正した台詞")
+            self.edit.update_translation(0, "修正后的对白")
+            output = self.project.save_project_subtitle(layout="译文在上", freeze_all=True).target_path
+
+            for case in ("current", "legacy"):
+                with self.subTest(case=case), patch("app.config.CACHE_PATH", Path(tmp) / "empty-layout-cache"):
+                    if case == "legacy":
+                        state, state_path = ProjectTranslationState.load(str(raw))
+                        state.reviewed_subtitle = {}
+                        state.save(state_path)
+                    for path in (str(raw), output):
+                        reopened = SubtitleWorkspace(model=SubtitleTableModel(""))
+                        reopened.project_service.load_subtitle_project(path)
+                        self.assertEqual(reopened.model.rowCount(), 1)
+                        row = reopened.model._data["1"]
+                        self.assertEqual(row["original_subtitle"], "修正した台詞")
+                        self.assertEqual(row["translated_subtitle"], "修正后的对白")
+                        self.assertEqual(row["review_status"], "frozen")
+                        self.assertEqual(reopened.project_service.resolve_save_target(), output)
+            self.assertEqual(raw.read_bytes(), original)
+
+    def test_canonical_save_clears_older_stale_drafts_and_load_survives_draft_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "demo.srt"
+            other = Path(tmp) / "other.srt"
+            ASRData([ASRDataSeg("元の台詞", 0, 1000)]).to_srt(save_path=str(source))
+            ASRData([ASRDataSeg("別の台詞", 0, 1000)]).to_srt(save_path=str(other))
+
+            self.project.load_subtitle_project(str(source))
+            self.edit.update_original(0, "草稿一")
+            self.project.save_review_draft()
+            # Simulate an external state bump leaving an older revision draft behind
+            state, state_path = ProjectTranslationState.load(str(source))
+            state.save(state_path)
+
+            reopened = SubtitleWorkspace(model=SubtitleTableModel(""))
+            reopened.project_service.load_subtitle_project(str(source))
+            reopened.edit_service.update_original(0, "正式保存文本")
+            reopened.project_service.save_project_subtitle(freeze_all=False)
+
+            # Reopening after a canonical save must not emit stale draft warnings forever
+            stale_after_save = []
+            check_ws = SubtitleWorkspace(model=SubtitleTableModel(""))
+            check_ws.review_draft_stale.connect(stale_after_save.append)
+            check_ws.project_service.load_subtitle_project(str(source))
+            self.assertEqual(stale_after_save, [])
+
+            # Unwritable draft on a dirty project MUST abort switching so unsaved edits are never lost
+            from app.application.project_service import DraftSaveError
+
+            check_ws.edit_service.update_original(0, "临时改动")
+            with patch.object(check_ws.project_service, "save_review_draft", side_effect=OSError("disk readonly")):
+                with self.assertRaises(DraftSaveError):
+                    check_ws.project_service.load_subtitle_project(str(other))
+            self.assertEqual(check_ws.subtitle_path, str(source))
+            self.assertEqual(check_ws.model._data["1"]["original_subtitle"], "临时改动")
+
+            # Once clean (after saving), switching to another project succeeds normally
+            check_ws.project_service.save_project_subtitle(freeze_all=False)
+            loaded = check_ws.project_service.load_subtitle_project(str(other))
+            self.assertEqual(loaded.file_path, str(other))
+            self.assertEqual(check_ws.model._data["1"]["original_subtitle"], "別の台詞")
+
+    def test_close_save_for_monolingual_raw_subtitle_updates_raw_in_place(self):
+        from app.view.home_interface import HomeInterface
+        from app.view.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "episode.raw.srt"
+            ASRData([ASRDataSeg("誤認識の台詞", 0, 1000)]).to_srt(save_path=str(raw))
+            home = HomeInterface()
+            try:
+                home.subtitle_workspace.project_service.load_subtitle_project(str(raw), restore_reviewed=False)
+                home.stackedWidget.setCurrentWidget(home.asr_review_interface)
+                self.assertTrue(home.subtitle_workspace.edit_service.update_original(0, "正しい台詞"))
+                self.assertTrue(home.subtitle_workspace.dirty)
+
+                fake_win = SimpleNamespace(
+                    homeInterface=home,
+                    tr=lambda s: s,
+                )
+                with patch("app.view.main_window.QMessageBox") as prompt_cls:
+                    prompt = prompt_cls.return_value
+                    save_btn, discard_btn, cancel_btn = SimpleNamespace(setEnabled=lambda *_: None), object(), object()
+                    prompt.addButton.side_effect = [save_btn, object(), discard_btn, cancel_btn]
+                    prompt.clickedButton.return_value = save_btn
+                    ok = MainWindow._confirm_subtitle_close(fake_win)
+
+                self.assertTrue(ok)
+                self.assertFalse(home.subtitle_workspace.dirty)
+                self.assertIn("正しい台詞", raw.read_text(encoding="utf-8"))
+                self.assertFalse(raw.with_name("episode.srt").exists())
+            finally:
+                home.close()
+                home.deleteLater()
+
+    def test_close_during_review_saves_draft_and_reopens_with_last_edit(self):
+        from app.view.home_interface import HomeInterface
+        from app.view.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "demo.srt"
+            ASRData([ASRDataSeg("元の台詞", 0, 1000)]).to_srt(save_path=str(path))
+            original = path.read_bytes()
+            home = HomeInterface()
+            try:
+                ws = home.subtitle_workspace
+                ws.project_service.load_subtitle_project(str(path))
+                self.assertTrue(ws.edit_service.update_translation(0, "审校中修改"))
+                ws.set_processing(home.subtitle_review_interface, True)
+                window = SimpleNamespace(homeInterface=home, tr=lambda text: text)
+                with patch("app.view.main_window.QMessageBox") as prompt_cls:
+                    save_btn, draft_btn, discard_btn, cancel_btn = SimpleNamespace(setEnabled=lambda *_: None), object(), object(), object()
+                    prompt = prompt_cls.return_value
+                    prompt.addButton.side_effect = [save_btn, draft_btn, discard_btn, cancel_btn]
+                    prompt.clickedButton.return_value = draft_btn
+                    self.assertTrue(MainWindow._confirm_subtitle_close(window))
+                reopened = SubtitleWorkspace(model=SubtitleTableModel(""))
+                reopened.project_service.load_subtitle_project(str(path))
+                self.assertTrue(reopened.dirty)
+                self.assertEqual(reopened.model._data["1"]["translated_subtitle"], "审校中修改")
+                self.assertEqual(path.read_bytes(), original)
+            finally:
+                home.subtitle_workspace.set_processing(home.subtitle_review_interface, False)
+                home.close()
+                home.deleteLater()
 
 
 if __name__ == "__main__":

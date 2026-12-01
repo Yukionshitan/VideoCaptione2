@@ -43,6 +43,7 @@ from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
     StateConflictError,
     remember_translation_project,
+    resolve_project_source,
 )
 from app.core.task_factory import clean_subtitle_stem
 from app.core.utils.cancellation import check_cancelled
@@ -112,6 +113,7 @@ class PipelineRunResult:
     asr_data: ASRData
     saved_state_snapshot: Optional[Tuple[Path, int]] = None
     skipped_items: List[dict] = field(default_factory=list)
+    untranslated_rows: List[str] = field(default_factory=list)
 
 
 class SubtitlePipelineRunner:
@@ -149,7 +151,19 @@ class SubtitlePipelineRunner:
         ]
         failed_keys = {item["row_key"] for item in rows}
         explicit = task.skip_optimize_keys if stage == "optimize" else task.skip_translate_keys
-        eligible = {str(i) for i, seg in enumerate(data, 1) if seg.review_status != "ignored"}
+        target_lang = str(getattr(task.subtitle_config, "target_language", "") or "").strip()
+        eligible = set()
+        for i, seg in enumerate(data, 1):
+            if seg.review_status == "ignored":
+                continue
+            if stage == "optimize" and seg.review_status == "frozen":
+                continue
+            if stage == "translate" and seg.review_status == "frozen":
+                if (seg.translated_text or "").strip() and (
+                    not target_lang or not seg.translation_language or seg.translation_language == target_lang
+                ):
+                    continue
+            eligible.add(str(i))
         if automatic and eligible and eligible <= failed_keys and failed_keys.difference(explicit):
             raise SubtitleProcessError(
                 f"{stage_display_name(stage)}全部失败：{rows[0]['reason']}",
@@ -494,6 +508,9 @@ class SubtitlePipelineRunner:
             current_stage = "save"
             check_cancelled()
             self._emit_progress(99, "正在保存字幕")
+            if subtitle_config.need_translate and subtitle_config.target_language:
+                lang = subtitle_config.target_language
+                project_state.target_language = str(getattr(lang, "value", lang) or "").strip()
             project_state.sync_from_segments(asr_data.segments, action="translate")
             bound_evidence = None
 
@@ -506,12 +523,17 @@ class SubtitlePipelineRunner:
                 except OSError as exc:
                     logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
 
+            Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
             with project_state.saving(state_path, on_saved=save_bound_evidence):
                 asr_data.save(
                     save_path=task.output_path,
                     ass_style=subtitle_config.subtitle_style,
                     layout=subtitle_config.subtitle_layout,
                 )
+                raw_source = Path(resolve_project_source(subtitle_path, media_path)).resolve()
+                output = Path(task.output_path).resolve()
+                if raw_source != output and raw_source.is_file():
+                    project_state.record_reviewed_subtitle(raw_source, output, [seg.segment_id for seg in asr_data.segments])
                 try:
                     evidence_track, ev_path = load_project_evidence(subtitle_path, media_path)
                     if (
@@ -537,7 +559,11 @@ class SubtitlePipelineRunner:
             self.deps.remember_media_fn(task.output_path, media_path)
             remember_translation_project(task.output_path, subtitle_path, media_path)
 
-            if subtitle_config.need_translate and subtitle_config.export_all_layouts:
+            if (
+                subtitle_config.need_translate
+                and subtitle_config.export_all_layouts
+                and not getattr(task, "stage_for_review", False)
+            ):
                 export_dir = Path(task.output_path).parent
                 primary_resolved = Path(task.output_path).resolve()
                 for subtitle_layout in ("原文在上", "译文在上", "仅原文", "仅译文"):
@@ -562,6 +588,16 @@ class SubtitlePipelineRunner:
                 except OSError as exc:
                     logger.warning("清理临时断句文件失败 %s: %s", split_path, exc)
 
+            untranslated_rows: List[str] = []
+            if subtitle_config.need_translate and subtitle_config.subtitle_layout != "仅原文":
+                untranslated_rows = [
+                    str(i)
+                    for i, seg in enumerate(asr_data.segments, 1)
+                    if seg.review_status != "ignored"
+                    and (seg.text or "").strip()
+                    and not (seg.translated_text or "").strip()
+                ]
+
             check_cancelled()
             self._emit_progress(100, "优化完成")
             logger.info("优化完成")
@@ -571,6 +607,7 @@ class SubtitlePipelineRunner:
                 asr_data=asr_data,
                 saved_state_snapshot=saved_snapshot,
                 skipped_items=skipped_items,
+                untranslated_rows=untranslated_rows,
             )
         except Exception as exc:
             exc._pipeline_stage = current_stage  # type: ignore[attr-defined]

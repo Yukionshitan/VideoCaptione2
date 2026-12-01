@@ -103,13 +103,13 @@ def _run_cli_process(argv: Sequence[str], *, run_process_fn: Callable = run_proc
     )
 
 
-def resolve_agent_cli_executable(
+def _resolve_agent_cli_with_version(
     exe_name: str,
     *,
     candidate_paths_fn: Callable[[str], List[Path]] = _candidate_cli_paths,
     run_process_fn: Callable = run_process,
-) -> Optional[str]:
-    """Find a working CLI, including a native executable shadowed by a broken wrapper."""
+) -> Tuple[Optional[str], str]:
+    """Find a working CLI executable and capture its `--version` summary in a single probe."""
     paths = [shutil.which(exe_name)]
     if os.name == "nt":
         paths.append(shutil.which(f"{exe_name}.exe"))
@@ -125,16 +125,36 @@ def resolve_agent_cli_executable(
                 [executable, "--version"],
                 run_process_fn=run_process_fn,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=4,
                 creationflags=HIDDEN,
             )
         except (OSError, ValueError, subprocess.TimeoutExpired):
             continue
         if result.returncode == 0:
-            return executable
-    return None
+            raw_out = getattr(result, "stdout", None) or getattr(result, "stderr", None) or ""
+            out = str(raw_out).strip().splitlines()
+            first_line = out[0].strip() if out else ""
+            return executable, first_line
+    return None, ""
+
+
+def resolve_agent_cli_executable(
+    exe_name: str,
+    *,
+    candidate_paths_fn: Callable[[str], List[Path]] = _candidate_cli_paths,
+    run_process_fn: Callable = run_process,
+) -> Optional[str]:
+    """Find a working CLI, including a native executable shadowed by a broken wrapper."""
+    executable, _ = _resolve_agent_cli_with_version(
+        exe_name,
+        candidate_paths_fn=candidate_paths_fn,
+        run_process_fn=run_process_fn,
+    )
+    return executable
 
 
 def _split_cli_template(template: str) -> List[str]:
@@ -175,7 +195,8 @@ def probe_agent_cli(
     backend: str,
     *,
     custom_template: str = "",
-    resolve_fn: Callable[[str], Optional[str]] = resolve_agent_cli_executable,
+    resolve_fn: Optional[Callable[[str], Optional[str]]] = None,
+    candidate_paths_fn: Callable[[str], List[Path]] = _candidate_cli_paths,
     run_process_fn: Callable = run_process,
 ) -> Tuple[bool, str]:
     """Quick non-mutating health check (`--version`) for a configured Agent CLI backend."""
@@ -196,6 +217,15 @@ def probe_agent_cli(
     exe_name = exe_map.get(backend)
     if not exe_name:
         return False, f"未知后端：{backend}"
+    if resolve_fn is None or resolve_fn is resolve_agent_cli_executable:
+        resolved, first_line = _resolve_agent_cli_with_version(
+            exe_name,
+            candidate_paths_fn=candidate_paths_fn,
+            run_process_fn=run_process_fn,
+        )
+        if not resolved:
+            return False, f"未检测到 `{exe_name}`，请先安装对应 CLI"
+        return True, f"可用：{first_line or resolved}"
     resolved = resolve_fn(exe_name)
     if not resolved:
         return False, f"未检测到 `{exe_name}`，请先安装对应 CLI"
@@ -505,6 +535,18 @@ def _publish_agent_cli_result(pack: AgentReviewPackInfo, bundle: AgentDecisionBu
     )
 
 
+def _agent_failure_hint(stdout: str, stderr: str, *, pack_dir: Optional[Path] = None) -> str:
+    output = f"{stderr[-6000:]}\n{stdout[-6000:]}".casefold()
+    if any(marker in output for marker in ("usage limit", "quota exceeded", "resource_exhausted", "too many requests")):
+        return "Agent 服务配额或请求频率受限，请等待额度恢复，或在配置中选择其他后端。"
+    if any(marker in output for marker in ("headless mode cannot prompt", "permission denied", "auto-denied")):
+        dir_hint = f"（核查目录：{pack_dir}）" if pack_dir is not None else ""
+        return f"Agent 拒绝读取或写入核查包{dir_hint}。请在对应 CLI 中放行该目录的读写权限。"
+    if any(marker in output for marker in ("unexpected eof", "closed network connection", "connection reset", "proxyconnect")):
+        return "Agent 与服务端的连接中断，请检查网络或代理后重试。"
+    return ""
+
+
 def run_agent_cli(
     backend: str,
     pack_info: AgentReviewPackInfo,
@@ -599,7 +641,9 @@ def run_agent_cli(
             err_tail,
             out_tail,
         )
-        raise RuntimeError(f"{label} 运行失败（退出码 {proc.returncode}）。{tail}")
+        hint = _agent_failure_hint(proc.stdout or "", proc.stderr or "", pack_dir=Path(pack_info.pack_dir))
+        detail = f"{hint}\n原始输出：{tail}" if (hint and tail) else (hint or tail)
+        raise RuntimeError(f"{label} 运行失败（退出码 {proc.returncode}）。{detail}")
 
     def check_batch(bundle: AgentDecisionBundle) -> AgentDecisionBundle:
         if bundle.batch_id != pack_info.batch_id:
@@ -651,7 +695,9 @@ def run_agent_cli(
         stderr_tail,
         stdout_tail,
     )
-    summary_tail = (stderr_tail or stdout_tail)[-300:]
+    raw_tail = (stderr_tail or stdout_tail)[-300:]
+    hint = _agent_failure_hint(proc.stdout or "", proc.stderr or "", pack_dir=Path(pack_info.pack_dir))
+    summary_tail = f"{hint}\n原始输出：{raw_tail}" if (hint and raw_tail) else (hint or raw_tail)
     raise RuntimeError(
         f"{label} 未生成有效的 decisions.json（退出码 {proc.returncode}）。"
         + (f"\n输出摘要：{summary_tail}" if summary_tail else "")

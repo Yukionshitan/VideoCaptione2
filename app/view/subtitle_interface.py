@@ -283,7 +283,7 @@ class SubtitleInterface(QWidget):
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(10)
         subtitle_hint = (
-            self.tr("配置翻译参数与文稿提示 · 完成后自动进入「4 字幕核查」")
+            self.tr("配置翻译参数与文稿提示 · 完成后自动进入「字幕审校」")
             if self._delegate_review_to_parent
             else self.tr("点击「试听」听原声 · 双击编辑 · Esc 停止试听")
         )
@@ -606,9 +606,9 @@ class SubtitleInterface(QWidget):
         save_menu.addAction(export_all_action)
 
         if self._delegate_review_to_parent:
-            self.go_review_button = PushButton(FIF.SEARCH, self.tr("前往核查"), self)
+            self.go_review_button = PushButton(FIF.SEARCH, self.tr("前往审校"), self)
             self.go_review_button.setFixedHeight(CONTROL_HEIGHT)
-            self.go_review_button.setToolTip(self.tr("进入「4 字幕核查」查看漏句复查、异常核查与译文对比"))
+            self.go_review_button.setToolTip(self.tr("进入「字幕审校」查看漏句复查、异常核查与译文对比"))
             self.go_review_button.clicked.connect(self.go_to_review_requested.emit)
             self.page_header.actions.addWidget(self.go_review_button)
 
@@ -706,14 +706,20 @@ class SubtitleInterface(QWidget):
         )
         self.audition_button.setToolTip(self.tr("试听当前选中行原声 (Space / Alt+P，Esc 停止)"))
         self.audition_button.clicked.connect(lambda: self.audition_row())
-        bar_layout.addWidget(self.audition_button)
+        if self._delegate_review_to_parent:
+            self.audition_button.hide()
+        else:
+            bar_layout.addWidget(self.audition_button)
 
         self.retranscribe_button = TransparentPushButton(FIF.MICROPHONE, self.tr("重听"), self.command_bar)
         self.retranscribe_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.retranscribe_button, 12)
         self.retranscribe_button.setToolTip(self.tr("使用本地双模型（Whisper + Qwen3-ASR）重新识别选中行原声"))
         self.retranscribe_button.clicked.connect(lambda: self.retranscribe_selected_rows())
-        bar_layout.addWidget(self.retranscribe_button)
+        if self._delegate_review_to_parent:
+            self.retranscribe_button.hide()
+        else:
+            bar_layout.addWidget(self.retranscribe_button)
 
         self.settings_button = TransparentToolButton(FIF.SETTING, self.command_bar)
         self.settings_button.setFixedSize(COMPACT_CONTROL_HEIGHT, COMPACT_CONTROL_HEIGHT)
@@ -751,6 +757,7 @@ class SubtitleInterface(QWidget):
         self.model.layoutChanged.connect(self._refresh_review_ui)
         self.model.modelReset.connect(self._refresh_review_ui)
         self.model.dataChanged.connect(self._on_table_data_changed)
+        self.workspace.project_about_to_change.connect(self._commit_subtitle_editor)
 
         self.subtitle_table.setWordWrap(True)
         self.subtitle_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -830,7 +837,8 @@ class SubtitleInterface(QWidget):
         self._refresh_review_ui()
 
     def _on_table_data_changed(self, top_left, bottom_right, roles):
-        if not self.is_processing:
+        is_data_edit = (not roles) or (Qt.EditRole in roles)
+        if not self.is_processing and is_data_edit:
             self._dirty = True
         if bottom_right.column() >= 2:
             if self.is_processing or self._is_tab_sleeping():
@@ -874,7 +882,11 @@ class SubtitleInterface(QWidget):
         self.filter_untranslated_btn.setVisible(counts["untranslated"] > 0 or self._review_filter == "untranslated")
         self.adopt_all_corrected_btn.setVisible(counts["corrected"] > 0)
         self.translate_untranslated_btn.setVisible(counts["untranslated"] > 0)
-        self.review_bar.setVisible(counts["total"] > 0 and (has_review_items or self._review_filter != "all"))
+        if self._delegate_review_to_parent:
+            # 审校操作已统一收口至「字幕审校」页，翻译页仅在存在处理失败行时显示筛选条
+            self.review_bar.setVisible(counts["total"] > 0 and (counts["failed"] > 0 or self._review_filter != "all"))
+        else:
+            self.review_bar.setVisible(counts["total"] > 0 and (has_review_items or self._review_filter != "all"))
         self._apply_review_filter(groups)
         if self._pending_synthesis is not None:
             self._refresh_confirm_banner(counts)
@@ -963,6 +975,9 @@ class SubtitleInterface(QWidget):
         note = (seg.get("translation_note") or "").strip()
         gap_pending = (seg.get("review_status") != "ignored" and bool(seg.get("source_gap_id"))
                        and not (seg.get("translated_subtitle") or "").strip())
+        if self._delegate_review_to_parent and not row_err:
+            self.row_detail_card.hide()
+            return
         if not (row_err or corrected or note or gap_pending):
             self.row_detail_card.hide()
             return
@@ -1162,18 +1177,33 @@ class SubtitleInterface(QWidget):
         self.prompt_button.set_active_highlight(has_prompt)
         self.prompt_button.setText(self.tr("文稿提示 · 已设") if has_prompt else self.tr("文稿提示"))
 
-    def set_task(self, task: SubtitleTask):
+    def set_task(self, task: SubtitleTask, *, reuse_loaded_project: bool = False):
         """设置任务并更新UI"""
         if self.is_processing:
             return False
+        if reuse_loaded_project:
+            return self.load_subtitle_file(task.subtitle_path, task=task, reuse_loaded_project=True)
         return self.update_info(task)
 
     def update_info(self, task: SubtitleTask):
         """更新页面信息"""
         return self.load_subtitle_file(task.subtitle_path, task=task)
 
+    def _host_busy_reason(self, media_path=None):
+        parent = self.parentWidget()
+        while parent is not None:
+            busy_fn = getattr(parent, "busy_reason", None)
+            if callable(busy_fn):
+                return busy_fn(media_path=media_path)
+            parent = parent.parentWidget()
+        return None
+
     def start_subtitle_optimization(self, need_create_task=True, *, skip_failed_rows: bool = False):
         if self.is_processing:
+            return
+        host_busy = self._host_busy_reason(media_path=self._resolve_audition_media())
+        if host_busy:
+            InfoBar.warning(self.tr("任务处理中"), host_busy, duration=3000, parent=self)
             return
         # 检查是否有任务
         if not self.subtitle_path:
@@ -1182,6 +1212,7 @@ class SubtitleInterface(QWidget):
             )
             return
         self._commit_subtitle_editor()
+        self.workspace.editing_source_subtitle = False
         self._clear_confirm_state()
         self._clear_failure_state(clear_skips=False)
         self._last_skipped_rows = []
@@ -1388,9 +1419,18 @@ class SubtitleInterface(QWidget):
             return
         if getattr(worker, "saved_state_snapshot", None) is not None:
             self._state_snapshot = worker.saved_state_snapshot
+            self.project_service.note_pipeline_output(output_path)
+        if output_path:
+            self.workspace.work_output_path = output_path
+            self.workspace.publish_output_path = self.project_service.resolve_save_target(publish=True) or output_path
+        task_cfg = getattr(self.task, "subtitle_config", None)
+        if task_cfg is not None and getattr(task_cfg, "need_translate", False) and getattr(task_cfg, "target_language", None):
+            lang_val = task_cfg.target_language
+            self.workspace.target_language = str(getattr(lang_val, "value", lang_val) or "").strip()
         skipped = list(self._last_skipped_rows)
         self._last_skipped_rows = []
         self._dirty = False
+        self.project_service.clear_review_drafts()
         self._clear_failure_state(clear_skips=True)
         self.set_processing(False)
         counts = self.model.review_counts()
@@ -1417,14 +1457,14 @@ class SubtitleInterface(QWidget):
             if self._delegate_review_to_parent:
                 self._clear_confirm_state()
                 self._pending_synthesis = (video_path, output_path)
-                self.task_progress.finish(self.tr("翻译完成，进入字幕核查"))
+                self.task_progress.finish(self.tr("翻译完成，进入字幕审校"))
                 summary_msg = (
-                    self.tr("翻译已完成（") + "，".join(notes) + self.tr("），已进入「4 字幕核查」")
+                    self.tr("翻译已完成（") + "，".join(notes) + self.tr("），已进入「字幕审校」")
                     if notes
-                    else self.tr("字幕翻译完成，已自动进入「4 字幕核查」")
+                    else self.tr("字幕翻译完成，已自动进入「字幕审校」")
                 )
                 InfoBar.success(
-                    self.tr("翻译完成，进入核查"),
+                    self.tr("翻译完成，进入审校"),
                     summary_msg,
                     duration=5000 if notes else 3500,
                     position=InfoBarPosition.BOTTOM,
@@ -1466,10 +1506,12 @@ class SubtitleInterface(QWidget):
             parent=self.parent(),
         )
 
-    def _resolve_save_target(self) -> str | None:
-        return self.project_service.resolve_save_target()
+    def _resolve_save_target(self, *, publish: bool = False) -> str | None:
+        return self.project_service.resolve_save_target(publish=publish)
 
-    def save_current_subtitle(self, *, notify: bool = True, freeze_all: bool = False) -> str | None:
+    def save_current_subtitle(
+        self, *, notify: bool = True, freeze_all: bool = False, publish: bool = False
+    ) -> str | None:
         """将当前表格中的最新修改同步保存到主输出字幕文件，并持久化项目审校/冻结状态。"""
         if self.is_processing:
             return None
@@ -1478,7 +1520,7 @@ class SubtitleInterface(QWidget):
             if notify:
                 InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
             return None
-        target_path = self._resolve_save_target()
+        target_path = self._resolve_save_target(publish=publish)
         if not target_path:
             return None
         return self._save_project_subtitle(target_path, notify=notify, freeze_all=freeze_all)
@@ -1526,7 +1568,7 @@ class SubtitleInterface(QWidget):
             if self._pending_synthesis
             else (getattr(self.task, "video_path", None) or self._resolve_audition_media())
         )
-        output_path = self.save_current_subtitle(notify=False, freeze_all=True)
+        output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=True)
         if not output_path:
             return
         self._clear_confirm_state()
@@ -1659,10 +1701,10 @@ class SubtitleInterface(QWidget):
         detail = self._pending_error_detail or {}
         self._pending_error_detail = None
         self._last_error_detail = detail if detail else None
+        self._populate_failure_banner(error, detail)
         self.set_processing(False)
         self.task_progress.fail(self.tr("处理失败"))
         self.status_label.setToolTip(error)
-        self._populate_failure_banner(error, detail)
         stage_name = stage_display_name(detail.get("stage", "")) if detail.get("stage") else self.tr("优化")
         title = f"{stage_name}失败" if not stage_name.endswith("失败") else stage_name
         toast_msg = self.failure_summary_label.text() or error
@@ -1781,12 +1823,21 @@ class SubtitleInterface(QWidget):
         else:  # Linux
             subprocess.run(["xdg-open", target_dir])
 
-    def load_subtitle_file(self, file_path, layout=None, *, task=None):
+    def load_subtitle_file(self, file_path, layout=None, *, task=None, reuse_loaded_project=False):
         if self.is_processing:
             return False
+        if not reuse_loaded_project and task is None:
+            host_busy = self._host_busy_reason()
+            if host_busy:
+                InfoBar.warning(self.tr("任务处理中"), host_busy, duration=3000, parent=self)
+                return False
+        self._commit_subtitle_editor()
         self.stop_audition()
         try:
-            self.project_service.load_subtitle_project(file_path, layout=layout, task=task)
+            if reuse_loaded_project and task is not None and self.project_service.reuse_loaded_project(task):
+                self._clear_failure_state(clear_skips=True)
+            else:
+                self.project_service.load_subtitle_project(file_path, layout=layout, task=task)
         except Exception as error:
             title = self.tr("无法启动任务") if task is not None else self.tr("导入失败")
             InfoBar.error(title, str(error), duration=5000, parent=self)
@@ -2201,8 +2252,9 @@ class SubtitleInterface(QWidget):
                 cur = self._current_row()
                 rows = [cur] if cur >= 0 else []
         outcome = self.dialog_coordinator.open_row_retranscribe_dialog(rows or ())
-        if outcome.should_retranslate and outcome.applied_rows:
-            self.retranslate_selected_rows(outcome.applied_rows)
+        retranslate_targets = outcome.rows_to_retranslate or outcome.applied_rows
+        if outcome.should_retranslate and retranslate_targets:
+            self.retranslate_selected_rows(retranslate_targets)
 
     def _apply_retranscribed_rows(
         self,

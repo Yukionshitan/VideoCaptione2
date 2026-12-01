@@ -6,13 +6,13 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Set, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Union
 
 import retry
 from openai import OpenAI
 
 from app.config import CACHE_PATH
-from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, compute_basis_status
 from app.core.storage.cache_manager import CacheManager
 from app.core.subtitle_processor.errors import (
     RowFailure,
@@ -515,26 +515,23 @@ class SubtitleOptimizer:
         original_segments: List[ASRDataSeg],
         optimized_dict: Dict[str, str],
     ) -> List[ASRDataSeg]:
-        """创建新的字幕段"""
-        return [
-            ASRDataSeg(
-                text=optimized_dict.get(str(i), seg.text),
-                start_time=seg.start_time,
-                end_time=seg.end_time,
-                translated_text=seg.translated_text,
-                corrected_text=seg.corrected_text,
-                translation_note=seg.translation_note,
-                segment_id=seg.segment_id,
-                source_gap_id=seg.source_gap_id,
-                translation_language=seg.translation_language,
-                translation_basis=seg.translation_basis,
-                basis_text=seg.basis_text,
-                basis_text_hash=seg.basis_text_hash,
-                edit_origin=seg.edit_origin,
-                review_status=seg.review_status,
-            )
-            for i, seg in enumerate(original_segments, 1)
-        ]
+        """创建新的字幕段，保留原始 ASR 听写、行版本与词级血缘字段。"""
+        result: List[ASRDataSeg] = []
+        for i, seg in enumerate(original_segments, 1):
+            new_text = optimized_dict.get(str(i), seg.text)
+            changes: Dict[str, Any] = {"text": new_text}
+            if not seg.original_asr_text:
+                changes["original_asr_text"] = seg.text
+            if new_text != seg.text and seg.translated_text:
+                changes["basis_status"] = compute_basis_status(
+                    new_text,
+                    translated_text=seg.translated_text,
+                    translation_basis=seg.translation_basis,
+                    basis_text_hash=seg.basis_text_hash,
+                    corrected_text=seg.corrected_text,
+                )
+            result.append(seg.copy_with(**changes))
+        return result
 
     def stop(self):
         """停止优化器"""

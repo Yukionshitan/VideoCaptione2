@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.bk_asr.row_retranscriber import RowRetranscribeResult, retranscribe_subtitle_rows
 from app.core.subtitle_processor.cast_validator import (
@@ -317,7 +319,7 @@ class RowRetranscriberAndUITests(unittest.TestCase):
                  patch("app.core.bk_asr.row_retranscriber._extract_row_clip", side_effect=fake_extract), \
                  patch("app.core.bk_asr.row_retranscriber._whisper_clips", side_effect=fake_whisper), \
                  patch("app.core.bk_asr.row_retranscriber._qwen_clips", side_effect=fake_qwen), \
-                 patch("pathlib.Path.is_file", return_value=True):
+                 patch("app.core.bk_asr.row_retranscriber.resolve_qwen_model_dir", return_value=Path(tmp)):
                 results = retranscribe_subtitle_rows(
                     str(media),
                     [

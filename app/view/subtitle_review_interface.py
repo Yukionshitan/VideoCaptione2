@@ -7,6 +7,8 @@ Chinese-context candidate comparison for non-source-language speakers.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,7 @@ import subprocess
 import sys
 from typing import Any, List, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QEvent, QItemSelectionModel, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QBrush, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemDelegate,
@@ -25,6 +27,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
+    QMessageBox,
     QShortcut,
     QSizePolicy,
     QSplitter,
@@ -76,6 +79,7 @@ from app.components.page_style import (
     rgba_css,
 )
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.subtitle_processor.subtitle_cleaner import is_untranslated_vocal_loop
 from app.core.bk_asr.asr_evidence import load_project_evidence
 from app.core.bk_asr.asr_verifier import (
     ASRVerifier,
@@ -90,7 +94,12 @@ from app.core.bk_asr.gap_review import (
     save_gap_store,
     sync_gap_records,
 )
-from app.core.bk_asr.row_retranscriber import MultiPassCandidate, MultiPassRowResult
+from app.core.bk_asr.row_retranscriber import (
+    MultiPassCandidate,
+    MultiPassRowResult,
+    RowRetranscribeResult,
+    relisten_span_key,
+)
 from app.core.bk_asr.gap_verifier import GapReviewCue
 from app.core.entities import OutputSubtitleFormatEnum, SupportedSubtitleFormats
 from app.core.subtitle_media import MEDIA_SUFFIXES, find_media, remember_media
@@ -114,11 +123,13 @@ from app.core.subtitle_processor.agent_reviewer import (
     select_agent_review_items,
     validate_agent_manifest_items,
 )
+from app.core.subtitle_processor.agent_review.packer import managed_cli_pack_root
 from app.core.subtitle_processor.review_assistant import (
     CATEGORY_ALIGNMENT,
     CATEGORY_MISSING,
     CATEGORY_RECOGNITION,
     CATEGORY_TRANSLATION,
+    is_chinese_target_language,
     PRIORITY_HIGH,
     PRIORITY_LABELS,
     PRIORITY_LOW,
@@ -150,6 +161,7 @@ from app.components.subtitle_table_model import (
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory, clean_subtitle_stem
 from app.core.utils.get_subtitle_style import get_subtitle_style
+from app.core.utils.video_utils import is_audio_only_media
 from app.thread.retranslate_rows_thread import RetranslateRowsThread
 
 
@@ -174,6 +186,8 @@ class SubtitleReviewInterface(QWidget):
     """Dedicated `4 字幕核查` workbench uniting ASR anomaly/gap checks and translation QA."""
 
     finished = pyqtSignal(str, str)
+    review_completed = pyqtSignal(str)
+    batch_review_confirmed = pyqtSignal(str)
 
     def __init__(
         self,
@@ -208,14 +222,17 @@ class SubtitleReviewInterface(QWidget):
         self.review_service = workspace.review_service
 
         self._queue_filter = "all"
+        self._merged_repetition_dismissals = {}
         self._queue_refresh_pending = False
         self._syncing_selection = False
         self._all_items: List[ReviewQueueItem] = []
         self._visible_items: List[ReviewQueueItem] = []
         self._selected_item: Optional[ReviewQueueItem] = None
         self._compare_cache: dict[str, tuple[tuple, str]] = {}
+        self._persisted_compare_cache: dict[str, str] = {}
         self._compare_request: Optional[tuple[str, tuple, str, str]] = None
         self._multipass_cache: dict[int, tuple[tuple, MultiPassRowResult]] = {}
+        self._persisted_relisten_cache: dict[str, MultiPassRowResult | RowRetranscribeResult] = {}
         self._multipass_target: Optional[tuple[int, tuple]] = None
         self._audition_row = -1
         self._local_worker: Optional[
@@ -247,6 +264,8 @@ class SubtitleReviewInterface(QWidget):
         self._setup_signals()
         self._sync_processing_controls()
         self._refresh_confirm_action_text()
+        self._refresh_save_state_label()
+        self._reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
         apply_page_font(self)
 
@@ -263,7 +282,7 @@ class SubtitleReviewInterface(QWidget):
 
         self.page_header = PageHeader(
             self.tr("字幕审校"),
-            self.tr("复核中文译文质量、专名一致性与 Agent 审校 · 确认无误后导出或合成视频"),
+            self.tr("复核译文校正、漏句与 ASR 异常 · 支持核查清单多选批量处理"),
             self,
         )
         self._setup_header_actions()
@@ -277,6 +296,9 @@ class SubtitleReviewInterface(QWidget):
         _connect_theme_listener(self, self._apply_theme_style)
 
     def _setup_header_actions(self) -> None:
+        self.save_state_label = CaptionLabel("", self.page_header)
+        self.page_header.actions.addWidget(self.save_state_label)
+
         save_menu = RoundMenu(parent=self)
         save_menu.view.setMaxVisibleItems(10)
         save_current_action = Action(FIF.SAVE, self.tr("保存当前字幕 (Ctrl+S)"))
@@ -317,7 +339,7 @@ class SubtitleReviewInterface(QWidget):
         self.open_file_button = TransparentPushButton(FIF.FOLDER_ADD, self.tr("打开"), self.command_bar)
         self.open_file_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.open_file_button, 12)
-        self.open_file_button.setToolTip(self.tr("打开字幕文件直接核查 (SRT / ASS / VTT)"))
+        self.open_file_button.setToolTip(self.tr("打开字幕文件直接审校 (SRT / ASS / VTT)"))
         self.open_file_button.clicked.connect(self.on_file_select)
         bar_layout.addWidget(self.open_file_button)
 
@@ -341,34 +363,13 @@ class SubtitleReviewInterface(QWidget):
         self.shadow_audit_button.clicked.connect(self.refresh_shadow_diagnostics)
         bar_layout.addWidget(self.shadow_audit_button)
 
-        self.shadow_report_button = TransparentPushButton(FIF.DOCUMENT, self.tr("完整报告"), self.command_bar)
-        self.shadow_report_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.shadow_report_button, 12)
-        self.shadow_report_button.setToolTip(self.tr("打开 Shadow 只读完整异常报告弹窗"))
-        self.shadow_report_button.clicked.connect(self.open_shadow_verifier_dialog)
-        bar_layout.addWidget(self.shadow_report_button)
-
-        self.audition_button = SoftToggleButton(
-            FIF.VOLUME, self.tr("试听"), self.command_bar, tone="accent", compact=True, checkable=False
-        )
-        self.audition_button.setToolTip(self.tr("试听当前选中行原声 (Space / Alt+P，Esc 停止)"))
-        self.audition_button.clicked.connect(lambda: self.audition_row())
-        bar_layout.addWidget(self.audition_button)
-
-        self.retranscribe_button = TransparentPushButton(FIF.MICROPHONE, self.tr("重听"), self.command_bar)
-        self.retranscribe_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.retranscribe_button, 12)
-        self.retranscribe_button.setToolTip(self.tr("使用本地双模型（Whisper + Qwen3-ASR）重听选中行并对比中文"))
-        self.retranscribe_button.clicked.connect(lambda: self.retranscribe_selected_rows())
-        bar_layout.addWidget(self.retranscribe_button)
-
         self.batch_relisten_button = SoftToggleButton(
             FIF.MICROPHONE, self.tr("批量重听"), self.command_bar, tone="warning", compact=True, checkable=False
         )
         self.batch_relisten_button.setToolTip(
-            self.tr("一次性多路重听多选行或当前异常队列（最多 15 行）并自动出中文参考，无需逐行重听")
+            self.tr("打开批量重听范围选择器：可按分类（如译文与校正）、优先级（如高优先）或逐行勾选自由指定重听行；结果会自动保存可随时复用")
         )
-        self.batch_relisten_button.clicked.connect(self.batch_retranscribe_rows)
+        self.batch_relisten_button.clicked.connect(self.open_batch_relisten_picker)
         bar_layout.addWidget(self.batch_relisten_button)
 
         agent_menu = RoundMenu(parent=self)
@@ -406,7 +407,7 @@ class SubtitleReviewInterface(QWidget):
         self.agent_review_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.agent_review_button, 12)
         self.agent_review_button.setToolTip(
-            self.tr("参考 FineSub：把未处理的高/中优先异常交给 Codex / Antigravity 自动裁判，高把握自动落表且支持一键撤销")
+            self.tr("默认核查未处理的高优先项；也可在核查清单或字幕表多选后定向裁判，支持一键撤销。")
         )
         bar_layout.addWidget(self.agent_review_button)
 
@@ -420,15 +421,6 @@ class SubtitleReviewInterface(QWidget):
         self.undo_agent_btn.hide()
         bar_layout.addWidget(self.undo_agent_btn)
 
-        self.adopt_all_corrected_btn = TransparentPushButton(
-            FIF.ACCEPT, self.tr("采纳全部校正"), self.command_bar
-        )
-        self.adopt_all_corrected_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.adopt_all_corrected_btn, 12)
-        self.adopt_all_corrected_btn.clicked.connect(self.adopt_all_corrected_rows)
-        self.adopt_all_corrected_btn.hide()
-        bar_layout.addWidget(self.adopt_all_corrected_btn)
-
         self.translate_untranslated_btn = TransparentPushButton(
             FIF.SYNC, self.tr("补翻未译行"), self.command_bar
         )
@@ -437,6 +429,44 @@ class SubtitleReviewInterface(QWidget):
         self.translate_untranslated_btn.clicked.connect(self.retranslate_untranslated_rows)
         self.translate_untranslated_btn.hide()
         bar_layout.addWidget(self.translate_untranslated_btn)
+
+        bulk_menu = RoundMenu(parent=self.command_bar)
+        self.shadow_report_action = Action(FIF.DOCUMENT, self.tr("查看完整异常报告"), self)
+        self.shadow_report_action.triggered.connect(self.open_shadow_verifier_dialog)
+        bulk_menu.addAction(self.shadow_report_action)
+
+        link_media_action = Action(FIF.LINK, self.tr("关联原音视频"), self)
+        link_media_action.triggered.connect(self._link_audition_media)
+        bulk_menu.addAction(link_media_action)
+
+        bulk_menu.addSeparator()
+
+        self.adopt_all_action = Action(FIF.ACCEPT, self.tr("采纳全部校正原文"), self)
+        self.adopt_all_action.setEnabled(False)
+        self.adopt_all_action.triggered.connect(self.adopt_all_corrected_rows)
+        bulk_menu.addAction(self.adopt_all_action)
+
+        ignore_vocals = Action(FIF.MUTE, self.tr("标记重复拟声为免译"), self)
+        ignore_vocals.triggered.connect(self.ignore_vocal_loops)
+        bulk_menu.addAction(ignore_vocals)
+
+        self.fold_secondary_asr_action = Action(self.tr("暂藏轻声和长跨度提示"), self)
+        self.fold_secondary_asr_action.setCheckable(True)
+        self.fold_secondary_asr_action.triggered.connect(lambda _checked: self._populate_queue_table())
+        bulk_menu.addAction(self.fold_secondary_asr_action)
+
+        self.bulk_review_btn = TransparentDropDownPushButton(self.tr("更多工具"), self.command_bar, FIF.MORE)
+        self.bulk_review_btn.setMenu(bulk_menu)
+        self.bulk_review_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.bulk_review_btn, 12)
+        bar_layout.addWidget(self.bulk_review_btn)
+
+        self.toggle_table_btn = TransparentPushButton(FIF.UP, self.tr("收起全片表"), self.command_bar)
+        self.toggle_table_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.toggle_table_btn, 12)
+        self.toggle_table_btn.setToolTip(self.tr("收起上方全片字幕表，让核查清单和详情区获得更大空间"))
+        self.toggle_table_btn.clicked.connect(self._toggle_subtitle_table_visible)
+        bar_layout.addWidget(self.toggle_table_btn)
 
         self.main_layout.addWidget(self.command_bar)
 
@@ -474,6 +504,15 @@ class SubtitleReviewInterface(QWidget):
             btn.clicked.connect(lambda checked, k=key: self._set_queue_filter(k))
             row.addWidget(btn)
         self.filter_all_btn.setChecked(True)
+
+        self.high_priority_only_checkbox = CheckBox(self.tr("仅看高优先"), self.filter_bar)
+        self.high_priority_only_checkbox.setChecked(False)
+        self.high_priority_only_checkbox.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.high_priority_only_checkbox.setToolTip(
+            self.tr("与左侧分类标签叠加生效，例如选中「译文与校正」并勾选此项，即可只看译文与校正的高优先项")
+        )
+        self.high_priority_only_checkbox.stateChanged.connect(lambda _: self._populate_queue_table())
+        row.addWidget(self.high_priority_only_checkbox)
 
         self.hide_low_risk_checkbox = CheckBox(self.tr("折叠低风险"), self.filter_bar)
         self.hide_low_risk_checkbox.setChecked(True)
@@ -527,7 +566,7 @@ class SubtitleReviewInterface(QWidget):
         empty_title = BodyLabel(self.tr("还没有待核查字幕"), self.empty_state)
         empty_title.setAlignment(Qt.AlignCenter)
         empty_hint = CaptionLabel(
-            self.tr("完成「3 字幕翻译」后会自动进入此页，也可直接拖入 SRT / ASS 文件独立核查"),
+            self.tr("完成「字幕翻译」后会自动进入此页，也可直接拖入 SRT / ASS 文件独立审校"),
             self.empty_state,
         )
         empty_hint.setAlignment(Qt.AlignCenter)
@@ -543,7 +582,7 @@ class SubtitleReviewInterface(QWidget):
         self.bottom_splitter = QSplitter(Qt.Horizontal, self.vertical_splitter)
         self.bottom_splitter.setChildrenCollapsible(False)
 
-        # Left: unified triage queue card
+        # Left: unified triage queue card (supports Ctrl/Shift multi-select & batch context menu)
         self.queue_card = SurfaceCard(self.bottom_splitter, subtle=True, radius=RADIUS_MD)
         self.queue_card.setMinimumWidth(0)
         queue_layout = QVBoxLayout(self.queue_card)
@@ -552,9 +591,26 @@ class SubtitleReviewInterface(QWidget):
 
         q_header = QHBoxLayout()
         q_header.setContentsMargins(0, 0, 0, 0)
+        q_header.setSpacing(6)
         self.queue_summary_label = CaptionLabel(self.tr("待核查清单"), self.queue_card)
         self.queue_summary_label.setWordWrap(True)
         q_header.addWidget(self.queue_summary_label, 1)
+
+        self.select_high_queue_btn = TransparentPushButton(self.tr("选高优先"), self.queue_card)
+        self.select_high_queue_btn.setFixedHeight(24)
+        setFont(self.select_high_queue_btn, 11)
+        self.select_high_queue_btn.setToolTip(self.tr("一键选中当前筛选清单中的所有高优先项，便于直接批量重听或批量处理"))
+        self.select_high_queue_btn.clicked.connect(self._select_high_priority_queue_items)
+        self.select_high_queue_btn.hide()
+        q_header.addWidget(self.select_high_queue_btn)
+
+        self.select_all_queue_btn = TransparentPushButton(self.tr("全选"), self.queue_card)
+        self.select_all_queue_btn.setFixedHeight(24)
+        setFont(self.select_all_queue_btn, 11)
+        self.select_all_queue_btn.setToolTip(self.tr("全选当前筛选出的核查项以批量处理（也支持 Ctrl / Shift 多选）"))
+        self.select_all_queue_btn.clicked.connect(self._toggle_select_all_queue)
+        self.select_all_queue_btn.hide()
+        q_header.addWidget(self.select_all_queue_btn)
         queue_layout.addLayout(q_header)
 
         self.queue_table = TableWidget(self.queue_card)
@@ -564,13 +620,16 @@ class SubtitleReviewInterface(QWidget):
             self.tr("级别"),
             self.tr("时间"),
             self.tr("核查项"),
-            self.tr("中文 / 候选摘要"),
+            self.tr("中文 / 校正摘要"),
         ])
         self.queue_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.queue_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.queue_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.queue_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.queue_table.setAlternatingRowColors(True)
         self.queue_table.setWordWrap(True)
+        self.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.queue_table.customContextMenuRequested.connect(self.show_queue_context_menu)
+        self.queue_table.installEventFilter(self)
         self.queue_table.verticalHeader().hide()
         self.queue_table.verticalHeader().setDefaultSectionSize(44)
         qhdr = self.queue_table.horizontalHeader()
@@ -582,13 +641,17 @@ class SubtitleReviewInterface(QWidget):
         self.queue_table.setColumnWidth(1, 68)
         self.queue_table.setColumnWidth(2, 140)
         apply_table_polish(self.queue_table, radius=RADIUS_MD)
-        self.queue_table.currentCellChanged.connect(lambda row, *_: self._on_queue_row_selected(row))
+        self.queue_table.itemSelectionChanged.connect(self._on_queue_selection_changed)
+        self.queue_table.currentCellChanged.connect(self._on_queue_current_cell_changed)
         queue_layout.addWidget(self.queue_table, 1)
         self.bottom_splitter.addWidget(self.queue_card)
 
         # Right: Non-Japanese-friendly context & comparison inspector (smooth vertical scroll prevents clipping)
         self.inspector_card = SurfaceCard(self.bottom_splitter, subtle=True, radius=RADIUS_MD)
         self.inspector_card.setMinimumWidth(0)
+        self.inspector_card.setToolTip(
+            self.tr("异常检测与中文对比仅作只读参考，不会自动改写正式字幕；模型一致不等于正确。")
+        )
         card_outer = QVBoxLayout(self.inspector_card)
         card_outer.setContentsMargins(0, 0, 0, 0)
         card_outer.setSpacing(0)
@@ -599,41 +662,113 @@ class SubtitleReviewInterface(QWidget):
         self.inspector_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         self.inspector_content = QWidget(self.inspector_scroll)
-        ins_layout = QVBoxLayout(self.inspector_content)
-        ins_layout.setContentsMargins(12, 8, 12, 8)
-        ins_layout.setSpacing(4)
+        root_ins_layout = QVBoxLayout(self.inspector_content)
+        root_ins_layout.setContentsMargins(12, 8, 12, 8)
+        root_ins_layout.setSpacing(6)
 
-        self.safety_notice_label = CaptionLabel(
-            self.tr("只读辅助提示：异常检测与中文对比仅作参考，不会自动改写正式字幕；模型一致不等于正确。"),
-            self.inspector_content,
-        )
-        self.safety_notice_label.setWordWrap(True)
-        ins_layout.addWidget(self.safety_notice_label)
+        # Multi-select batch action panel (shown when >= 2 queue items are selected)
+        self.batch_selection_panel = QFrame(self.inspector_content)
+        self.batch_selection_panel.setObjectName("ReviewBatchSelectionPanel")
+        self.batch_selection_panel.setAttribute(Qt.WA_StyledBackground, True)
+        batch_layout = QVBoxLayout(self.batch_selection_panel)
+        batch_layout.setContentsMargins(12, 10, 12, 10)
+        batch_layout.setSpacing(8)
 
-        self.detail_title_label = BodyLabel(self.tr("选择左侧核查项查看前后中文语境与建议"), self.inspector_content)
+        self.batch_title_label = BodyLabel(self.tr("已选中多项核查记录"), self.batch_selection_panel)
+        setFont(self.batch_title_label, 14, QFont.DemiBold)
+        self.batch_title_label.setWordWrap(True)
+        batch_layout.addWidget(self.batch_title_label)
+
+        self.batch_summary_label = CaptionLabel("", self.batch_selection_panel)
+        self.batch_summary_label.setWordWrap(True)
+        batch_layout.addWidget(self.batch_summary_label)
+
+        self.batch_actions_widget = QWidget(self.batch_selection_panel)
+        batch_btn_layout = FlowLayout(self.batch_actions_widget)
+        batch_btn_layout.setContentsMargins(0, 2, 0, 2)
+        batch_btn_layout.setHorizontalSpacing(6)
+        batch_btn_layout.setVerticalSpacing(6)
+
+        self.batch_adopt_btn = PushButton(FIF.ACCEPT, self.tr("批量采用校正"), self.batch_actions_widget)
+        self.batch_reject_btn = TransparentPushButton(FIF.CANCEL, self.tr("批量拒绝校正"), self.batch_actions_widget)
+        self.batch_clear_note_btn = PushButton(FIF.CHECKBOX, self.tr("批量标记已复核"), self.batch_actions_widget)
+        self.batch_retranslate_btn = PushButton(FIF.SYNC, self.tr("批量重译"), self.batch_actions_widget)
+        self.batch_relisten_queue_btn = PushButton(FIF.MICROPHONE, self.tr("批量重听"), self.batch_actions_widget)
+        self.batch_agent_btn = TransparentPushButton(FIF.ROBOT, self.tr("Agent 裁判选中项"), self.batch_actions_widget)
+        self.batch_ignore_btn = TransparentPushButton(FIF.MUTE, self.tr("批量标为免译"), self.batch_actions_widget)
+        self.batch_dismiss_btn = TransparentPushButton(FIF.CLOSE, self.tr("批量忽略"), self.batch_actions_widget)
+        self.batch_delete_btn = TransparentPushButton(FIF.DELETE, self.tr("批量删除行"), self.batch_actions_widget)
+        self.batch_clear_sel_btn = TransparentPushButton(self.tr("取消多选"), self.batch_actions_widget)
+
+        for btn in (
+            self.batch_adopt_btn,
+            self.batch_reject_btn,
+            self.batch_clear_note_btn,
+            self.batch_retranslate_btn,
+            self.batch_relisten_queue_btn,
+            self.batch_agent_btn,
+            self.batch_ignore_btn,
+            self.batch_dismiss_btn,
+            self.batch_delete_btn,
+            self.batch_clear_sel_btn,
+        ):
+            btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+            setFont(btn, 12)
+            batch_btn_layout.addWidget(btn)
+
+        self.batch_adopt_btn.clicked.connect(self.adopt_selected_queue_corrections)
+        self.batch_reject_btn.clicked.connect(self.reject_selected_queue_corrections)
+        self.batch_clear_note_btn.clicked.connect(self.clear_selected_queue_notes)
+        self.batch_retranslate_btn.clicked.connect(self.retranslate_selected_queue_items)
+        self.batch_relisten_queue_btn.clicked.connect(self.retranscribe_selected_queue_items)
+        self.batch_agent_btn.clicked.connect(lambda: self.start_agent_cli_review(queue_only=True))
+        self.batch_ignore_btn.clicked.connect(self.ignore_selected_queue_items)
+        self.batch_dismiss_btn.clicked.connect(self.dismiss_selected_queue_items)
+        self.batch_delete_btn.clicked.connect(self.delete_selected_queue_items)
+        self.batch_clear_sel_btn.clicked.connect(self._clear_queue_multi_selection)
+
+        batch_layout.addWidget(self.batch_actions_widget)
+        batch_layout.addWidget(HorizontalSeparator(self.batch_selection_panel))
+
+        self.batch_preview_label = CaptionLabel("", self.batch_selection_panel)
+        self.batch_preview_label.setWordWrap(True)
+        self.batch_preview_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        batch_layout.addWidget(self.batch_preview_label)
+
+        self.batch_selection_panel.hide()
+        root_ins_layout.addWidget(self.batch_selection_panel)
+
+        # Single-item detail panel
+        self.single_inspector_widget = QWidget(self.inspector_content)
+        self.single_inspector_widget.setAutoFillBackground(False)
+        ins_layout = QVBoxLayout(self.single_inspector_widget)
+        ins_layout.setContentsMargins(0, 0, 0, 0)
+        ins_layout.setSpacing(5)
+
+        self.detail_title_label = BodyLabel(self.tr("选择左侧核查项查看前后中文语境与建议"), self.single_inspector_widget)
         setFont(self.detail_title_label, 13, QFont.DemiBold)
         self.detail_title_label.setWordWrap(True)
         ins_layout.addWidget(self.detail_title_label)
 
-        self.detail_reason_label = CaptionLabel("", self.inspector_content)
+        self.detail_reason_label = CaptionLabel("", self.single_inspector_widget)
         self.detail_reason_label.setWordWrap(True)
         ins_layout.addWidget(self.detail_reason_label)
 
-        ins_layout.addWidget(HorizontalSeparator(self.inspector_content))
+        ins_layout.addWidget(HorizontalSeparator(self.single_inspector_widget))
 
-        self.context_prev_label = CaptionLabel(self.tr("前一句：—"), self.inspector_content)
+        self.context_prev_label = CaptionLabel(self.tr("前一句：—"), self.single_inspector_widget)
         self.context_prev_label.setWordWrap(True)
-        self.context_curr_label = BodyLabel(self.tr("当前行：—"), self.inspector_content)
+        self.context_curr_label = BodyLabel(self.tr("当前行：—"), self.single_inspector_widget)
         self.context_curr_label.setWordWrap(True)
         setFont(self.context_curr_label, 12)
-        self.context_next_label = CaptionLabel(self.tr("后一句：—"), self.inspector_content)
+        self.context_next_label = CaptionLabel(self.tr("后一句：—"), self.single_inspector_widget)
         self.context_next_label.setWordWrap(True)
         ins_layout.addWidget(self.context_prev_label)
         ins_layout.addWidget(self.context_curr_label)
         ins_layout.addWidget(self.context_next_label)
 
         # Inline editable gap text bar (only shown when inspecting a gap item)
-        self.gap_editor_row = QWidget(self.inspector_content)
+        self.gap_editor_row = QWidget(self.single_inspector_widget)
         gap_ed_layout = QHBoxLayout(self.gap_editor_row)
         gap_ed_layout.setContentsMargins(0, 2, 0, 2)
         gap_ed_layout.setSpacing(6)
@@ -655,7 +790,7 @@ class SubtitleReviewInterface(QWidget):
         ins_layout.addWidget(self.gap_editor_row)
 
         # Agent medium/low-confidence advisory panel (shown only when Agent deferred this item to human)
-        self.agent_advisory_panel = QFrame(self.inspector_content)
+        self.agent_advisory_panel = QFrame(self.single_inspector_widget)
         self.agent_advisory_panel.setObjectName("ReviewAgentAdvisoryPanel")
         self.agent_advisory_panel.setAttribute(Qt.WA_StyledBackground, True)
         adv_layout = QVBoxLayout(self.agent_advisory_panel)
@@ -686,14 +821,14 @@ class SubtitleReviewInterface(QWidget):
         ins_layout.addWidget(self.agent_advisory_panel)
 
         # Chinese context comparison advisory panel (read-only)
-        self.compare_box = QFrame(self.inspector_content)
+        self.compare_box = QFrame(self.single_inspector_widget)
         self.compare_box.setObjectName("ReviewCompareBox")
         self.compare_box.setAttribute(Qt.WA_StyledBackground, True)
         cmp_layout = QVBoxLayout(self.compare_box)
         cmp_layout.setContentsMargins(10, 6, 10, 6)
         cmp_layout.setSpacing(4)
         self.compare_result_label = CaptionLabel(
-            self.tr("不懂外语？点下方「用中文对比」结合前后中文剧情查看两版大概意思。"),
+            self.tr("点下方「中文对比」可结合前后中文语境查看两版差异，或点「多路重听」重新听原声。"),
             self.compare_box,
         )
         self.compare_result_label.setWordWrap(True)
@@ -702,7 +837,7 @@ class SubtitleReviewInterface(QWidget):
         ins_layout.addWidget(self.compare_box)
 
         # Inline multi-pass local re-listen results panel (hidden until run for current row)
-        self.multipass_panel = QFrame(self.inspector_content)
+        self.multipass_panel = QFrame(self.single_inspector_widget)
         self.multipass_panel.setObjectName("ReviewMultiPassPanel")
         self.multipass_panel.setAttribute(Qt.WA_StyledBackground, True)
         self.multipass_layout = QVBoxLayout(self.multipass_panel)
@@ -715,74 +850,52 @@ class SubtitleReviewInterface(QWidget):
         audio_opt_row = QHBoxLayout()
         audio_opt_row.setContentsMargins(0, 0, 0, 0)
         audio_opt_row.setSpacing(12)
-        self.context_preview_checkbox = CheckBox(self.tr("试听含前后 1.5s 语境"), self.inspector_content)
+        self.context_preview_checkbox = CheckBox(self.tr("试听含前后 1.5s 语境"), self.single_inspector_widget)
         self.context_preview_checkbox.setChecked(True)
-        self.boost_audio_checkbox = CheckBox(self.tr("轻声增强"), self.inspector_content)
+        self.boost_audio_checkbox = CheckBox(self.tr("轻声增强"), self.single_inspector_widget)
         self.boost_audio_checkbox.setChecked(False)
         audio_opt_row.addWidget(self.context_preview_checkbox)
         audio_opt_row.addWidget(self.boost_audio_checkbox)
         audio_opt_row.addStretch(1)
         ins_layout.addLayout(audio_opt_row)
 
-        # Action buttons strip (FlowLayout so narrow windows wrap cleanly)
-        self.detail_actions_widget = QWidget(self.inspector_content)
+        # Primary contextual actions + compact "更多" overflow menu for secondary row actions
+        self.detail_actions_widget = QWidget(self.single_inspector_widget)
         act_layout = FlowLayout(self.detail_actions_widget)
         act_layout.setContentsMargins(0, 2, 0, 0)
         act_layout.setHorizontalSpacing(6)
         act_layout.setVerticalSpacing(4)
 
         self.detail_audition_btn = PushButton(FIF.VOLUME, self.tr("试听此段"), self.detail_actions_widget)
-        self.detail_multipass_btn = PushButton(
-            FIF.MICROPHONE, self.tr("不是这个意思 · 多路重听"), self.detail_actions_widget
-        )
-        self.detail_multipass_btn.setToolTip(
-            self.tr("不弹窗：原地用标准/轻声增强/扩窗三路重听，并自动译成中文供一键采用")
-        )
-        self.compare_chinese_btn = PushButton(FIF.LANGUAGE, self.tr("用中文对比"), self.detail_actions_widget)
-        self.gap_add_translate_btn = PushButton(FIF.SYNC, self.tr("加入并自动补翻"), self.detail_actions_widget)
-        self.gap_add_only_btn = TransparentPushButton(FIF.ADD, self.tr("仅加入原文"), self.detail_actions_widget)
-        self.detail_adopt_btn = PushButton(FIF.ACCEPT, self.tr("采用此校正"), self.detail_actions_widget)
-        self.detail_reject_btn = TransparentPushButton(FIF.CANCEL, self.tr("拒绝此校正"), self.detail_actions_widget)
+        self.detail_adopt_btn = PushButton(FIF.ACCEPT, self.tr("采用校正"), self.detail_actions_widget)
+        self.detail_reject_btn = TransparentPushButton(FIF.CANCEL, self.tr("拒绝校正"), self.detail_actions_widget)
         self.detail_clear_note_btn = PushButton(FIF.CHECKBOX, self.tr("标记已复核"), self.detail_actions_widget)
-        self.detail_retranslate_btn = PushButton(FIF.SYNC, self.tr("重译此行"), self.detail_actions_widget)
-        self.detail_neighbor_relisten_btn = TransparentPushButton(
-            FIF.LINK, self.tr("连邻行重听"), self.detail_actions_widget
+        self.gap_add_translate_btn = PushButton(FIF.SYNC, self.tr("加入并补翻"), self.detail_actions_widget)
+        self.gap_add_only_btn = TransparentPushButton(FIF.ADD, self.tr("仅加入原文"), self.detail_actions_widget)
+        self.detail_multipass_btn = PushButton(FIF.MICROPHONE, self.tr("多路重听"), self.detail_actions_widget)
+        self.detail_multipass_btn.setToolTip(
+            self.tr("原地用标准/轻声增强/扩窗三路重听，并自动生成中文参考供一键采用")
         )
-        self.detail_neighbor_relisten_btn.setToolTip(
-            self.tr("把当前行与前后相邻行一起多路重听（适合被切碎或抢字的句子）")
-        )
-        self.detail_ignore_row_btn = TransparentPushButton(
-            FIF.MUTE, self.tr("标为免译/拟声"), self.detail_actions_widget
-        )
-        self.detail_ignore_row_btn.setToolTip(
-            self.tr("标为免译/拟声词，导出成品字幕时自动隐去，不再反复提示")
-        )
-        self.detail_flag_unsure_btn = TransparentPushButton(
-            FIF.FLAG, self.tr("标为待核对"), self.detail_actions_widget
-        )
-        self.detail_flag_unsure_btn.setToolTip(
-            self.tr("固定到「高优先必看」，稍后统一处理或批量重听")
-        )
-        self.detail_delete_row_btn = TransparentPushButton(
-            FIF.DELETE, self.tr("删掉（幻觉/无人声）"), self.detail_actions_widget
-        )
-        self.detail_dismiss_btn = TransparentPushButton(FIF.CLOSE, self.tr("忽略 / 保持现状"), self.detail_actions_widget)
+        self.compare_chinese_btn = PushButton(FIF.LANGUAGE, self.tr("中文对比"), self.detail_actions_widget)
+        self.detail_retranslate_btn = PushButton(FIF.SYNC, self.tr("重译"), self.detail_actions_widget)
+        self.detail_dismiss_btn = TransparentPushButton(FIF.CLOSE, self.tr("忽略"), self.detail_actions_widget)
+
+        self.detail_more_btn = TransparentDropDownPushButton(self.tr("更多"), self.detail_actions_widget, FIF.MORE)
+        self._detail_more_menu = RoundMenu(parent=self.detail_actions_widget)
+        self.detail_more_btn.setMenu(self._detail_more_menu)
 
         for btn in (
             self.detail_audition_btn,
-            self.detail_multipass_btn,
-            self.compare_chinese_btn,
             self.gap_add_translate_btn,
             self.gap_add_only_btn,
             self.detail_adopt_btn,
             self.detail_reject_btn,
             self.detail_clear_note_btn,
+            self.detail_multipass_btn,
+            self.compare_chinese_btn,
             self.detail_retranslate_btn,
-            self.detail_neighbor_relisten_btn,
-            self.detail_ignore_row_btn,
-            self.detail_flag_unsure_btn,
-            self.detail_delete_row_btn,
             self.detail_dismiss_btn,
+            self.detail_more_btn,
         ):
             btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
             setFont(btn, 12)
@@ -797,14 +910,11 @@ class SubtitleReviewInterface(QWidget):
         self.detail_reject_btn.clicked.connect(self._reject_selected_item_correction)
         self.detail_clear_note_btn.clicked.connect(self._clear_selected_item_note)
         self.detail_retranslate_btn.clicked.connect(self._retranslate_selected_item_row)
-        self.detail_neighbor_relisten_btn.clicked.connect(self._retranscribe_neighbor_rows)
-        self.detail_ignore_row_btn.clicked.connect(self._ignore_selected_item_row)
-        self.detail_flag_unsure_btn.clicked.connect(self._flag_selected_item_row)
-        self.detail_delete_row_btn.clicked.connect(self._delete_selected_item_row)
         self.detail_dismiss_btn.clicked.connect(self._dismiss_selected_item)
 
         ins_layout.addWidget(self.detail_actions_widget)
-        ins_layout.addStretch(1)
+        root_ins_layout.addWidget(self.single_inspector_widget)
+        root_ins_layout.addStretch(1)
 
         self.inspector_scroll.setWidget(self.inspector_content)
         # setWidget enables background fill on the content. Let the themed card show through.
@@ -902,12 +1012,22 @@ class SubtitleReviewInterface(QWidget):
             f"QSplitter::handle {{ background-color: {divider}; }}"
         )
         self._style_bottom_message_label()
-        self.safety_notice_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
+        self._refresh_save_state_label()
         self.queue_summary_label.setStyleSheet(f"color: {secondary}; font-size: 12px;")
         self.detail_reason_label.setStyleSheet(f"color: {secondary}; font-size: 12px;")
         self.context_prev_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
         self.context_curr_label.setStyleSheet(f"color: {primary}; font-size: 12px;")
         self.context_next_label.setStyleSheet(f"color: {muted}; font-size: 12px;")
+        self.batch_selection_panel.setStyleSheet(
+            f"#ReviewBatchSelectionPanel {{"
+            f"  background-color: {rgba_css(accent_pal['bg'])};"
+            f"  border: 1px solid {rgba_css(accent_pal['border'])};"
+            f"  border-radius: {RADIUS_MD}px;"
+            f"}}"
+        )
+        self.batch_title_label.setStyleSheet(f"color: {primary};")
+        self.batch_summary_label.setStyleSheet(f"color: {secondary}; font-size: 12px;")
+        self.batch_preview_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
         self.compare_box.setStyleSheet(
             f"#ReviewCompareBox {{"
             f"  background-color: {rgba_css(info_pal['bg'])};"
@@ -954,19 +1074,23 @@ class SubtitleReviewInterface(QWidget):
         if sel_model is not None:
             sel_model.currentRowChanged.connect(self._on_subtitle_row_changed)
         self.subtitle_table.clicked.connect(lambda idx: self._on_subtitle_row_changed(idx))
+        self.workspace.project_about_to_change.connect(self._commit_subtitle_editor)
         self.workspace.project_loaded.connect(self._on_workspace_project_loaded)
         self.workspace.shadow_report_changed.connect(self._refresh_queue)
         self.workspace.gap_scan_changed.connect(self._on_gap_review_changed)
         self.workspace.review_state_changed.connect(self._refresh_queue)
+        self.workspace.relisten_cache_changed.connect(self._reload_persisted_relisten_cache)
         self.workspace.gap_scan_changed.connect(self._invalidate_agent_undo)
         self.workspace.review_state_changed.connect(self._invalidate_agent_undo)
         self.workspace.shadow_report_changed.connect(self._invalidate_agent_undo)
         self.workspace.processing_changed.connect(self._sync_processing_controls)
         self.workspace.dirty_changed.connect(lambda _: self._refresh_confirm_action_text())
+        self.workspace.dirty_changed.connect(lambda _: self._refresh_save_state_label())
         self.workspace.dirty_changed.connect(self._sync_agent_undo_controls)
 
         cfg.soft_subtitle.valueChanged.connect(self._refresh_confirm_action_text)
         cfg.need_video.valueChanged.connect(self._refresh_confirm_action_text)
+        cfg.auto_save_on_exit.valueChanged.connect(self._refresh_save_state_label)
 
         self.audition_controller.state_changed.connect(self._on_audition_state_changed)
         self.audition_controller.playback_error.connect(self._on_audition_error)
@@ -997,11 +1121,12 @@ class SubtitleReviewInterface(QWidget):
         return bool(host is not None and host.isVisible())
 
     def on_activated(self) -> None:
-        """Called when the user or pipeline switches into `5 字幕审校`."""
+        """Refresh the shared project on entry to subtitle review."""
         self._tab_active = True
         self.update_empty_state()
         self._refresh_confirm_action_text()
         sub_path = self.workspace.subtitle_path
+        self._reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
         if sub_path and sub_path != self._loaded_verifier_path and self.workspace.shadow_report is None:
             self._start_async_shadow_refresh(sub_path)
@@ -1072,12 +1197,16 @@ class SubtitleReviewInterface(QWidget):
         self._stop_shadow_worker()
         self._stop_comparison()
         self._compare_cache.clear()
+        self._persisted_compare_cache = {}
         self._multipass_cache.clear()
+        self._persisted_relisten_cache = {}
         self._multipass_target = None
         self.stop_audition()
         self.update_empty_state()
         self._refresh_confirm_action_text()
+        self._refresh_save_state_label()
         self._sync_agent_undo_controls()
+        self._reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
 
     def _on_model_changed(self, *_) -> None:
@@ -1087,21 +1216,37 @@ class SubtitleReviewInterface(QWidget):
         self._refresh_queue()
 
     def _on_model_data_changed(self, top_left, bottom_right, roles) -> None:
-        self._invalidate_agent_undo()
+        is_data_edit = (not roles) or (Qt.EditRole in roles)
+        if is_data_edit:
+            self._invalidate_agent_undo()
         timing_changed = top_left.column() == 0 and bottom_right.column() == 1
         if timing_changed and top_left.row() <= self._audition_row <= bottom_right.row():
             self.stop_audition()
         if self.is_processing:
             self._queue_refresh_pending = True
             return
-        self.workspace.dirty = True
+        if is_data_edit:
+            self.workspace.dirty = True
         self._refresh_queue()
 
     def update_empty_state(self) -> None:
         self.empty_state.setVisible(self.model.rowCount() == 0)
 
+    def _is_subtitle_only_delivery(self) -> bool:
+        if cfg.soft_subtitle.value:
+            return True
+        media_path = (
+            self.workspace.pending_synthesis[0]
+            if self.workspace.pending_synthesis
+            else (getattr(self.workspace.task, "video_path", None) or self.workspace.audition_media_path)
+        )
+        return bool(media_path and is_audio_only_media(media_path))
+
     def _refresh_confirm_action_text(self, *_) -> None:
-        soft_mode = bool(cfg.soft_subtitle.value)
+        if self.workspace.batch_review_file_path:
+            self.confirm_synthesis_btn.setText(self.tr("保存并继续此批量任务"))
+            return
+        soft_mode = self._is_subtitle_only_delivery()
         auto_video = bool(cfg.need_video.value)
         if soft_mode:
             text = self.tr("确认字幕并完成")
@@ -1111,12 +1256,39 @@ class SubtitleReviewInterface(QWidget):
             text = self.tr("保存并前往合成")
         self.confirm_synthesis_btn.setText(text)
 
+    def _refresh_save_state_label(self, *_) -> None:
+        if not hasattr(self, "save_state_label"):
+            return
+        if not self.workspace.subtitle_path and self.model.rowCount() == 0:
+            self.save_state_label.setText("")
+            self.save_state_label.hide()
+            return
+        self.save_state_label.show()
+        if self.workspace.has_unsaved_changes:
+            if cfg.auto_save_on_exit.value:
+                self.save_state_label.setText(self.tr("有修改 · 退出自动保存"))
+                color = rgba_css(DesignTokens.text_muted())
+            else:
+                self.save_state_label.setText(self.tr("有未保存修改"))
+                color = rgba_css(DesignTokens.semantic("warning")["text"])
+        else:
+            self.save_state_label.setText(self.tr("已保存"))
+            color = rgba_css(DesignTokens.text_muted())
+        self.save_state_label.setStyleSheet(f"color: {color}; font-size: 11px; padding-right: 4px;")
+
+    def _toggle_subtitle_table_visible(self) -> None:
+        show = self.subtitle_table.isHidden()
+        self.subtitle_table.setVisible(show)
+        self.toggle_table_btn.setText(self.tr("收起全片表") if show else self.tr("展开全片表"))
+        self.toggle_table_btn.setIcon(FIF.UP if show else FIF.DOWN)
+
     def _sync_processing_controls(self, *_) -> None:
         busy = self.is_processing
         for widget in (
             self.confirm_synthesis_btn,
             self.save_button,
             self.command_bar,
+            self.batch_selection_panel,
             self.detail_actions_widget,
             self.multipass_panel,
             self.agent_advisory_panel,
@@ -1183,8 +1355,18 @@ class SubtitleReviewInterface(QWidget):
         self._all_items = self.review_service.build_queue(scope=self._review_scope)
         self._include_agent_advisories()
         counts = self.model.review_counts()
-        self.adopt_all_corrected_btn.setVisible(counts["corrected"] > 0)
+        self.adopt_all_action.setEnabled(counts["corrected"] > 0)
+        self.adopt_all_action.setText(
+            self.tr(f"采纳全部校正原文 ({counts['corrected']})")
+            if counts["corrected"] > 0
+            else self.tr("采纳全部校正原文")
+        )
         self.translate_untranslated_btn.setVisible(counts["untranslated"] > 0)
+        self.translate_untranslated_btn.setText(
+            self.tr(f"补翻未译行 ({counts['untranslated']})")
+            if counts["untranslated"] > 0
+            else self.tr("补翻未译行")
+        )
         self._populate_queue_table()
 
     def _include_agent_advisories(self) -> None:
@@ -1232,14 +1414,50 @@ class SubtitleReviewInterface(QWidget):
             )
         )
 
-    def _filtered_items(self) -> List[ReviewQueueItem]:
+    def _merge_repetition_alerts(self) -> List[ReviewQueueItem]:
+        repetitions = {}
+        for item in self._all_items:
+            if item.source != "verifier" or item.is_dismissed or item.row_index < 0:
+                continue
+            ev = item.raw_ref
+            if getattr(ev, "suspect_type", "") == "repetition" or set(getattr(ev, "reason_codes", ()) or ()) & {
+                "single_kana_loop", "phrase_repetition_loop", "identical_consecutive_tokens",
+            }:
+                repetitions.setdefault(item.row_index, item)
+        merged = {}
+        duplicates = set()
+        self._merged_repetition_dismissals = {}
+        for item in self._all_items:
+            primary = repetitions.get(item.row_index)
+            if primary is None or item.is_dismissed or not item.item_id.startswith("tr-note:"):
+                continue
+            row = self.model._data.get(str(item.row_index + 1), {})
+            note = str(row.get("translation_note") or "").strip()
+            if row.get("corrected_text") or not note or not all(
+                line.startswith(("连续重复 ", "单句内出现连续重复片段", "疑似识别为无意义符号/长音循环"))
+                for line in note.splitlines()
+            ):
+                continue
+            duplicates.add(item.item_id)
+            self._merged_repetition_dismissals[primary.item_id] = item.dismissal_key or item.item_id
+            merged[primary.item_id] = replace(primary, plain_reason=f"{primary.plain_reason}\n译文扫描：{note}")
+        return [merged.get(item.item_id, item) for item in self._all_items if item.item_id not in duplicates]
+
+    def _filtered_items(self, display_items: Sequence[ReviewQueueItem]) -> List[ReviewQueueItem]:
+        high_only = self.high_priority_only_checkbox.isChecked()
         hide_low = self.hide_low_risk_checkbox.isChecked()
         hide_dismissed = self.hide_dismissed_checkbox.isChecked()
         out: List[ReviewQueueItem] = []
-        for item in self._all_items:
+        for item in display_items:
             if hide_dismissed and item.is_dismissed:
                 continue
+            if high_only and item.priority != PRIORITY_HIGH:
+                continue
             if hide_low and item.is_low_risk and self._queue_filter != "high":
+                continue
+            if (self.fold_secondary_asr_action.isChecked() and item.source == "verifier"
+                    and item.priority == PRIORITY_MEDIUM
+                    and ("轻声 / 识别把握偏低" in item.title or "字幕跨度偏长" in item.title)):
                 continue
             if self._queue_filter == "high" and item.priority != PRIORITY_HIGH:
                 continue
@@ -1253,9 +1471,10 @@ class SubtitleReviewInterface(QWidget):
         return out
 
     def _populate_queue_table(self) -> None:
-        active_items = [it for it in self._all_items if not it.is_dismissed]
+        display_items = self._merge_repetition_alerts()
+        active_items = [it for it in display_items if not it.is_dismissed]
         high_cnt = sum(1 for it in active_items if it.priority == PRIORITY_HIGH)
-        tr_cnt = sum(1 for it in active_items if it.category == CATEGORY_TRANSLATION)
+        tr_cnt = sum(1 for it in self._all_items if not it.is_dismissed and it.category == CATEGORY_TRANSLATION)
         miss_cnt = sum(1 for it in active_items if it.category == CATEGORY_MISSING)
         asr_cnt = sum(1 for it in active_items if it.category in (CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT))
         low_folded = sum(1 for it in active_items if it.is_low_risk)
@@ -1266,8 +1485,42 @@ class SubtitleReviewInterface(QWidget):
         self.filter_missing_btn.setText(self.tr(f"漏句候选 ({miss_cnt})"))
         self.filter_asr_btn.setText(self.tr(f"ASR 异常 ({asr_cnt})"))
 
+        prev_item = self._selected_item
+        prev_id = prev_item.item_id if prev_item else ""
+        prev_visual_row = self.queue_table.currentRow()
+        prev_manual_row = (
+            prev_item.row_index
+            if prev_item is not None and prev_item.source == "manual"
+            else -1
+        )
+        items = self._filtered_items(self._all_items if self._queue_filter == "translation" else display_items)
+        self._visible_items = items
+        vis_high_cnt = sum(1 for it in items if it.priority == PRIORITY_HIGH)
+        high_only = self.high_priority_only_checkbox.isChecked()
+        filter_labels = {
+            "all": "全部",
+            "high": "高优先必看",
+            "translation": "译文与校正",
+            "missing": "漏句候选",
+            "asr": "ASR 异常",
+        }
+
         if self.model.rowCount() == 0:
             self.queue_summary_label.setText(self.tr("待核查清单 · 请先加载字幕"))
+        elif self._queue_filter != "all" or high_only:
+            fname = filter_labels.get(self._queue_filter, "当前筛选")
+            if high_only and self._queue_filter != "high":
+                self.queue_summary_label.setText(
+                    self.tr(f"{fname} · 仅高优先：共 {len(items)} 项（支持全选或点顶部「批量重听」）")
+                )
+            elif self._queue_filter == "high":
+                self.queue_summary_label.setText(
+                    self.tr(f"高优先必看：共 {len(items)} 项（点击条目自动定位主表并展示中文语境）")
+                )
+            else:
+                self.queue_summary_label.setText(
+                    self.tr(f"{fname}：显示 {len(items)} 项（其中高优先 {vis_high_cnt} 项 · 支持多选或「仅看高优先」）")
+                )
         elif high_cnt > 0:
             fold_hint = f" · 已折叠 {low_folded} 项低风险" if (low_folded and self.hide_low_risk_checkbox.isChecked()) else ""
             self.queue_summary_label.setText(
@@ -1282,20 +1535,16 @@ class SubtitleReviewInterface(QWidget):
                 self.tr("当前未发现待处理异常，可点击上方「漏句复查」扫描空档或直接确认合成")
             )
 
-        prev_item = self._selected_item
-        prev_id = prev_item.item_id if prev_item else ""
-        prev_manual_row = (
-            prev_item.row_index
-            if prev_item is not None and prev_item.source == "manual"
-            else -1
-        )
-        items = self._filtered_items()
-        self._visible_items = items
+        self.select_high_queue_btn.setVisible(0 < vis_high_cnt < len(items))
+        self.select_high_queue_btn.setText(self.tr(f"选高优先 ({vis_high_cnt})"))
+        self.select_all_queue_btn.setVisible(len(items) >= 2)
+        self.select_all_queue_btn.setText(self.tr("全选"))
         m_font = mono_font(11)
 
         self.queue_table.blockSignals(True)
         self.queue_table.setUpdatesEnabled(False)
         try:
+            self.queue_table.clearSelection()
             self.queue_table.setRowCount(len(items))
             restore_row = -1
             for r, item in enumerate(items):
@@ -1315,13 +1564,24 @@ class SubtitleReviewInterface(QWidget):
                 title_cell.setToolTip(item.plain_reason)
                 self.queue_table.setItem(r, 2, title_cell)
 
-                preview = item.translated_text or item.official_text or item.candidate_a_text or item.candidate_b_text or "（无文本）"
-                if item.candidate_b_text and item.candidate_b_text != item.official_text:
-                    preview = f"{preview}  ⇄  {item.candidate_b_text}"
+                if item.source == "translation" and item.candidate_b_text and item.candidate_b_text != item.official_text:
+                    corr_diff = f"{item.official_text} → {item.candidate_b_text}"
+                    preview = f"{item.translated_text}  ｜  校正：{corr_diff}" if item.translated_text else f"校正：{corr_diff}"
+                else:
+                    preview = item.translated_text or item.official_text or item.candidate_a_text or item.candidate_b_text or "（无文本）"
+                    if item.candidate_b_text and item.candidate_b_text != item.official_text:
+                        preview = f"{preview}  ⇄  {item.candidate_b_text}"
                 prev_cell = QTableWidgetItem(preview)
                 prev_cell.setToolTip(preview)
                 self.queue_table.setItem(r, 3, prev_cell)
-            target = restore_row if restore_row >= 0 else 0
+            if restore_row >= 0:
+                target = restore_row
+            elif 0 <= prev_visual_row < len(items):
+                target = prev_visual_row
+            elif items and prev_visual_row >= len(items):
+                target = len(items) - 1
+            else:
+                target = 0
             if items and prev_manual_row < 0:
                 self.queue_table.setCurrentCell(target, 0)
         finally:
@@ -1361,6 +1621,171 @@ class SubtitleReviewInterface(QWidget):
         palette = DesignTokens.semantic(_PRIORITY_TONES.get(priority, "neutral"))
         cell.setForeground(QBrush(palette["text"]))
         cell.setBackground(QBrush(palette["bg"]))
+
+    def _selected_queue_rows(self) -> List[int]:
+        return sorted(
+            {
+                idx.row()
+                for idx in self.queue_table.selectedIndexes()
+                if 0 <= idx.row() < len(self._visible_items)
+            }
+        )
+
+    def _selected_queue_items(self) -> List[ReviewQueueItem]:
+        return [self._visible_items[r] for r in self._selected_queue_rows()]
+
+    def _editable_rows_from_items(self, items: Sequence[ReviewQueueItem]) -> List[int]:
+        rows: List[int] = []
+        seen: set[int] = set()
+        for item in items:
+            if self._editable_item_row(item) is not None and item.row_index not in seen:
+                seen.add(item.row_index)
+                rows.append(item.row_index)
+        return sorted(rows)
+
+    def _select_high_priority_queue_items(self) -> None:
+        high_rows = [
+            r for r, item in enumerate(self._visible_items)
+            if item.priority == PRIORITY_HIGH
+        ]
+        if not high_rows:
+            return
+        sel_model = self.queue_table.selectionModel()
+        if sel_model is None:
+            return
+        self.queue_table.blockSignals(True)
+        try:
+            sel_model.clearSelection()
+            for r in high_rows:
+                idx = self.queue_table.model().index(r, 0)
+                sel_model.select(idx, QItemSelectionModel.Select | QItemSelectionModel.Rows)
+            sel_model.setCurrentIndex(
+                self.queue_table.model().index(high_rows[0], 0),
+                QItemSelectionModel.NoUpdate,
+            )
+        finally:
+            self.queue_table.blockSignals(False)
+        self._on_queue_selection_changed()
+
+    def _toggle_select_all_queue(self) -> None:
+        if not self._visible_items:
+            return
+        if len(self._selected_queue_rows()) == len(self._visible_items):
+            self._clear_queue_multi_selection()
+        else:
+            self.queue_table.selectAll()
+
+    def _clear_queue_multi_selection(self) -> None:
+        if not self._visible_items:
+            return
+        cur = self.queue_table.currentRow()
+        target = cur if 0 <= cur < len(self._visible_items) else 0
+        self.queue_table.clearSelection()
+        self.queue_table.setCurrentCell(target, 0)
+        self._on_queue_row_selected(target)
+
+    def _on_queue_current_cell_changed(self, row: int, *_args) -> None:
+        selected_rows = self._selected_queue_rows()
+        if len(selected_rows) >= 2:
+            self._update_batch_inspector([self._visible_items[r] for r in selected_rows])
+            return
+        if 0 <= row < len(self._visible_items):
+            self._on_queue_row_selected(row)
+
+    def _on_queue_selection_changed(self) -> None:
+        selected_rows = self._selected_queue_rows()
+        if self._visible_items:
+            all_selected = len(selected_rows) == len(self._visible_items) and len(self._visible_items) >= 2
+            self.select_all_queue_btn.setText(self.tr("取消全选") if all_selected else self.tr("全选"))
+        if len(selected_rows) >= 2:
+            items = [self._visible_items[r] for r in selected_rows]
+            cur = self.queue_table.currentRow()
+            self._selected_item = self._visible_items[cur] if cur in selected_rows else items[0]
+            self._update_batch_inspector(items)
+        elif len(selected_rows) == 1:
+            self._on_queue_row_selected(selected_rows[0])
+        else:
+            cur = self.queue_table.currentRow()
+            if 0 <= cur < len(self._visible_items):
+                self._on_queue_row_selected(cur)
+            elif self._selected_item is None or self._selected_item.source != "manual":
+                self._selected_item = None
+                self._update_inspector(None)
+
+    def _update_batch_inspector(self, items: Sequence[ReviewQueueItem]) -> None:
+        self.single_inspector_widget.hide()
+        self.batch_selection_panel.show()
+
+        editable_rows: List[int] = []
+        corr_rows: List[int] = []
+        note_rows: List[int] = []
+        seen_rows: set[int] = set()
+        seen_corr: set[int] = set()
+        seen_note: set[int] = set()
+        gap_cnt = 0
+        dismissable_cnt = 0
+
+        for item in items:
+            if item.source != "manual":
+                dismissable_cnt += 1
+            if item.source == "gap":
+                gap_cnt += 1
+            row_seg = self._editable_item_row(item)
+            if row_seg is not None:
+                r = item.row_index
+                if r not in seen_rows:
+                    seen_rows.add(r)
+                    editable_rows.append(r)
+                if (row_seg.get("corrected_text") or "").strip() and r not in seen_corr:
+                    seen_corr.add(r)
+                    corr_rows.append(r)
+                if (row_seg.get("translation_note") or "").strip() and r not in seen_note:
+                    seen_note.add(r)
+                    note_rows.append(r)
+
+        self.batch_title_label.setText(self.tr(f"已选中 {len(items)} 项核查记录"))
+        parts = []
+        if corr_rows:
+            parts.append(f"{len(corr_rows)} 条有校正原文")
+        if note_rows:
+            parts.append(f"{len(note_rows)} 条需复核译文")
+        if editable_rows:
+            parts.append(f"共涉及 {len(editable_rows)} 行字幕")
+        if gap_cnt:
+            parts.append(f"{gap_cnt} 条漏句候选")
+        self.batch_summary_label.setText(" · ".join(parts) or self.tr("可直接对选中项执行下方批量操作"))
+
+        self.batch_adopt_btn.setText(self.tr(f"批量采用校正 ({len(corr_rows)})"))
+        self.batch_adopt_btn.setVisible(bool(corr_rows))
+        self.batch_reject_btn.setText(self.tr(f"批量拒绝校正 ({len(corr_rows)})"))
+        self.batch_reject_btn.setVisible(bool(corr_rows))
+        self.batch_clear_note_btn.setText(self.tr(f"批量标记已复核 ({len(note_rows)})"))
+        self.batch_clear_note_btn.setVisible(bool(note_rows))
+        self.batch_retranslate_btn.setText(self.tr(f"批量重译 ({len(editable_rows)})"))
+        self.batch_retranslate_btn.setVisible(bool(editable_rows))
+        self.batch_relisten_queue_btn.setText(self.tr(f"批量重听 ({len(editable_rows)})"))
+        self.batch_relisten_queue_btn.setVisible(bool(editable_rows))
+        agent_count = len(self._agent_eligible_queue_items(items))
+        self.batch_agent_btn.setText(self.tr(f"Agent 裁判选中项 ({agent_count})"))
+        self.batch_agent_btn.setVisible(agent_count > 0)
+        self.batch_ignore_btn.setText(self.tr(f"批量标为免译 ({len(editable_rows)})"))
+        self.batch_ignore_btn.setVisible(bool(editable_rows))
+        self.batch_dismiss_btn.setText(self.tr(f"批量忽略 ({dismissable_cnt})"))
+        self.batch_dismiss_btn.setVisible(dismissable_cnt > 0)
+        self.batch_delete_btn.setText(self.tr(f"批量删除行 ({len(editable_rows)})"))
+        self.batch_delete_btn.setVisible(bool(editable_rows))
+
+        preview_lines = []
+        for item in items[:6]:
+            snippet = item.translated_text or item.official_text or item.candidate_b_text or ""
+            if item.source == "translation" and item.candidate_b_text and item.candidate_b_text != item.official_text:
+                snippet = f"{item.official_text} → {item.candidate_b_text}"
+            if len(snippet) > 48:
+                snippet = snippet[:45] + "…"
+            preview_lines.append(f"• [{_fmt_ms_short(item.start_ms)}] {item.title}" + (f"：{snippet}" if snippet else ""))
+        if len(items) > 6:
+            preview_lines.append(self.tr(f"……其余 {len(items) - 6} 项"))
+        self.batch_preview_label.setText("\n".join(preview_lines))
 
     def _on_queue_row_selected(self, row: int) -> None:
         if not (0 <= row < len(self._visible_items)):
@@ -1421,6 +1846,7 @@ class SubtitleReviewInterface(QWidget):
         if vis_idx >= 0:
             self.queue_table.blockSignals(True)
             try:
+                self.queue_table.clearSelection()
                 self.queue_table.setCurrentCell(vis_idx, 0)
             finally:
                 self.queue_table.blockSignals(False)
@@ -1484,10 +1910,12 @@ class SubtitleReviewInterface(QWidget):
         return f"{prefix}：{trans or orig or '—'}"
 
     def _update_inspector(self, item: Optional[ReviewQueueItem], *, keep_gap_text: bool = False) -> None:
+        self.batch_selection_panel.hide()
+        self.single_inspector_widget.show()
         if item is None:
             self.detail_title_label.setText(self.tr("当前筛选下没有待核查项"))
             self.detail_reason_label.setText(
-                self.tr("你可以直接点击上方字幕表任意一行试听/多路重听，或点「漏句复查」「批量重听」处理，完成后进入合成。")
+                self.tr("你可以直接点击上方字幕表任意一行试听/多路重听，或点「漏句复查」扫描空档，完成后确认导出。")
             )
             self.context_prev_label.setText(self.tr("前一句：—"))
             self.context_curr_label.setText(self.tr("当前项：—"))
@@ -1497,7 +1925,7 @@ class SubtitleReviewInterface(QWidget):
             self.multipass_panel.hide()
             self.compare_box.show()
             self.compare_result_label.setText(
-                self.tr("选中任意字幕行或核查项后，可点「不是这个意思 · 多路重听」或「用中文对比」辅助判断。")
+                self.tr("选中任意字幕行或核查项后，可点「多路重听」或「中文对比」辅助判断；核查清单支持 Ctrl / Shift 多选批量处理。")
             )
             for btn in (
                 self.detail_audition_btn,
@@ -1509,11 +1937,8 @@ class SubtitleReviewInterface(QWidget):
                 self.detail_reject_btn,
                 self.detail_clear_note_btn,
                 self.detail_retranslate_btn,
-                self.detail_neighbor_relisten_btn,
-                self.detail_ignore_row_btn,
-                self.detail_flag_unsure_btn,
-                self.detail_delete_row_btn,
                 self.detail_dismiss_btn,
+                self.detail_more_btn,
             ):
                 btn.hide()
             return
@@ -1557,10 +1982,16 @@ class SubtitleReviewInterface(QWidget):
 
         comparison_key = self._comparison_key(item, before, after)
         cached = self._compare_cache.get(item.item_id)
+        cached_text = cached[1] if (cached is not None and cached[0] == comparison_key) else ""
+        if not cached_text:
+            persisted_text = self._persisted_compare_cache.get(self._persisted_compare_key(comparison_key), "")
+            if persisted_text:
+                cached_text = persisted_text
+                self._compare_cache[item.item_id] = (comparison_key, persisted_text)
         if self._compare_request is not None and self._compare_request[:2] == (item.item_id, comparison_key):
             self.compare_result_label.setText(self.tr("正在结合前后中文语境分析两版差异，请稍候…"))
-        elif cached is not None and cached[0] == comparison_key:
-            self.compare_result_label.setText(cached[1])
+        elif cached_text:
+            self.compare_result_label.setText(cached_text)
         else:
             has_two = bool(item.candidate_a_text and item.candidate_b_text and item.candidate_a_text != item.candidate_b_text)
             if has_two:
@@ -1579,31 +2010,86 @@ class SubtitleReviewInterface(QWidget):
         has_any_text = bool(item.official_text or item.candidate_a_text or item.candidate_b_text)
         has_pair = bool(item.candidate_a_text and item.candidate_b_text and item.candidate_a_text != item.candidate_b_text)
         self.compare_chinese_btn.setText(
-            self.tr("用中文对比") if has_pair else self.tr("用中文看大概意思")
+            self.tr("中文对比") if has_pair else self.tr("看中文意思")
         )
-        self.compare_chinese_btn.setVisible(has_any_text)
+        # Contextual primary buttons (3-5 focused actions) + secondary actions in "更多" dropdown
+        show_multipass_primary = has_row and not has_corr
+        show_compare_primary = has_any_text and (has_pair or is_gap or not has_note)
+
         self.detail_audition_btn.setVisible(True)
-        self.detail_multipass_btn.setVisible(has_row)
         self.gap_add_translate_btn.setVisible(is_gap)
         self.gap_add_only_btn.setVisible(is_gap)
         self.detail_adopt_btn.setVisible(has_corr)
         self.detail_reject_btn.setVisible(has_corr)
         self.detail_clear_note_btn.setVisible(has_note)
+        self.detail_multipass_btn.setVisible(show_multipass_primary)
+        self.compare_chinese_btn.setVisible(show_compare_primary)
         self.detail_retranslate_btn.setVisible(has_row)
-        self.detail_neighbor_relisten_btn.setVisible(has_row and self.model.rowCount() > 1)
-        self.detail_ignore_row_btn.setVisible(has_row and not is_ignored)
-        self.detail_flag_unsure_btn.setVisible(has_row)
-        self.detail_delete_row_btn.setVisible(has_row)
         self.detail_dismiss_btn.setVisible(item.source != "manual")
+
+        self._rebuild_detail_more_menu(
+            has_row=has_row,
+            has_any_text=has_any_text,
+            is_ignored=is_ignored,
+            show_multipass_primary=show_multipass_primary,
+            show_compare_primary=show_compare_primary,
+        )
         self._render_agent_advisory(item)
         self._render_multipass_panel(item, row_seg)
         has_active_compare = (
             (self._compare_request is not None and self._compare_request[:2] == (item.item_id, comparison_key))
-            or (cached is not None and cached[0] == comparison_key)
+            or bool(cached_text)
         )
         self.compare_box.setVisible(
             has_active_compare or (self.multipass_panel.isHidden() and self.agent_advisory_panel.isHidden())
         )
+
+    def _rebuild_detail_more_menu(
+        self,
+        *,
+        has_row: bool,
+        has_any_text: bool,
+        is_ignored: bool,
+        show_multipass_primary: bool,
+        show_compare_primary: bool,
+    ) -> None:
+        menu = RoundMenu(parent=self.detail_actions_widget)
+        added = 0
+        if has_row and not show_multipass_primary:
+            mp_act = Action(FIF.MICROPHONE, self.tr("多路重听此行"))
+            mp_act.triggered.connect(self.start_inline_multipass_relisten)
+            menu.addAction(mp_act)
+            added += 1
+        if has_any_text and not show_compare_primary:
+            cmp_act = Action(FIF.LANGUAGE, self.compare_chinese_btn.text())
+            cmp_act.triggered.connect(self.compare_selected_item_in_chinese)
+            menu.addAction(cmp_act)
+            added += 1
+        if has_row and self.model.rowCount() > 1:
+            nb_act = Action(FIF.LINK, self.tr("连邻行一起重听"))
+            nb_act.triggered.connect(self._retranscribe_neighbor_rows)
+            menu.addAction(nb_act)
+            added += 1
+        if has_row:
+            if added:
+                menu.addSeparator()
+            if not is_ignored:
+                ign_act = Action(FIF.MUTE, self.tr("标为免译/拟声"))
+                ign_act.triggered.connect(self._ignore_selected_item_row)
+                menu.addAction(ign_act)
+                added += 1
+            flag_act = Action(FIF.FLAG, self.tr("标为待核对"))
+            flag_act.triggered.connect(self._flag_selected_item_row)
+            menu.addAction(flag_act)
+            added += 1
+            menu.addSeparator()
+            del_act = Action(FIF.DELETE, self.tr("删掉此行（幻觉/无人声）"))
+            del_act.triggered.connect(self._delete_selected_item_row)
+            menu.addAction(del_act)
+            added += 1
+        self._detail_more_menu = menu
+        self.detail_more_btn.setMenu(menu)
+        self.detail_more_btn.setVisible(added > 0)
 
     def _render_agent_advisory(self, item: Optional[ReviewQueueItem]) -> None:
         if item is None:
@@ -1652,13 +2138,69 @@ class SubtitleReviewInterface(QWidget):
             self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
         )
 
+    def _reload_persisted_relisten_cache(self, *_args, refresh_inspector: bool = True) -> None:
+        self._persisted_relisten_cache = self.project_service.load_relisten_cache()
+        self._persisted_compare_cache = self.project_service.load_compare_cache()
+        if self._persisted_relisten_cache:
+            for row_idx in list(self._multipass_cache.keys()):
+                row = self.model._data.get(str(row_idx + 1))
+                if row is None or self._multipass_cache[row_idx][0] != self._multipass_key(row_idx):
+                    self._multipass_cache.pop(row_idx, None)
+                    continue
+                span_key = relisten_span_key(
+                    int(row["start_time"]),
+                    int(row["end_time"]),
+                    str(row.get("original_subtitle") or ""),
+                    is_merged=False,
+                )
+                if any(f"{mode}|{span_key}" in self._persisted_relisten_cache for mode in ("multipass", "single_boost", "single")):
+                    self._multipass_cache.pop(row_idx, None)
+        if refresh_inspector and self._selected_item is not None and len(self._selected_queue_items()) <= 1:
+            self._update_inspector(self._selected_item, keep_gap_text=True)
+
+    def _resolve_multipass_for_row(self, row_index: int) -> Optional[tuple[tuple, MultiPassRowResult]]:
+        current_key = self._multipass_key(row_index)
+        if current_key is None:
+            return None
+        cached = self._multipass_cache.get(row_index)
+        if cached is not None and cached[0] == current_key:
+            return cached
+        if not self._persisted_relisten_cache:
+            return None
+        row = self.model._data.get(str(row_index + 1))
+        if row is None:
+            return None
+        span_key = relisten_span_key(
+            int(row["start_time"]),
+            int(row["end_time"]),
+            str(row.get("original_subtitle") or ""),
+            is_merged=False,
+        )
+        hit = None
+        for mode in ("multipass", "single_boost", "single"):
+            entry = self._persisted_relisten_cache.get(f"{mode}|{span_key}")
+            if entry is not None:
+                hit = entry
+                break
+        if hit is None:
+            return None
+        mp = hit if isinstance(hit, MultiPassRowResult) else hit.to_multipass_result()
+        rebound = MultiPassRowResult.from_dict({
+            **mp.to_dict(),
+            "row_index": int(row_index),
+            "row_key": str(row_index + 1),
+            "source_rows": [int(row_index)],
+        })
+        self._multipass_cache[row_index] = (current_key, rebound)
+        return (current_key, rebound)
+
     def _render_multipass_panel(self, item: Optional[ReviewQueueItem], row_seg: Optional[dict]) -> None:
         self._clear_multipass_panel()
         if item is None or row_seg is None:
             self.multipass_panel.hide()
             return
-        cached = self._multipass_cache.get(item.row_index)
-        if cached is None or cached[0] != self._multipass_key(item.row_index):
+        cached = self._resolve_multipass_for_row(item.row_index)
+        if cached is None:
             self.multipass_panel.hide()
             return
         cache_key, mp = cached
@@ -1706,24 +2248,59 @@ class SubtitleReviewInterface(QWidget):
                 btn_row = QHBoxLayout()
                 btn_row.setContentsMargins(0, 2, 0, 0)
                 btn_row.setSpacing(6)
-                adopt_retrans = PushButton(FIF.SYNC, self.tr("采用并重译"), card)
-                adopt_retrans.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-                setFont(adopt_retrans, 11)
-                adopt_retrans.clicked.connect(
-                    lambda _checked=False, r=item.row_index, t=cand.text, key=cache_key: self._adopt_multipass_candidate(
-                        r, t, expected_key=key, retranslate=True
-                    )
+                can_reuse_gloss = bool((cand.chinese_gloss or "").strip()) and is_chinese_target_language(
+                    self.workspace.effective_target_language() or "简体中文"
                 )
-                adopt_only = TransparentPushButton(FIF.ACCEPT, self.tr("仅换原文"), card)
-                adopt_only.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-                setFont(adopt_only, 11)
-                adopt_only.clicked.connect(
-                    lambda _checked=False, r=item.row_index, t=cand.text, key=cache_key: self._adopt_multipass_candidate(
-                        r, t, expected_key=key, retranslate=False
+                if can_reuse_gloss:
+                    adopt_with_gloss = PushButton(FIF.ACCEPT, self.tr("采用原文+译文"), card)
+                    adopt_with_gloss.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+                    setFont(adopt_with_gloss, 11)
+                    adopt_with_gloss.setToolTip(
+                        self.tr("直接写入新原文和上方中文参考译文，无需再次调用翻译 API")
                     )
-                )
-                btn_row.addWidget(adopt_retrans)
-                btn_row.addWidget(adopt_only)
+                    adopt_with_gloss.clicked.connect(
+                        lambda _checked=False, r=item.row_index, t=cand.text, g=cand.chinese_gloss, key=cache_key: self._adopt_multipass_candidate(
+                            r, t, expected_key=key, retranslate=False, translated_text=g
+                        )
+                    )
+                    adopt_retrans = TransparentPushButton(FIF.SYNC, self.tr("采用并重译"), card)
+                    adopt_retrans.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+                    setFont(adopt_retrans, 11)
+                    adopt_retrans.clicked.connect(
+                        lambda _checked=False, r=item.row_index, t=cand.text, key=cache_key: self._adopt_multipass_candidate(
+                            r, t, expected_key=key, retranslate=True
+                        )
+                    )
+                    adopt_only = TransparentPushButton(FIF.EDIT, self.tr("仅换原文"), card)
+                    adopt_only.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+                    setFont(adopt_only, 11)
+                    adopt_only.clicked.connect(
+                        lambda _checked=False, r=item.row_index, t=cand.text, key=cache_key: self._adopt_multipass_candidate(
+                            r, t, expected_key=key, retranslate=False
+                        )
+                    )
+                    btn_row.addWidget(adopt_with_gloss)
+                    btn_row.addWidget(adopt_retrans)
+                    btn_row.addWidget(adopt_only)
+                else:
+                    adopt_retrans = PushButton(FIF.SYNC, self.tr("采用并重译"), card)
+                    adopt_retrans.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+                    setFont(adopt_retrans, 11)
+                    adopt_retrans.clicked.connect(
+                        lambda _checked=False, r=item.row_index, t=cand.text, key=cache_key: self._adopt_multipass_candidate(
+                            r, t, expected_key=key, retranslate=True
+                        )
+                    )
+                    adopt_only = TransparentPushButton(FIF.ACCEPT, self.tr("仅换原文"), card)
+                    adopt_only.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+                    setFont(adopt_only, 11)
+                    adopt_only.clicked.connect(
+                        lambda _checked=False, r=item.row_index, t=cand.text, key=cache_key: self._adopt_multipass_candidate(
+                            r, t, expected_key=key, retranslate=False
+                        )
+                    )
+                    btn_row.addWidget(adopt_retrans)
+                    btn_row.addWidget(adopt_only)
                 btn_row.addStretch(1)
                 c_layout.addLayout(btn_row)
 
@@ -1740,6 +2317,12 @@ class SubtitleReviewInterface(QWidget):
             item.candidate_b_label, item.candidate_b_text, tuple(before), tuple(after),
             self.workspace.custom_prompt_text,
         )
+
+    @staticmethod
+    def _persisted_compare_key(comparison_key: tuple) -> str:
+        # Exclude volatile project_generation (index 0) so cache survives app restarts on the same content.
+        raw = json.dumps(comparison_key[1:], ensure_ascii=False, default=str)
+        return "compare|" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def compare_selected_item_in_chinese(self) -> None:
         item = self._selected_item
@@ -1814,6 +2397,10 @@ class SubtitleReviewInterface(QWidget):
         item_id, key, label_a, label_b = request
         formatted = result.format_display(label_a=label_a or "候选 A", label_b=label_b or "候选 B")
         self._compare_cache[item_id] = (key, formatted)
+        if getattr(result, "used_llm", False) and not getattr(result, "warning", ""):
+            pkey = self._persisted_compare_key(key)
+            self._persisted_compare_cache[pkey] = formatted
+            self.project_service.save_compare_result(pkey, formatted)
         if self._selected_item and self._selected_item.item_id == item_id:
             self.compare_result_label.setText(formatted)
 
@@ -2095,6 +2682,23 @@ class SubtitleReviewInterface(QWidget):
             )
         return len(changed)
 
+    def _vocal_loop_rows(self) -> List[int]:
+        return [
+            row for seg in ASRData.from_json(self.model._data).segments
+            if is_untranslated_vocal_loop(seg)
+            and (row := self.workspace.row_index_for_segment(seg.segment_id)) >= 0
+        ]
+
+    def ignore_vocal_loops(self) -> None:
+        if self.is_processing:
+            return
+        self._commit_subtitle_editor()
+        rows = self._vocal_loop_rows()
+        if rows:
+            self.mark_rows_ignored(rows)
+        else:
+            InfoBar.info(self.tr("没有待处理的重复拟声"), "", duration=2500, parent=self)
+
     def flag_rows_uncertain(self, rows) -> int:
         """Pin rows into the high-priority review queue for later handling or batch re-listening."""
         if self.is_processing:
@@ -2184,6 +2788,7 @@ class SubtitleReviewInterface(QWidget):
                 include_merged=False,
                 include_wide=True,
                 auto_chinese_gloss=True,
+                target_language=self.workspace.effective_target_language() or "简体中文",
             )
             self._multipass_target = (row_idx, target_key)
             worker.progress.connect(self._on_multipass_progress)
@@ -2218,10 +2823,15 @@ class SubtitleReviewInterface(QWidget):
             self.task_progress.finish(self.tr("多路重听完成，未返回结果"))
             return
         mp = results[0]
-        if target is not None and isinstance(mp, MultiPassRowResult):
+        if target is not None and isinstance(mp, MultiPassRowResult) and mp.decode_succeeded:
             row_idx, key = target
             if key == self._multipass_key(row_idx):
                 self._multipass_cache[row_idx] = (key, mp)
+                self.project_service.save_relisten_results(
+                    [mp],
+                    mode="multipass",
+                    media_path=self.workspace.audition_media_path,
+                )
         note = getattr(mp, "status_note", "完成")
         self.task_progress.finish(self.tr(f"多路重听完成：{note}"))
         self._update_inspector(self._selected_item, keep_gap_text=True)
@@ -2235,7 +2845,13 @@ class SubtitleReviewInterface(QWidget):
             self._report_local_error(self.tr("多路重听失败"), message)
 
     def _adopt_multipass_candidate(
-        self, row_index: int, new_text: str, *, expected_key: tuple, retranslate: bool,
+        self,
+        row_index: int,
+        new_text: str,
+        *,
+        expected_key: tuple,
+        retranslate: bool,
+        translated_text: str = "",
     ) -> None:
         if self.is_processing or not (0 <= row_index < self.model.rowCount()):
             return
@@ -2246,10 +2862,25 @@ class SubtitleReviewInterface(QWidget):
         if self._multipass_key(row_index) != expected_key:
             InfoBar.warning(self.tr("重听结果已过期"), self.tr("字幕或关联媒体已变化，请重新重听"), parent=self)
             return
-        updated = self._apply_retranscribed_rows([{"is_merged": False, "row_index": row_index, "text": cleaned}])
+        payload: dict = {"is_merged": False, "row_index": row_index, "text": cleaned}
+        target_lang = self.workspace.effective_target_language() or "简体中文"
+        reused_gloss = ""
+        if (translated_text or "").strip() and is_chinese_target_language(target_lang):
+            reused_gloss = translated_text.strip()
+            payload["translated_text"] = reused_gloss
+            payload["translation_language"] = target_lang
+        updated = self._apply_retranscribed_rows([payload])
         if not updated:
             return
-        if retranslate:
+        if reused_gloss:
+            InfoBar.success(
+                self.tr("已采用原文与参考译文"),
+                self.tr(f"已直接更新第 {row_index + 1} 行原文及中文译文（免重译，省 1 次 API）"),
+                duration=2500,
+                position=InfoBarPosition.BOTTOM,
+                parent=self,
+            )
+        elif retranslate:
             self.retranslate_selected_rows(updated)
         else:
             InfoBar.success(
@@ -2260,24 +2891,186 @@ class SubtitleReviewInterface(QWidget):
                 parent=self,
             )
 
-    def batch_retranscribe_rows(self, *, max_rows: int = 15) -> None:
-        """Batch multi-pass re-listen for multi-selected rows or active anomalous queue rows."""
-        if self.is_processing or not self.model._data:
-            return
-        selected = sorted(
-            set(
-                index.row()
-                for index in self.subtitle_table.selectedIndexes()
-                if 0 <= index.row() < self.model.rowCount()
+    def _has_multipass_cache(self, row_index: int) -> bool:
+        current_key = self._multipass_key(row_index)
+        if current_key is None:
+            return False
+        cached = self._multipass_cache.get(row_index)
+        if cached is not None and cached[0] == current_key:
+            return True
+        if not self._persisted_relisten_cache:
+            return False
+        row = self.model._data.get(str(row_index + 1))
+        if row is None:
+            return False
+        span_key = relisten_span_key(
+            int(row["start_time"]),
+            int(row["end_time"]),
+            str(row.get("original_subtitle") or ""),
+            is_merged=False,
+        )
+        return isinstance(
+            self._persisted_relisten_cache.get(f"multipass|{span_key}"),
+            MultiPassRowResult,
+        )
+
+    def _build_batch_relisten_candidates(self):
+        """Build deduplicated editable row candidates (with per-category priority) for the scope picker."""
+        from app.components.row_retranscribe_dialog import (
+            RELISTEN_BUCKET_ASR,
+            RELISTEN_BUCKET_OTHER,
+            RELISTEN_BUCKET_TRANSLATION,
+            RelistenCandidateRow,
+        )
+
+        queue_items = self._selected_queue_items()
+        table_selected = (
+            []
+            if self.subtitle_table.isHidden()
+            else sorted(
+                {
+                    index.row()
+                    for index in self.subtitle_table.selectedIndexes()
+                    if 0 <= index.row() < self.model.rowCount()
+                }
             )
         )
-        if len(selected) >= 2:
-            target_rows = selected[:max_rows]
+        if len(queue_items) >= 2:
+            preselected = set(self._editable_rows_from_items(queue_items))
+        elif len(table_selected) >= 2:
+            preselected = set(table_selected)
+        else:
+            preselected = set()
+
+        hide_dismissed = self.hide_dismissed_checkbox.isChecked()
+        by_row: dict[int, RelistenCandidateRow] = {}
+
+        def _ensure_candidate(row_index: int) -> Optional[RelistenCandidateRow]:
+            if row_index in by_row:
+                return by_row[row_index]
+            if not (0 <= row_index < self.model.rowCount()):
+                return None
+            key = str(row_index + 1)
+            seg = self.model._data.get(key)
+            if not seg:
+                return None
+            cand = RelistenCandidateRow(
+                row_index=row_index,
+                row_key=key,
+                start_ms=int(seg.get("start_time", 0)),
+                end_ms=int(seg.get("end_time", seg.get("start_time", 0))),
+                original_text=str(seg.get("original_subtitle") or "").strip(),
+                translated_text=str(seg.get("translated_subtitle") or "").strip(),
+                is_ignored=str(seg.get("review_status") or "") == "ignored",
+                is_cached=self._has_multipass_cache(row_index),
+                is_preselected=row_index in preselected,
+            )
+            by_row[row_index] = cand
+            return cand
+
+        for item in self._all_items:
+            if hide_dismissed and item.is_dismissed:
+                continue
+            if self._editable_item_row(item) is None:
+                continue
+            cand = _ensure_candidate(item.row_index)
+            if cand is None:
+                continue
+            if item.category == CATEGORY_TRANSLATION:
+                bucket = RELISTEN_BUCKET_TRANSLATION
+            elif item.category in (CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT):
+                bucket = RELISTEN_BUCKET_ASR
+            else:
+                bucket = RELISTEN_BUCKET_OTHER
+
+            prev_prio = cand.category_priorities.get(bucket)
+            if prev_prio is None or PRIORITY_ORDER.get(item.priority, 99) < PRIORITY_ORDER.get(prev_prio, 99):
+                cand.category_priorities[bucket] = item.priority
+                if item.source == "translation" and item.candidate_b_text and item.candidate_b_text != item.official_text:
+                    corr_diff = f"{item.official_text} → {item.candidate_b_text}"
+                    preview = f"{item.translated_text} ｜ 校正：{corr_diff}" if item.translated_text else f"校正：{corr_diff}"
+                else:
+                    preview = item.translated_text or item.official_text or item.candidate_a_text or item.candidate_b_text or ""
+                    if item.candidate_b_text and item.candidate_b_text != item.official_text:
+                        preview = f"{preview} ⇄ {item.candidate_b_text}"
+                cand.category_details[bucket] = (item.title, preview)
+
+        for row_idx in sorted(preselected):
+            cand = _ensure_candidate(row_idx)
+            if cand is not None:
+                cand.is_preselected = True
+
+        if not by_row:
+            fallback_rows = (
+                self._editable_rows_from_items(queue_items)
+                or table_selected[:1]
+                or ([self._selected_item.row_index] if self._selected_item and self._editable_item_row(self._selected_item) is not None else [])
+            )
+            for row_idx in fallback_rows:
+                cand = _ensure_candidate(row_idx)
+                if cand is not None:
+                    cand.is_preselected = True
+                    preselected.add(row_idx)
+
+        return list(by_row.values()), bool(preselected)
+
+    def open_batch_relisten_picker(self) -> None:
+        """Open interactive scope/row picker so the user explicitly chooses which rows to batch re-listen."""
+        if self.is_processing or not self.model._data:
+            return
+        candidates, has_preselected = self._build_batch_relisten_candidates()
+        if not candidates:
+            InfoBar.info(
+                self.tr("批量重听"),
+                self.tr("当前没有待重听的异常行；也可以展开全片字幕表按住 Ctrl/Shift 多选任意行后再批量重听"),
+                duration=3500,
+                parent=self,
+            )
+            return
+        from app.components.row_retranscribe_dialog import BatchRelistenScopeDialog
+
+        dialog = BatchRelistenScopeDialog(
+            candidates,
+            self,
+            initial_filter=self._queue_filter,
+            initial_high_only=self.high_priority_only_checkbox.isChecked(),
+            has_preselected=has_preselected,
+            has_gap_only_tab=(self._queue_filter == "missing"),
+        )
+        chosen_rows: List[int] = []
+        try:
+            if dialog.exec_():
+                chosen_rows = dialog.selected_rows()
+        finally:
+            dialog.deleteLater()
+        if chosen_rows:
+            self.retranscribe_selected_rows(chosen_rows, multipass_mode=True, auto_chinese_gloss=True)
+
+    def batch_retranscribe_rows(self, *, max_rows: Optional[int] = None) -> None:
+        """Batch multi-pass re-listen for multi-selected queue/table rows or active anomalous queue rows."""
+        if self.is_processing or not self.model._data:
+            return
+        queue_items = self._selected_queue_items()
+        selected = (
+            []
+            if self.subtitle_table.isHidden()
+            else sorted(
+                set(
+                    index.row()
+                    for index in self.subtitle_table.selectedIndexes()
+                    if 0 <= index.row() < self.model.rowCount()
+                )
+            )
+        )
+        if len(queue_items) >= 2:
+            target_rows = self._editable_rows_from_items(queue_items)
+        elif len(selected) >= 2:
+            target_rows = list(selected)
         else:
             seen: set[int] = set()
             target_rows: List[int] = []
             for prio_bucket in (PRIORITY_HIGH, PRIORITY_MEDIUM):
-                for item in self._all_items:
+                for item in self._visible_items:
                     if item.is_dismissed or item.priority != prio_bucket or item.row_index < 0:
                         continue
                     r = item.row_index
@@ -2288,21 +3081,216 @@ class SubtitleReviewInterface(QWidget):
                         continue
                     seen.add(r)
                     target_rows.append(r)
-                    if len(target_rows) >= max_rows:
-                        break
-                if len(target_rows) >= max_rows:
-                    break
             if not target_rows and selected:
                 target_rows = selected[:1]
+        if max_rows is not None:
+            target_rows = target_rows[:max_rows]
         if not target_rows:
             InfoBar.info(
                 self.tr("批量重听"),
-                self.tr("当前没有待重听的异常行；也可以在上方字幕表按住 Ctrl/Shift 多选任意行后再点「批量重听」"),
+                self.tr("当前没有待重听的异常行；也可以在核查清单或字幕表按住 Ctrl/Shift 多选任意行后再批量重听"),
                 duration=3500,
                 parent=self,
             )
             return
         self.retranscribe_selected_rows(target_rows, multipass_mode=True, auto_chinese_gloss=True)
+
+    # ------------------------------------------------------------------ Queue Multi-Select Batch Actions
+
+    def adopt_selected_queue_corrections(self) -> int:
+        if self.is_processing:
+            return 0
+        rows = [
+            r for r in self._editable_rows_from_items(self._selected_queue_items())
+            if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
+        ]
+        if not rows:
+            return 0
+        self.adopt_corrected_rows(rows)
+        return len(rows)
+
+    def reject_selected_queue_corrections(self) -> int:
+        if self.is_processing:
+            return 0
+        rows = [
+            r for r in self._editable_rows_from_items(self._selected_queue_items())
+            if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
+        ]
+        if not rows:
+            return 0
+        self.reject_corrected_rows(rows)
+        return len(rows)
+
+    def clear_selected_queue_notes(self) -> int:
+        if self.is_processing:
+            return 0
+        rows = [
+            r for r in self._editable_rows_from_items(self._selected_queue_items())
+            if (self.model._data.get(str(r + 1), {}).get("translation_note") or "").strip()
+        ]
+        if not rows:
+            return 0
+        self.clear_review_notes_rows(rows)
+        return len(rows)
+
+    def retranslate_selected_queue_items(self) -> None:
+        if self.is_processing:
+            return
+        rows = self._editable_rows_from_items(self._selected_queue_items())
+        if rows:
+            self.retranslate_selected_rows(rows)
+
+    def retranscribe_selected_queue_items(self, *, max_rows: Optional[int] = None) -> None:
+        if self.is_processing:
+            return
+        rows = self._editable_rows_from_items(self._selected_queue_items())
+        if max_rows is not None:
+            rows = rows[:max_rows]
+        if rows:
+            self.retranscribe_selected_rows(rows, multipass_mode=True, auto_chinese_gloss=True)
+
+    def ignore_selected_queue_items(self) -> int:
+        if self.is_processing:
+            return 0
+        items = self._selected_queue_items()
+        rows = self._editable_rows_from_items(items)
+        if not rows:
+            return 0
+        verifier_keys = [
+            item.dismissal_key or item.item_id
+            for item in items
+            if item.source == "verifier" and item.row_index in rows
+        ]
+        if verifier_keys:
+            self.workspace.dismiss_review_items(verifier_keys)
+        return self.mark_rows_ignored(rows)
+
+    def dismiss_selected_queue_items(self) -> int:
+        if self.is_processing:
+            return 0
+        items = [item for item in self._selected_queue_items() if item.source != "manual"]
+        if not items:
+            return 0
+        keys: List[str] = []
+        gaps = []
+        for item in items:
+            adv = self.workspace.agent_advisories.pop(item.item_id, None)
+            batch_id = str(adv.get("batch_id") or "") if adv else ""
+            dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
+            keys.append(dismiss_key)
+            duplicate = self._merged_repetition_dismissals.get(item.item_id)
+            if duplicate is not None:
+                keys.append(duplicate)
+            if item.source == "gap" and item.gap_id:
+                gaps.append((item.gap_id, item.raw_ref))
+        added = self.review_service.dismiss_review_items(keys, gaps=gaps)
+        if added:
+            InfoBar.info(
+                self.tr("已批量忽略"),
+                self.tr(f"已忽略 {len(items)} 条核查记录"),
+                duration=2000,
+                parent=self,
+            )
+        return len(items)
+
+    def delete_selected_queue_items(self) -> int:
+        if self.is_processing:
+            return 0
+        rows = self._editable_rows_from_items(self._selected_queue_items())
+        if not rows:
+            return 0
+        self.delete_selected_rows(rows)
+        return len(rows)
+
+    def show_queue_context_menu(self, pos) -> None:
+        if self.is_processing:
+            return
+        items = self._selected_queue_items()
+        if not items:
+            return
+        rows = self._editable_rows_from_items(items)
+        corr_rows = [
+            r for r in rows
+            if (self.model._data.get(str(r + 1), {}).get("corrected_text") or "").strip()
+        ]
+        note_rows = [
+            r for r in rows
+            if (self.model._data.get(str(r + 1), {}).get("translation_note") or "").strip()
+        ]
+        dismissable = [item for item in items if item.source != "manual"]
+        multi = len(items) > 1
+        suffix = f" ({len(rows)})" if multi and rows else ""
+
+        menu = RoundMenu(parent=self)
+        if len(items) == 1:
+            aud_act = Action(FIF.VOLUME, self.tr("试听此段原声"))
+            aud_act.triggered.connect(self._audition_selected_item)
+            menu.addAction(aud_act)
+            menu.addSeparator()
+
+        if corr_rows:
+            adopt_act = Action(
+                FIF.ACCEPT,
+                self.tr(f"采用校正原文 ({len(corr_rows)})") if multi else self.tr("采用校正原文"),
+            )
+            adopt_act.triggered.connect(self.adopt_selected_queue_corrections)
+            menu.addAction(adopt_act)
+
+            reject_act = Action(
+                FIF.CANCEL,
+                self.tr(f"拒绝校正原文 ({len(corr_rows)})") if multi else self.tr("拒绝校正原文"),
+            )
+            reject_act.triggered.connect(self.reject_selected_queue_corrections)
+            menu.addAction(reject_act)
+
+        if note_rows:
+            clear_act = Action(
+                FIF.CHECKBOX,
+                self.tr(f"标记为已复核 ({len(note_rows)})") if multi else self.tr("标记为已复核"),
+            )
+            clear_act.triggered.connect(self.clear_selected_queue_notes)
+            menu.addAction(clear_act)
+
+        if multi and self._agent_eligible_queue_items(items):
+            ag_act = Action(FIF.ROBOT, self.tr("Agent 裁判选中项"))
+            ag_act.triggered.connect(lambda: self.start_agent_cli_review(queue_only=True))
+            menu.addAction(ag_act)
+
+        if rows:
+            rt_act = Action(FIF.SYNC, self.tr("重新翻译选中行") + suffix)
+            rt_act.triggered.connect(self.retranslate_selected_queue_items)
+            menu.addAction(rt_act)
+
+            mp_act = Action(FIF.MICROPHONE, self.tr("多路重听选中项") + suffix)
+            mp_act.triggered.connect(self.retranscribe_selected_queue_items)
+            menu.addAction(mp_act)
+
+            menu.addSeparator()
+
+            ign_act = Action(FIF.MUTE, self.tr("标为免译/拟声") + suffix)
+            ign_act.triggered.connect(self.ignore_selected_queue_items)
+            menu.addAction(ign_act)
+
+            del_act = Action(FIF.DELETE, self.tr("删除选中字幕行") + suffix)
+            del_act.triggered.connect(self.delete_selected_queue_items)
+            menu.addAction(del_act)
+
+        if dismissable:
+            menu.addSeparator()
+            dis_act = Action(
+                FIF.CLOSE,
+                self.tr(f"忽略 / 保持现状 ({len(dismissable)})") if multi else self.tr("忽略 / 保持现状"),
+            )
+            dis_act.triggered.connect(self.dismiss_selected_queue_items)
+            menu.addAction(dis_act)
+
+        if len(self._visible_items) >= 2:
+            menu.addSeparator()
+            all_act = Action(FIF.CHECKBOX, self.tr("全选当前清单"))
+            all_act.triggered.connect(self.queue_table.selectAll)
+            menu.addAction(all_act)
+
+        menu.exec(self.queue_table.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------ Agent Adjudication (FineSub-style)
 
@@ -2314,18 +3302,37 @@ class SubtitleReviewInterface(QWidget):
             self.workspace.agent_undo_snapshot = None
             self._sync_agent_undo_controls()
 
-    @staticmethod
-    def _agent_target_language() -> str:
-        language = cfg.target_language.value
-        return str(getattr(language, "value", language) or "简体中文")
+    def _agent_target_language(self) -> str:
+        return self.workspace.effective_target_language() or "简体中文"
 
     def _sync_agent_undo_controls(self) -> None:
         can_undo = self._has_agent_undo()
         self.agent_undo_action.setEnabled(can_undo)
         self.undo_agent_btn.setVisible(can_undo)
 
-    def _build_agent_export_kwargs(self) -> dict:
-        selected = sorted(
+    def _agent_eligible_queue_items(self, items: Sequence[ReviewQueueItem]) -> List[ReviewQueueItem]:
+        eligible = []
+        for item in items:
+            if item.is_dismissed:
+                continue
+            row = self._editable_item_row(item)
+            if item.source == "gap" or (row is not None and not is_row_protected_from_agent(row, explicitly_selected=True)):
+                eligible.append(item)
+        return eligible
+
+    def _agent_queue_selection(self, *, queue_only: bool = False) -> Optional[Tuple[str, ...]]:
+        items = self._selected_queue_items()
+        if queue_only or len(items) >= 2:
+            return tuple(item.item_id for item in self._agent_eligible_queue_items(items))
+        return None
+
+    def _build_agent_export_kwargs(self, selected_item_ids: Optional[Sequence[str]] = None) -> dict:
+        return self._agent_export_kwargs(
+            selected_item_ids if selected_item_ids is not None else self._agent_queue_selection()
+        )
+
+    def _agent_export_kwargs(self, selected_item_ids: Optional[Sequence[str]]) -> dict:
+        table_selected = sorted(
             set(
                 index.row()
                 for index in self.subtitle_table.selectedIndexes()
@@ -2338,19 +3345,30 @@ class SubtitleReviewInterface(QWidget):
             for row in missing_ids:
                 row["segment_id"] = new_segment_id()
             self._refresh_queue()
+        all_items = list(self._all_items)
+        if selected_item_ids is not None:
+            wanted = set(selected_item_ids)
+            all_items = self._agent_eligible_queue_items([item for item in all_items if item.item_id in wanted])
+            selected = self._editable_rows_from_items(all_items)
+        else:
+            selected = table_selected
         mp_by_row: dict[tuple[int, int, str], MultiPassRowResult] = {}
-        for row_idx, (cached_key, mp) in self._multipass_cache.items():
-            if cached_key == self._multipass_key(row_idx):
-                seg = self.model._data.get(str(row_idx + 1))
-                if seg:
-                    orig = (seg.get("original_subtitle") or "").strip()
-                    mp_by_row[(self.workspace.project_generation, row_idx, orig)] = mp
+        for row_idx in range(self.model.rowCount()):
+            resolved = self._resolve_multipass_for_row(row_idx)
+            if resolved is None:
+                continue
+            _cached_key, mp = resolved
+            seg = self.model._data.get(str(row_idx + 1))
+            if seg:
+                orig = (seg.get("original_subtitle") or "").strip()
+                mp_by_row[(self.workspace.project_generation, row_idx, orig)] = mp
         return {
             "model_data": deepcopy(self.model._data),
-            "all_items": list(self._all_items),
+            "all_items": all_items,
             "subtitle_path": self.workspace.subtitle_path,
             "media_path": self._resolve_audition_media(),
             "selected_rows": selected if len(selected) >= 2 else (),
+            "selected_item_ids": selected_item_ids,
             "multipass_cache": mp_by_row,
             "project_generation": self.workspace.project_generation,
             "session_id": self.workspace.agent_session_id,
@@ -2369,23 +3387,29 @@ class SubtitleReviewInterface(QWidget):
         finally:
             dlg.deleteLater()
 
-    def start_agent_cli_review(self) -> None:
+    def start_agent_cli_review(self, *, queue_only: bool = False) -> None:
         """Export unhandled high/medium review items and invoke configured local CLI Agent."""
         if self.is_processing or not (self.model._data or self.workspace.subtitle_path):
             return
+        selected_item_ids = self._agent_queue_selection(queue_only=queue_only)
         self._commit_subtitle_editor()
-        export_kwargs = self._build_agent_export_kwargs()
+        export_kwargs = self._agent_export_kwargs(selected_item_ids)
+        high_only = (cfg.agent_review_high_priority_only.value and selected_item_ids is None
+                     and not export_kwargs["selected_rows"])
+        if high_only:
+            export_kwargs["all_items"] = [item for item in export_kwargs["all_items"] if item.priority == PRIORITY_HIGH]
         preview_items, _ = select_agent_review_items(
             export_kwargs["model_data"],
             export_kwargs["all_items"],
             selected_rows=export_kwargs["selected_rows"],
+            selected_item_ids=selected_item_ids,
             multipass_cache=export_kwargs["multipass_cache"],
             project_generation=export_kwargs["project_generation"],
         )
         if not preview_items:
             InfoBar.info(
                 self.tr("Agent 裁判"),
-                self.tr("当前没有未处理的高/中优先核查项；也可在上方字幕表多选 ≥2 行后再启动 Agent 裁判"),
+                self.tr("当前范围没有待裁判项目。可多选字幕行，或在 Agent 配置中调整优先级范围。"),
                 duration=3500,
                 parent=self,
             )
@@ -2422,12 +3446,14 @@ class SubtitleReviewInterface(QWidget):
         """Export self-contained pack (`PROMPT.md`, `manifest.json`, `clips/*.wav`) for chat Agent."""
         if self.is_processing or not (self.model._data or self.workspace.subtitle_path):
             return
+        selected_item_ids = self._agent_queue_selection()
         self._commit_subtitle_editor()
-        export_kwargs = self._build_agent_export_kwargs()
+        export_kwargs = self._agent_export_kwargs(selected_item_ids)
         preview_items, _ = select_agent_review_items(
             export_kwargs["model_data"],
             export_kwargs["all_items"],
             selected_rows=export_kwargs["selected_rows"],
+            selected_item_ids=selected_item_ids,
             multipass_cache=export_kwargs["multipass_cache"],
             project_generation=export_kwargs["project_generation"],
         )
@@ -2531,7 +3557,14 @@ class SubtitleReviewInterface(QWidget):
             root = default_agent_pack_dir(self.workspace.subtitle_path)
             folder = Path(self.workspace.last_agent_pack_dir) if self.workspace.last_agent_pack_dir else root
             if folder == root:
-                folder = max((p.parent for p in root.glob("batch-*/manifest.json")), default=root)
+                cli_root = managed_cli_pack_root(
+                    self.workspace.subtitle_path, self._resolve_audition_media(), self.workspace.agent_session_id,
+                )
+                folder = max(
+                    (p.parent for pack_root in (root, cli_root) for p in pack_root.glob("batch-*/manifest.json")),
+                    default=root,
+                    key=lambda path: path.name,
+                )
             chosen = folder / "decisions.json"
             if choose_file or not chosen.is_file():
                 filename, _ = QFileDialog.getOpenFileName(
@@ -2571,6 +3604,7 @@ class SubtitleReviewInterface(QWidget):
         project_id: str,
         target_language: str,
         auto_apply_confidences: Sequence[str] = ("high",),
+        allow_destructive_on_user_edited: bool = False,
     ) -> None:
         if not bundle.decisions:
             self.task_progress.finish(self.tr("Agent 未返回可执行裁决"))
@@ -2588,6 +3622,7 @@ class SubtitleReviewInterface(QWidget):
                 if item.source != "agent"
             },
             auto_apply_confidences=auto_apply_confidences,
+            allow_destructive_on_user_edited=allow_destructive_on_user_edited,
         )
         summary = outcome.summary
         if not outcome.applied_changes:
@@ -2639,7 +3674,10 @@ class SubtitleReviewInterface(QWidget):
         self._apply_agent_decision_bundle(
             [manifest_entry],
             bundle,
-            project_id=adv["project_id"], target_language=adv["target_language"], auto_apply_confidences=("high", "medium", "low"),
+            project_id=adv["project_id"],
+            target_language=adv["target_language"],
+            auto_apply_confidences=("high", "medium", "low"),
+            allow_destructive_on_user_edited=True,
         )
 
     def undo_last_agent_review(self) -> bool:
@@ -2690,7 +3728,8 @@ class SubtitleReviewInterface(QWidget):
         adv = self.workspace.agent_advisories.pop(item.item_id, None)
         batch_id = str(adv.get("batch_id") or "") if adv else ""
         dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
-        self.workspace.dismiss_review_item(dismiss_key)
+        duplicate = self._merged_repetition_dismissals.get(item.item_id)
+        self.review_service.dismiss_review_items((dismiss_key, duplicate) if duplicate else (dismiss_key,))
 
     def adopt_corrected_rows(self, rows) -> None:
         if self.is_processing:
@@ -2829,8 +3868,9 @@ class SubtitleReviewInterface(QWidget):
             multipass_mode=multipass_mode,
             auto_chinese_gloss=auto_chinese_gloss,
         )
-        if outcome.should_retranslate and outcome.applied_rows:
-            self.retranslate_selected_rows(outcome.applied_rows)
+        retranslate_targets = outcome.rows_to_retranslate or outcome.applied_rows
+        if outcome.should_retranslate and retranslate_targets:
+            self.retranslate_selected_rows(retranslate_targets)
 
     def _apply_retranscribed_rows(self, replacements: List[dict], *, write_guards=None) -> List[int]:
         return self.edit_service.apply_retranscribed_rows(replacements, write_guards=write_guards)
@@ -2926,9 +3966,7 @@ class SubtitleReviewInterface(QWidget):
     def _on_audition_state_changed(self, state: str) -> None:
         active = state != "idle"
         self._stop_audition_shortcut.setEnabled(active)
-        label = self.tr("停止") if active else self.tr("试听")
-        self.audition_button.set_active_highlight(active)
-        self.audition_button.setText(label)
+        self.detail_audition_btn.setText(self.tr("停止试听") if active else self.tr("试听此段"))
         if active:
             self.shortcut_hint_label.setText(self.tr("正在试听原声  ·  按 Esc 停止"))
             muted = rgba_css(DesignTokens.text_muted())
@@ -2960,7 +3998,7 @@ class SubtitleReviewInterface(QWidget):
 
     def eventFilter(self, obj, event) -> bool:
         if (
-            obj is self.subtitle_table
+            obj is getattr(self, "subtitle_table", None)
             and event.type() == QEvent.KeyPress
             and event.key() == Qt.Key_Space
             and event.modifiers() == Qt.NoModifier
@@ -2968,6 +4006,15 @@ class SubtitleReviewInterface(QWidget):
             and self.model.rowCount() > 0
         ):
             self.audition_row()
+            return True
+        if (
+            obj is getattr(self, "queue_table", None)
+            and event.type() == QEvent.KeyPress
+            and event.key() == Qt.Key_Space
+            and event.modifiers() == Qt.NoModifier
+            and self._selected_item is not None
+        ):
+            self._audition_selected_item()
             return True
         return super().eventFilter(obj, event)
 
@@ -2978,9 +4025,14 @@ class SubtitleReviewInterface(QWidget):
                 self.merge_selected_rows(rows)
             event.accept()
         elif event.modifiers() == Qt.ControlModifier and event.key() == Qt.Key_R:
-            rows = sorted(set(i.row() for i in self.subtitle_table.selectedIndexes()))
-            if rows:
-                self.retranslate_selected_rows(rows)
+            queue_rows = self._editable_rows_from_items(self._selected_queue_items())
+            if self.queue_table.hasFocus():
+                if queue_rows:
+                    self.retranslate_selected_rows(queue_rows)
+            else:
+                rows = sorted(set(i.row() for i in self.subtitle_table.selectedIndexes()))
+                if rows:
+                    self.retranslate_selected_rows(rows)
             event.accept()
         else:
             super().keyPressEvent(event)
@@ -3003,19 +4055,53 @@ class SubtitleReviewInterface(QWidget):
         if file_path:
             self.load_subtitle_file(file_path)
 
-    def load_subtitle_file(self, file_path: str, layout=None, *, task=None) -> bool:
+    def _host_busy_reason(self, media_path=None):
+        parent = self.parentWidget()
+        while parent is not None:
+            busy_fn = getattr(parent, "busy_reason", None)
+            if callable(busy_fn):
+                return busy_fn(media_path=media_path)
+            parent = parent.parentWidget()
+        return None
+
+    def load_subtitle_file(
+        self,
+        file_path: str,
+        layout=None,
+        *,
+        task=None,
+        video_path: Optional[str] = None,
+        target_language: Optional[str] = None,
+        work_output_path: Optional[str] = None,
+        publish_output_path: Optional[str] = None,
+    ) -> bool:
         if self.is_processing:
             return False
+        host_busy = self._host_busy_reason(media_path=video_path)
+        if host_busy:
+            InfoBar.warning(self.tr("任务处理中"), host_busy, duration=3000, parent=self)
+            return False
+        self._commit_subtitle_editor()
         self.stop_audition()
         try:
-            self.project_service.load_subtitle_project(file_path, layout=layout, task=task)
+            self.project_service.load_subtitle_project(
+                file_path,
+                layout=layout,
+                task=task,
+                video_path=video_path,
+                target_language=target_language,
+                work_output_path=work_output_path,
+                publish_output_path=publish_output_path,
+            )
         except Exception as error:
             InfoBar.error(self.tr("导入失败"), str(error), duration=5000, parent=self)
             return False
         self.on_activated()
         return True
 
-    def save_current_subtitle(self, *, notify: bool = True, freeze_all: bool = False) -> Optional[str]:
+    def save_current_subtitle(
+        self, *, notify: bool = True, freeze_all: bool = False, publish: bool = False
+    ) -> Optional[str]:
         self._commit_subtitle_editor()
         if self.is_processing or not (
             self.model._data
@@ -3023,7 +4109,7 @@ class SubtitleReviewInterface(QWidget):
             or (self.workspace.pending_synthesis and not self.workspace.dirty)
         ):
             return None
-        target = self.project_service.resolve_save_target()
+        target = self.project_service.resolve_save_target(publish=publish)
         if not target:
             return None
         try:
@@ -3103,12 +4189,15 @@ class SubtitleReviewInterface(QWidget):
             InfoBar.error(self.tr("导出失败"), self.tr("导出全部排布失败: ") + str(exc), duration=5000, parent=self)
 
     def on_open_folder_clicked(self) -> None:
-        output = getattr(self.workspace.task, "output_path", None)
+        output = self.project_service.resolve_save_target()
         source = self.workspace.subtitle_path or getattr(self.workspace.task, "subtitle_path", None)
         path = output if output and Path(output).exists() else source
         if not path:
             InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
             return
+        self._open_subtitle_folder(path)
+
+    def _open_subtitle_folder(self, path: str) -> None:
         target_dir = str(Path(path).resolve().parent)
         if sys.platform == "win32":
             os.startfile(target_dir)
@@ -3117,22 +4206,83 @@ class SubtitleReviewInterface(QWidget):
         else:
             subprocess.run(["xdg-open", target_dir])
 
+    def _confirm_untranslated_rows(self) -> bool:
+        sub_cfg = getattr(self.workspace.task, "subtitle_config", None)
+        needs_translation = sub_cfg.need_translate if sub_cfg is not None else cfg.need_translate.value
+        if not needs_translation or cfg.subtitle_layout.value == "仅原文":
+            return True
+        rows = [
+            int(key) - 1 for key, seg in self.model._data.items()
+            if seg.get("review_status") != "ignored" and (seg.get("original_subtitle") or "").strip()
+            and not (seg.get("translated_subtitle") or "").strip()
+        ]
+        # Also allow monolingual projects imported just for timing or transcription review.
+        if not rows or (sub_cfg is None and not any(seg.get("translated_subtitle") for seg in self.model._data.values())):
+            return True
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle(self.tr("仍有字幕待翻译"))
+        prompt.setText(self.tr(f"还有 {len(rows)} 行原文没有译文。可以先补翻，或保留原文并继续输出。"))
+        translate = prompt.addButton(self.tr("补翻待译行"), QMessageBox.ActionRole)
+        vocal_rows = self._vocal_loop_rows()
+        ignore = None
+        if vocal_rows:
+            ignore = prompt.addButton(self.tr(f"将 {len(vocal_rows)} 行重复拟声标为免译"), QMessageBox.ActionRole)
+        proceed = prompt.addButton(self.tr("保留原文并继续"), QMessageBox.AcceptRole)
+        cancel = prompt.addButton(self.tr("取消"), QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel)
+        prompt.setEscapeButton(cancel)
+        prompt.exec_()
+        choice = prompt.clickedButton()
+        if choice is translate:
+            self.retranslate_selected_rows(rows)
+        elif ignore is not None and choice is ignore:
+            self.mark_rows_ignored(vocal_rows)
+        return choice is proceed
+
     def confirm_and_proceed_to_synthesis(self) -> None:
         if self.is_processing:
+            return
+        self._commit_subtitle_editor()
+        if not self._confirm_untranslated_rows():
+            return
+        batch_file = self.workspace.batch_review_file_path
+        if batch_file:
+            output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=False)
+            if not output_path:
+                return
+            self.task_progress.finish(self.tr("已保存字幕，正在返回批量队列继续合成"))
+            self.batch_review_confirmed.emit(batch_file)
             return
         video_path = (
             self.workspace.pending_synthesis[0]
             if self.workspace.pending_synthesis
             else (getattr(self.workspace.task, "video_path", None) or self._resolve_audition_media())
         )
-        output_path = self.save_current_subtitle(notify=False, freeze_all=True)
+        output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=True)
         if not output_path:
             return
+        subtitle_only = self._is_subtitle_only_delivery()
         self.workspace.pending_synthesis = None
+        if subtitle_only:
+            self.review_completed.emit(self.workspace.subtitle_path or "")
+            self.task_progress.finish(self.tr("字幕已确认并保存"))
+            bar = InfoBar.success(
+                self.tr("字幕已就绪"),
+                output_path,
+                duration=5000,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            if isinstance(bar, QWidget):
+                open_btn = TransparentPushButton(FIF.FOLDER, self.tr("打开目录"), bar)
+                open_btn.clicked.connect(lambda: self._open_subtitle_folder(output_path))
+                bar.addWidget(open_btn)
+            return
         self.task_progress.finish(self.tr("已确认字幕"))
         if video_path:
             self.finished.emit(video_path, output_path)
         else:
+            self.review_completed.emit(self.workspace.subtitle_path or "")
             InfoBar.success(self.tr("已保存字幕"), output_path, duration=3000, parent=self)
 
     def show_context_menu(self, pos) -> None:
@@ -3246,6 +4396,7 @@ class SubtitleReviewInterface(QWidget):
         for cfg_item, slot in (
             (cfg.soft_subtitle, self._refresh_confirm_action_text),
             (cfg.need_video, self._refresh_confirm_action_text),
+            (cfg.auto_save_on_exit, self._refresh_save_state_label),
         ):
             try:
                 cfg_item.valueChanged.disconnect(slot)

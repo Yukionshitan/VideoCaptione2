@@ -58,6 +58,7 @@ class SubtitleThread(CancellableThread):
         self.custom_prompt_text = None
         self.state_snapshot = None
         self.saved_state_snapshot = None
+        self.untranslated_rows: list[str] = []
         self._switching_language = False
         self.project_media_path = task.video_path
         self._stage_count = 1
@@ -156,6 +157,7 @@ class SubtitleThread(CancellableThread):
                 project_media_path=self.project_media_path,
             )
             self.saved_state_snapshot = result.saved_state_snapshot
+            self.untranslated_rows = list(result.untranslated_rows)
             if result.skipped_items:
                 self.skipped_summary.emit(result.skipped_items)
             self.finished.emit(result.video_path, result.output_path)

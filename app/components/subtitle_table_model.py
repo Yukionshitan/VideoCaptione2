@@ -395,7 +395,7 @@ class SubtitleTableModel(QAbstractTableModel):
             self.dataChanged.emit(
                 self.index(min(changed), 0),
                 self.index(max(changed), 3),
-                [Qt.DisplayRole, Qt.ToolTipRole, Qt.BackgroundRole, ROLE_ROW_SEMANTIC, ROLE_CELL_BADGE],
+                [Qt.DisplayRole, Qt.EditRole, Qt.ToolTipRole, Qt.BackgroundRole, ROLE_ROW_SEMANTIC, ROLE_CELL_BADGE],
             )
         return len(changed)
 
@@ -487,16 +487,38 @@ class SubtitleTableModel(QAbstractTableModel):
 
     def set_row_timing(self, row: int, start_ms: int, end_ms: int) -> bool:
         """Update both boundaries atomically; row is zero-based, times are milliseconds."""
+        changed = self._apply_row_timing(row, start_ms, end_ms)
+        if changed:
+            self._emit_timing_changed(row, row)
+        return changed is not None
+
+    def set_row_timings(self, updates: list[tuple[int, int, int]]) -> int:
+        """Update each row's revision, then notify views once for the changed range."""
+        changed_rows = [
+            row for row, start_ms, end_ms in updates
+            if self._apply_row_timing(row, start_ms, end_ms)
+        ]
+        if changed_rows:
+            self._emit_timing_changed(min(changed_rows), max(changed_rows))
+        return len(changed_rows)
+
+    def _apply_row_timing(self, row: int, start_ms: int, end_ms: int) -> bool | None:
         if any(type(value) is not int for value in (row, start_ms, end_ms)):
-            return False
+            return None
         segment = self._data.get(str(row + 1))
         if row < 0 or segment is None or not 0 <= start_ms < end_ms:
+            return None
+        if (start_ms, end_ms) == (segment["start_time"], segment["end_time"]):
             return False
-        if (start_ms, end_ms) != (segment["start_time"], segment["end_time"]):
-            segment.update(start_time=start_ms, end_time=end_ms)
-            self._bump_row_revision(segment, kind="source")
-            self.dataChanged.emit(self.index(row, 0), self.index(row, 1), [Qt.DisplayRole, Qt.EditRole])
+        segment.update(start_time=start_ms, end_time=end_ms)
+        self._bump_row_revision(segment, kind="source", emit_signal=False)
         return True
+
+    def _emit_timing_changed(self, first_row: int, last_row: int) -> None:
+        if self._workspace is not None:
+            self._workspace.source_revisions_changed.emit()
+            self._workspace.revisions_changed.emit()
+        self.dataChanged.emit(self.index(first_row, 0), self.index(last_row, 1), [Qt.DisplayRole, Qt.EditRole])
 
     def setData(self, index, value, role=Qt.EditRole):
         if not index.isValid() or not self._data:
@@ -559,8 +581,14 @@ class SubtitleTableModel(QAbstractTableModel):
                     if str(value or "").strip():
                         # Preserve the displayed row's known language when fixing an existing translation
                         # (so flipping the toolbar dropdown before Start does not mislabel Chinese as English).
+                        # For newly entered translations on empty rows, use the current project's target language.
                         if not (previous_text and segment.get("translation_language")):
-                            segment["translation_language"] = cfg.target_language.value.value
+                            ws = getattr(self, "_workspace", None)
+                            segment["translation_language"] = (
+                                ws.effective_target_language()
+                                if ws is not None and hasattr(ws, "effective_target_language")
+                                else cfg.target_language.value.value
+                            )
                         segment["review_status"] = "frozen"
                         segment["basis_status"] = BASIS_STATUS_ALIGNED
                     else:
@@ -581,6 +609,52 @@ class SubtitleTableModel(QAbstractTableModel):
             )
             return True
         return False
+
+    def set_row_source_and_translation(
+        self,
+        row: int,
+        source_text: str,
+        translated_text: str,
+        *,
+        target_language: str = "",
+    ) -> bool:
+        """Atomically update both original and translated text (e.g. adopting relisten source + Chinese gloss)."""
+        if not (0 <= row < self.rowCount()):
+            return False
+        row_key = str(row + 1)
+        segment = self._data.get(row_key)
+        if segment is None:
+            return False
+        src = str(source_text or "").strip()
+        tr_text = str(translated_text or "").strip()
+        if not src or not tr_text:
+            return False
+        segment.pop("corrected_text", None)
+        segment.pop("translation_note", None)
+        self._row_errors.pop(row_key, None)
+        segment["original_subtitle"] = src
+        segment["translated_subtitle"] = tr_text
+        segment["translation_basis"] = "source"
+        segment["basis_text"] = src
+        segment["basis_text_hash"] = compute_basis_text_hash(src)
+        segment["basis_status"] = BASIS_STATUS_ALIGNED
+        segment["edit_origin"] = "user_edited"
+        segment["review_status"] = "frozen"
+        ws = getattr(self, "_workspace", None)
+        resolved_lang = str(target_language or "").strip() or (
+            ws.effective_target_language()
+            if ws is not None and hasattr(ws, "effective_target_language")
+            else cfg.target_language.value.value
+        )
+        segment["translation_language"] = resolved_lang
+        self._bump_row_revision(segment, kind="source", emit_signal=False)
+        self._bump_row_revision(segment, kind="translation", emit_signal=True)
+        self.dataChanged.emit(
+            self.index(row, 0),
+            self.index(row, 3),
+            [Qt.DisplayRole, Qt.EditRole, Qt.ToolTipRole, Qt.BackgroundRole, ROLE_ROW_SEMANTIC, ROLE_CELL_BADGE],
+        )
+        return True
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if role == Qt.DisplayRole:
@@ -639,7 +713,7 @@ class SubtitleTableModel(QAbstractTableModel):
                 )
                 if self._data[key].get("review_status") == "ignored":
                     self._data[key]["edit_origin"] = "user_requested"
-                elif self._data[key].get("edit_origin") != "user_requested":
+                elif self._data[key].get("edit_origin") not in ("user_requested", "user_edited"):
                     self._data[key]["edit_origin"] = "llm"
                 self._data[key]["review_status"] = "pending"
                 self._data[key].pop("translation_note", None)
@@ -673,10 +747,11 @@ class SubtitleTableModel(QAbstractTableModel):
             )
 
     def update_all(self, data: dict):
-        """更新所有数据"""
+        """更新所有数据（以模型重置关闭任何未关闭的单元格编辑器，防止跨项目提交）"""
+        self.beginResetModel()
         self._data = data
         self._row_errors.clear()
-        self.layoutChanged.emit()
+        self.endResetModel()
 
     def replace_review_rows(self, data: dict, row_errors: dict) -> None:
         self.beginResetModel()

@@ -1,10 +1,14 @@
+from dataclasses import replace
 import datetime
+import hashlib
+import os
 import re
 from pathlib import Path
 from typing import Optional
 
 from app.common.config import SubtitleLayoutEnum, cfg
 from app.config import MODEL_PATH, SUBTITLE_STYLE_PATH
+from app.core.utils.video_utils import is_audio_only_media
 from app.core.entities import (
     LANGUAGES,
     FullProcessTask,
@@ -53,31 +57,86 @@ class TaskFactory:
         return None
 
     @staticmethod
+    def _legacy_work_dir_matches_media(legacy_dir: Path, file_path: str, media_fp: str) -> bool:
+        """Return True only when an existing legacy `work-dir/<stem>` belongs to this exact media."""
+        if not legacy_dir.is_dir() or not media_fp:
+            return False
+        import json
+        from app.core.subtitle_processor.translation_state import (
+            compute_fast_media_fingerprint_v2,
+            compute_project_identity,
+        )
+
+        stem = Path(file_path).stem or "project"
+        expected_v2 = compute_fast_media_fingerprint_v2(file_path)
+        raw_candidate = legacy_dir / "subtitle" / f"{stem}.raw.srt"
+        expected_pid, _, _ = compute_project_identity(str(raw_candidate), file_path)
+        candidates = []
+        exact = legacy_dir / f"translation_state.{expected_pid}.json"
+        if exact.is_file():
+            candidates.append(exact)
+        for state_file in sorted(legacy_dir.glob("translation_state.*.json")):
+            if state_file not in candidates:
+                candidates.append(state_file)
+        for state_file in candidates:
+            try:
+                data = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            saved_fp = str(data.get("media_fingerprint") or "")
+            saved_v2 = str(data.get("fast_media_fingerprint_v2") or "")
+            if not saved_fp or saved_fp != media_fp:
+                continue
+            if saved_v2 and expected_v2 and saved_v2 != expected_v2:
+                continue
+            return True
+        return False
+
+    @staticmethod
+    def work_project_dir(file_path: str) -> Path:
+        """Build an isolated per-media work directory while reconnecting matching legacy projects."""
+        from app.core.subtitle_processor.translation_state import compute_media_fingerprint
+
+        path = Path(file_path)
+        stem = path.stem or "project"
+        norm_path = os.path.normcase(str(path.resolve() if path.exists() else path))
+        media_fp = compute_media_fingerprint(file_path)
+        seed = f"{norm_path}|{media_fp}" if media_fp else norm_path
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+        work_root = Path(cfg.work_dir.value)
+        isolated = work_root / f"{stem}-{digest}"
+        if isolated.exists():
+            return isolated
+        legacy = work_root / stem
+        if TaskFactory._legacy_work_dir_matches_media(legacy, file_path, media_fp):
+            return legacy
+        return isolated
+
+    @staticmethod
     def create_transcribe_task(
-        file_path: str, need_next_task: bool = False
+        file_path: str,
+        need_next_task: bool = False,
+        *,
+        downloaded_subtitle_path: Optional[str] = None,
     ) -> TranscribeTask:
         """创建转录任务"""
-
-        # 根据是否需要分段来决定是否需要词级时间戳
 
         # 获取文件名
         file_name = Path(file_path).stem
 
-        # 构建输出路径
-        if need_next_task:
-            need_word_time_stamp = (
-                cfg.need_split.value
-                and cfg.segmentation_backend.value != SEGMENTATION_BACKEND_DP_EXPERIMENTAL
-            )
-            output_path = str(
-                Path(cfg.work_dir.value)
-                / file_name
-                / "subtitle"
-                / f"{file_name}.raw.srt"
-            )
-        else:
-            need_word_time_stamp = False
-            output_path = str(Path(file_path).parent / f"{file_name}.srt")
+        # 构建输出路径：原始转录统一写入项目目录，避免覆写媒体旁已发布的同名 .srt
+        need_word_time_stamp = bool(
+            need_next_task
+            and cfg.need_split.value
+            and cfg.segmentation_backend.value != SEGMENTATION_BACKEND_DP_EXPERIMENTAL
+        )
+        output_path = str(
+            TaskFactory.work_project_dir(file_path)
+            / "subtitle"
+            / f"{file_name}.raw.srt"
+        )
 
         config = TranscribeConfig(
             transcribe_model=cfg.transcribe_model.value,
@@ -118,6 +177,7 @@ class TaskFactory:
             output_path=output_path,
             transcribe_config=config,
             need_next_task=need_next_task,
+            downloaded_subtitle_path=downloaded_subtitle_path,
         )
 
     @staticmethod
@@ -127,15 +187,35 @@ class TaskFactory:
         need_next_task: bool = False,
         *,
         soft_subtitle: Optional[bool] = None,
+        stage_for_review: Optional[bool] = None,
     ) -> SubtitleTask:
         """创建字幕任务"""
         source_path = Path(file_path)
         output_name = clean_subtitle_stem(file_path, video_path)
-        is_soft = cfg.soft_subtitle.value if soft_subtitle is None else bool(soft_subtitle)
+        audio_only = bool(video_path and is_audio_only_media(video_path))
+        is_soft = True if audio_only else (cfg.soft_subtitle.value if soft_subtitle is None else bool(soft_subtitle))
+        defer_publish = bool(
+            stage_for_review
+            if stage_for_review is not None
+            else (need_next_task and video_path and cfg.review_before_synthesis.value)
+        )
+        staged = bool(need_next_task and video_path and is_soft and defer_publish)
 
         if need_next_task and video_path:
             if is_soft:
-                output_path = str(Path(video_path).parent / f"{output_name}.srt")
+                if staged:
+                    video_dir = Path(video_path).resolve().parent
+                    if source_path.resolve().parent != video_dir:
+                        candidate = source_path.parent / f"{output_name}.srt"
+                        if candidate.name.casefold() == source_path.name.casefold():
+                            candidate = source_path.parent / f"{output_name}.review.srt"
+                        output_path = str(candidate)
+                    else:
+                        output_path = str(
+                            TaskFactory.work_project_dir(video_path) / "subtitle" / f"{output_name}.srt"
+                        )
+                else:
+                    output_path = str(Path(video_path).parent / f"{output_name}.srt")
             else:
                 output_path = str(source_path.parent / f"{output_name}.ass")
         elif video_path:
@@ -233,6 +313,7 @@ class TaskFactory:
             output_path=output_path,
             subtitle_config=config,
             need_next_task=need_next_task,
+            stage_for_review=staged,
         )
 
     @staticmethod
@@ -249,6 +330,8 @@ class TaskFactory:
             video_codec=cfg.video_codec.value,
             video_encoder=cfg.video_encoder.value,
         )
+        if video_path and is_audio_only_media(video_path) and not config.soft_subtitle:
+            config = replace(config, soft_subtitle=True)
         video = Path(video_path)
         output_path = None
         if config.should_render_video:
@@ -264,7 +347,7 @@ class TaskFactory:
             if language == TargetLanguageEnum.CHINESE_SIMPLIFIED.value:
                 language = "中文"
             output_path = str(video.with_name(f"{video.stem}{language or ''}字幕{config.video_extension}"))
-        elif config.soft_subtitle and need_next_task:
+        elif config.soft_subtitle and need_next_task and (not subtitle_path or not Path(subtitle_path).is_file()):
             sidecar = video.with_suffix(".srt")
             if sidecar.is_file():
                 subtitle_path = str(sidecar)

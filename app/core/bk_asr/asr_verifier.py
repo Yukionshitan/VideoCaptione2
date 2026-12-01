@@ -508,7 +508,7 @@ class AnomalyDetector:
 
                 # 2b. Hallucination detection (known silence phrases + Whisper segment decoder signals)
                 hal_reasons: List[str] = []
-                if phrase_catalog.matches(cue.text) or norm_text in phrase_catalog.isolated_phrases:
+                if phrase_catalog.matches(cue.text) or phrase_catalog.matches_isolated(cue.text):
                     hal_reasons.append("known_hallucination_phrase")
                 seg_indices = {w.raw_seg_index for w in mapped_words}
                 for si in seg_indices:

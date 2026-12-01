@@ -98,15 +98,20 @@ def resolve_agent_cli_executable(exe_name: str) -> Optional[str]:
     )
 
 
+_DEFAULT_RESOLVE_AGENT_CLI = resolve_agent_cli_executable
+
+
 def detect_available_agent_clis() -> Dict[str, Optional[str]]:
     return _cli.detect_available_agent_clis(resolve_fn=resolve_agent_cli_executable)
 
 
 def probe_agent_cli(backend: str, *, custom_template: str = "") -> Tuple[bool, str]:
+    custom_resolver = None if resolve_agent_cli_executable is _DEFAULT_RESOLVE_AGENT_CLI else resolve_agent_cli_executable
     return _cli.probe_agent_cli(
         backend,
         custom_template=custom_template,
-        resolve_fn=resolve_agent_cli_executable,
+        resolve_fn=custom_resolver,
+        candidate_paths_fn=_candidate_cli_paths,
         run_process_fn=run_process,
     )
 
@@ -158,11 +163,16 @@ def run_agent_cli_chunked(
     timeout: int = 600,
     chunk_size: int = AGENT_CLI_CHUNK_SIZE,
     progress: Optional[Callable[[int, str], None]] = None,
+    prepare_audio: Optional[Callable[[Sequence[AgentPackItem]], None]] = None,
 ) -> AgentDecisionBundle:
     """Run CLI agent directly for small packs or split large packs into bounded chunks."""
     items = list(pack_info.items or ())
     effective_chunk = max(1, int(chunk_size or AGENT_CLI_CHUNK_SIZE))
     if len(items) <= effective_chunk:
+        if prepare_audio is not None:
+            if progress:
+                progress(55, f"正在准备本批 {len(items)} 项原声片段…")
+            prepare_audio(items)
         return run_agent_cli(
             backend,
             pack_info,
@@ -198,13 +208,14 @@ def run_agent_cli_chunked(
                 base_pct,
                 f"[第 {idx}/{total_chunks} 批] 正在准备 {len(chunk_items)} 条核查素材…",
             )
-        subpack = build_chunk_subpack(pack_info, chunk_items, idx, total_chunks)
-
         def _chunk_progress(_pct: int, msg: str, *, _idx=idx, _base=base_pct):
             if progress:
                 progress(_base, f"[第 {_idx}/{total_chunks} 批] {msg}")
 
         try:
+            if prepare_audio is not None:
+                prepare_audio(chunk_items)
+            subpack = build_chunk_subpack(pack_info, chunk_items, idx, total_chunks)
             bundle = run_agent_cli(
                 backend,
                 subpack,
@@ -254,6 +265,7 @@ def export_agent_review_pack(
     media_path: Optional[str] = None,
     pack_dir: Optional[Path] = None,
     selected_rows: Sequence[int] = (),
+    selected_item_ids: Optional[Sequence[str]] = None,
     multipass_cache: Optional[Dict[Tuple[int, int, str], MultiPassRowResult]] = None,
     project_generation: int = 0,
     session_id: str = "",
@@ -272,6 +284,7 @@ def export_agent_review_pack(
         media_path=media_path,
         pack_dir=pack_dir,
         selected_rows=selected_rows,
+        selected_item_ids=selected_item_ids,
         multipass_cache=multipass_cache,
         project_generation=project_generation,
         session_id=session_id,

@@ -25,6 +25,7 @@ from app.components.audition_controller import AuditionController
 from app.core.bk_asr.asr_data import ASRData
 from app.core.bk_asr.gap_review import replace_gap_scan_records
 from app.core.subtitle_media import MEDIA_SUFFIXES
+from app.core.subtitle_processor.review_assistant import is_chinese_target_language
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory
 
@@ -34,6 +35,8 @@ class RetranscribeDialogOutcome:
     applied_rows: List[int] = field(default_factory=list)
     should_retranslate: bool = False
     stale_rejected: bool = False
+    rows_to_retranslate: List[int] = field(default_factory=list)
+    reused_translation_rows: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -147,6 +150,14 @@ class ReviewDialogCoordinator:
 
         config = TaskFactory.create_transcribe_task(media).transcribe_config
         sub_cfg = TaskFactory.create_subtitle_task(file_path=source_path or "subtitle.srt").subtitle_config
+        cached_results = self.workspace.project_service.load_relisten_cache(media_path=media)
+
+        def _persist_relisten(raw_results: list, mode: str) -> None:
+            self.workspace.project_service.save_relisten_results(
+                raw_results, mode=mode, media_path=media
+            )
+
+        target_lang = self.workspace.effective_target_language() or "简体中文"
         dialog = RowRetranscribeDialog(
             media,
             rows_payload,
@@ -157,6 +168,9 @@ class ReviewDialogCoordinator:
             custom_prompt=self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
             multipass_mode=multipass_mode,
             auto_chinese_gloss=auto_chinese_gloss,
+            target_language=target_lang,
+            cached_results=cached_results,
+            on_results_ready=_persist_relisten,
         )
         replacements: List[dict] = []
         should_retranslate = False
@@ -178,8 +192,21 @@ class ReviewDialogCoordinator:
             )
             return RetranscribeDialogOutcome(stale_rejected=True)
 
+        can_reuse_gloss = should_retranslate and is_chinese_target_language(target_lang)
+        reused_pairs = set()
+        sanitized_replacements: List[dict] = []
+        for item in replacements:
+            entry = dict(item)
+            if not can_reuse_gloss:
+                entry.pop("translated_text", None)
+                entry.pop("translation_language", None)
+            elif (entry.get("translated_text") or "").strip():
+                entry["translation_language"] = target_lang
+                reused_pairs.add((str(entry.get("text") or "").strip(), str(entry["translated_text"]).strip()))
+            sanitized_replacements.append(entry)
+
         applied_rows = self.workspace.edit_service.apply_retranscribed_rows(
-            replacements, write_guards=write_guards
+            sanitized_replacements, write_guards=write_guards
         )
         if not applied_rows:
             InfoBar.warning(
@@ -189,6 +216,20 @@ class ReviewDialogCoordinator:
                 parent=self.parent,
             )
             return RetranscribeDialogOutcome(stale_rejected=True)
+
+        reused_rows: List[int] = []
+        if reused_pairs:
+            for r in applied_rows:
+                seg = model._data.get(str(r + 1)) or {}
+                pair = (
+                    str(seg.get("original_subtitle") or "").strip(),
+                    str(seg.get("translated_subtitle") or "").strip(),
+                )
+                if pair in reused_pairs and seg.get("review_status") == "frozen":
+                    reused_rows.append(r)
+        reused_set = set(reused_rows)
+        rows_to_retranslate = [r for r in applied_rows if r not in reused_set] if should_retranslate else []
+
         if not should_retranslate:
             InfoBar.success(
                 self.parent.tr("已更新重听原文"),
@@ -197,9 +238,29 @@ class ReviewDialogCoordinator:
                 position=InfoBarPosition.BOTTOM,
                 parent=self.parent,
             )
+        elif reused_rows and not rows_to_retranslate:
+            InfoBar.success(
+                self.parent.tr("已直接复用中文参考译文"),
+                self.parent.tr(f"已写入 {len(reused_rows)} 行原文和中文译文（已省去重复调用翻译 API）"),
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+                parent=self.parent,
+            )
+        elif reused_rows and rows_to_retranslate:
+            InfoBar.info(
+                self.parent.tr("部分复用中文参考译文"),
+                self.parent.tr(
+                    f"已直接复用 {len(reused_rows)} 行参考译文，仅对其余 {len(rows_to_retranslate)} 行调用翻译 API"
+                ),
+                duration=3000,
+                position=InfoBarPosition.BOTTOM,
+                parent=self.parent,
+            )
         return RetranscribeDialogOutcome(
             applied_rows=applied_rows,
-            should_retranslate=should_retranslate,
+            should_retranslate=bool(rows_to_retranslate),
+            rows_to_retranslate=rows_to_retranslate,
+            reused_translation_rows=reused_rows,
         )
 
     def open_gap_review_dialog(self) -> GapDialogOutcome:

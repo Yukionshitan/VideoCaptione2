@@ -4,7 +4,9 @@ from functools import wraps
 from PyQt5.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
 
 from app.core.utils.cancellation import CancellationToken, TaskCancelled, cancellation_scope
+from app.core.utils.logger import setup_logger
 
+logger = setup_logger("cancellable_thread")
 _running_threads = set()
 
 
@@ -27,6 +29,16 @@ def cancellable_run(method):
                 return method(self)
         except TaskCancelled:
             self.cancelled.emit()
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            logger.exception("工作线程捕获未处理异常: %s", exc)
+            error_signal = getattr(self, "error", None)
+            if error_signal is not None:
+                try:
+                    error_signal.emit(str(exc) or type(exc).__name__)
+                except Exception:
+                    pass
     return run
 
 

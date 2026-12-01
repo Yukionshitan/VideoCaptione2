@@ -30,6 +30,7 @@ from qfluentwidgets import (
     LineEdit,
     PrimaryPushButton,
     ProgressBar,
+    PushButton,
     RoundMenu,
     SingleDirectionScrollArea,
     TitleLabel,
@@ -61,6 +62,7 @@ from app.config import APPDATA_PATH, ASSETS_PATH, VERSION
 from app.core.entities import (
     LLMServiceEnum,
     SupportedAudioFormats,
+    SupportedSubtitleFormats,
     SupportedVideoFormats,
     TranscribeModelEnum,
     TranslatorServiceEnum,
@@ -71,7 +73,72 @@ from app.view.log_window import LogWindow
 
 LOGO_PATH = ASSETS_PATH / "logo.png"
 RECENT_TASKS_PATH = APPDATA_PATH / "recent_tasks.json"
+LAST_SESSION_PATH = APPDATA_PATH / "last_session.json"
 MAX_RECENT_TASKS = 5
+
+
+def _load_last_session(path: Path | None = None) -> dict | None:
+    store_path = path or LAST_SESSION_PATH
+    try:
+        if not store_path.is_file():
+            return None
+        data = json.loads(store_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        subtitle_path = str(data.get("subtitle_path") or "").strip()
+        if not subtitle_path or not os.path.isfile(subtitle_path):
+            return None
+        video_path = str(data.get("video_path") or "").strip()
+        if video_path and not os.path.isfile(video_path):
+            video_path = ""
+        return {
+            "subtitle_path": subtitle_path,
+            "video_path": video_path,
+            "work_output_path": str(data.get("work_output_path") or "").strip(),
+            "publish_output_path": str(data.get("publish_output_path") or "").strip(),
+            "target_language": str(data.get("target_language") or "").strip(),
+            "name": str(data.get("name") or Path(subtitle_path).name),
+            "timestamp": str(data.get("timestamp") or ""),
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def _save_last_session(
+    subtitle_path: str,
+    video_path: str = "",
+    *,
+    target_language: str = "",
+    work_output_path: str = "",
+    publish_output_path: str = "",
+    path: Path | None = None,
+) -> None:
+    target = str(subtitle_path or "").strip()
+    if not target:
+        return
+    store_path = path or LAST_SESSION_PATH
+    try:
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "subtitle_path": target,
+            "video_path": str(video_path or "").strip(),
+            "work_output_path": str(work_output_path or "").strip(),
+            "publish_output_path": str(publish_output_path or "").strip(),
+            "target_language": str(target_language or "").strip(),
+            "name": Path(target).name,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        store_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _clear_last_session(path: Path | None = None) -> None:
+    store_path = path or LAST_SESSION_PATH
+    try:
+        store_path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _load_recent_tasks(path: Path | None = None) -> list[dict]:
@@ -234,9 +301,13 @@ class RecentTaskRow(QFrame):
         layout.setContentsMargins(10, 4, 8, 4)
         layout.setSpacing(10)
 
+        kind = entry.get("kind")
         icon_kind = (
             FluentIcon.LINK if self._is_url
-            else (FluentIcon.MUSIC if entry.get("kind") == "audio" else FluentIcon.VIDEO)
+            else (
+                FluentIcon.DOCUMENT if kind == "subtitle"
+                else (FluentIcon.MUSIC if kind == "audio" else FluentIcon.VIDEO)
+            )
         )
         self.icon_widget = IconWidget(icon_kind, self)
         self.icon_widget.setFixedSize(16, 16)
@@ -304,12 +375,17 @@ class TaskCreationInterface(QWidget):
     """任务创建首页：卡片式大拖拽区 + 场景预设快速切换条 + 最近打开记录。"""
 
     finished = pyqtSignal(str)
+    subtitle_file_selected = pyqtSignal(str)
+    resume_session_requested = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.task = None
         self.log_window = None
         self._recent_entries: list[dict] = []
+        self._last_session: dict | None = None
+        self._downloaded_subtitles: dict[str, str] = {}
+        self._download_threads: set = set()
 
         self.setObjectName("TaskCreationInterface")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -320,6 +396,7 @@ class TaskCreationInterface(QWidget):
         self.setup_signals()
         self._refresh_preset_bar()
         self._reload_recent_tasks()
+        self.refresh_last_session()
         apply_page_font(self)
 
     def setup_ui(self):
@@ -340,6 +417,7 @@ class TaskCreationInterface(QWidget):
         self.center_layout.setContentsMargins(0, 4, 0, 0)
         self.center_layout.setSpacing(12)
 
+        self._setup_resume_card()
         self._setup_dropzone_card()
         self._setup_preset_quick_bar()
         self._setup_recent_section()
@@ -351,6 +429,79 @@ class TaskCreationInterface(QWidget):
         self.main_layout.addLayout(center_row)
         self.main_layout.addStretch(2)
         self.setup_info_label()
+
+    def _setup_resume_card(self):
+        """Compact banner to resume the last reviewed subtitle project in one click."""
+        self.resume_card = SurfaceCard(self.center_container, subtle=True, radius=RADIUS_MD)
+        self.resume_card.setFixedHeight(50)
+        layout = QHBoxLayout(self.resume_card)
+        layout.setContentsMargins(14, 6, 10, 6)
+        layout.setSpacing(10)
+
+        self.resume_icon = IconWidget(FluentIcon.HISTORY, self.resume_card)
+        self.resume_icon.setFixedSize(16, 16)
+        layout.addWidget(self.resume_icon)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        self.resume_title_label = BodyLabel(self.tr("继续上次审校"), self.resume_card)
+        setFont(self.resume_title_label, 12, QFont.DemiBold)
+        self.resume_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.resume_subtitle_label = CaptionLabel("", self.resume_card)
+        self.resume_subtitle_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        text_col.addWidget(self.resume_title_label)
+        text_col.addWidget(self.resume_subtitle_label)
+        layout.addLayout(text_col, 1)
+
+        self.resume_button = PushButton(FluentIcon.PLAY, self.tr("继续审校"), self.resume_card)
+        self.resume_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.resume_button, 12)
+        self.resume_button.clicked.connect(self._on_resume_session_clicked)
+        layout.addWidget(self.resume_button)
+
+        self.dismiss_resume_button = TransparentToolButton(FluentIcon.CLOSE, self.resume_card)
+        self.dismiss_resume_button.setFixedSize(26, 26)
+        self.dismiss_resume_button.setIconSize(QSize(10, 10))
+        self.dismiss_resume_button.setToolTip(self.tr("不再提示此会话"))
+        self.dismiss_resume_button.clicked.connect(self._on_dismiss_resume_clicked)
+        layout.addWidget(self.dismiss_resume_button)
+
+        self.resume_card.hide()
+        self.center_layout.addWidget(self.resume_card)
+
+    def refresh_last_session(self):
+        session = _load_last_session()
+        self._last_session = session
+        if not session:
+            self.resume_card.hide()
+            return
+        name = session.get("name") or Path(session["subtitle_path"]).name
+        self.resume_title_label.setText(self.tr("继续上次审校：") + name)
+        self.resume_title_label.setToolTip(session["subtitle_path"])
+        parent_dir = str(Path(session["subtitle_path"]).parent)
+        self.resume_subtitle_label.setText(parent_dir)
+        self.resume_subtitle_label.setToolTip(session["subtitle_path"])
+        self.resume_card.show()
+
+    def _on_resume_session_clicked(self):
+        if not self._last_session:
+            self.resume_card.hide()
+            return
+        sub_path = self._last_session.get("subtitle_path", "")
+        vid_path = self._last_session.get("video_path", "")
+        if not sub_path or not os.path.isfile(sub_path):
+            _clear_last_session()
+            self._last_session = None
+            self.resume_card.hide()
+            InfoBar.warning(self.tr("文件不存在"), self.tr("上次审校的字幕文件已被移动或删除"), duration=3000, parent=self)
+            return
+        self.resume_session_requested.emit(sub_path, vid_path)
+
+    def _on_dismiss_resume_clicked(self):
+        _clear_last_session()
+        self._last_session = None
+        self.resume_card.hide()
 
     def _setup_dropzone_card(self):
         self.drop_card = DropZoneCard(self.center_container)
@@ -560,6 +711,7 @@ class TaskCreationInterface(QWidget):
         self.formats_caption.setStyleSheet(f"color: {muted};")
         self.preset_bar_caption.setStyleSheet(f"color: {muted}; font-size: 11px;")
         self.recent_title.setStyleSheet(f"color: {muted};")
+        self.resume_subtitle_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
         self.info_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
 
     def setup_signals(self):
@@ -722,7 +874,8 @@ class TaskCreationInterface(QWidget):
         else:
             ext = Path(target).suffix.lstrip(".").lower()
             audio_exts = {fmt.value for fmt in SupportedAudioFormats}
-            kind = "audio" if ext in audio_exts else "video"
+            sub_exts = {fmt.value for fmt in SupportedSubtitleFormats}
+            kind = "subtitle" if ext in sub_exts else ("audio" if ext in audio_exts else "video")
             name = Path(target).name
         entry = {
             "path": target,
@@ -791,6 +944,23 @@ class TaskCreationInterface(QWidget):
                 position=InfoBarPosition.BOTTOM_RIGHT,
             )
 
+    @staticmethod
+    def _classify_local_file(file_path: str) -> str:
+        ext = os.path.splitext(file_path)[1][1:].lower()
+        if ext in {fmt.value for fmt in SupportedSubtitleFormats}:
+            return "subtitle"
+        if ext in {fmt.value for fmt in SupportedAudioFormats}:
+            return "audio"
+        if ext in {fmt.value for fmt in SupportedVideoFormats}:
+            return "video"
+        return "unsupported"
+
+    def consume_downloaded_subtitle(self, file_path: str) -> str | None:
+        if not file_path:
+            return None
+        key = os.path.normcase(os.path.abspath(file_path))
+        return self._downloaded_subtitles.pop(key, None)
+
     def _browse_media_file(self):
         desktop_path = QStandardPaths.writableLocation(
             QStandardPaths.DesktopLocation
@@ -798,13 +968,15 @@ class TaskCreationInterface(QWidget):
         file_dialog = QFileDialog()
         video_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedVideoFormats)
         audio_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedAudioFormats)
+        subtitle_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedSubtitleFormats)
         filter_str = (
-            f"{self.tr('媒体文件')} ({video_formats} {audio_formats});;"
+            f"{self.tr('媒体与字幕文件')} ({video_formats} {audio_formats} {subtitle_formats});;"
             f"{self.tr('视频文件')} ({video_formats});;"
-            f"{self.tr('音频文件')} ({audio_formats})"
+            f"{self.tr('音频文件')} ({audio_formats});;"
+            f"{self.tr('字幕文件')} ({subtitle_formats})"
         )
         file_path, _ = file_dialog.getOpenFileName(
-            self, self.tr("选择媒体文件"), desktop_path, filter_str
+            self, self.tr("选择媒体或字幕文件"), desktop_path, filter_str
         )
         if file_path:
             self.search_input.setText(file_path)
@@ -841,21 +1013,19 @@ class TaskCreationInterface(QWidget):
             if not os.path.isfile(file_path):
                 continue
 
-            file_ext = os.path.splitext(file_path)[1][1:].lower()
-            supported_formats = {fmt.value for fmt in SupportedVideoFormats} | {
-                fmt.value for fmt in SupportedAudioFormats
-            }
-            if file_ext in supported_formats:
+            kind = self._classify_local_file(file_path)
+            if kind in ("video", "audio", "subtitle"):
                 self.search_input.setText(file_path)
                 self.status_label.setText(self.tr("导入成功"))
                 InfoBar.success(
                     self.tr("导入成功"),
-                    self.tr("导入媒体文件成功"),
+                    self.tr("导入字幕文件成功") if kind == "subtitle" else self.tr("导入媒体文件成功"),
                     duration=1500,
                     parent=self,
                 )
                 break
             else:
+                file_ext = os.path.splitext(file_path)[1][1:].lower()
                 InfoBar.error(
                     self.tr("格式错误") + file_ext,
                     self.tr("不支持该文件格式"),
@@ -864,7 +1034,7 @@ class TaskCreationInterface(QWidget):
                 )
 
     def create_task(self):
-        search_input = self.search_input.text()
+        search_input = self.search_input.text().strip()
         if os.path.isfile(search_input):
             self._process_file(search_input)
         elif self._is_valid_url(search_input):
@@ -885,6 +1055,19 @@ class TaskCreationInterface(QWidget):
             return False
 
     def _process_file(self, file_path):
+        kind = self._classify_local_file(file_path)
+        if kind == "subtitle":
+            self.record_recent_task(file_path)
+            self.subtitle_file_selected.emit(file_path)
+            return
+        if kind == "unsupported":
+            InfoBar.error(
+                self.tr("格式错误"),
+                self.tr("不支持该文件格式，请选择音视频或字幕文件"),
+                duration=3000,
+                parent=self,
+            )
+            return
         self.record_recent_task(file_path)
         self.finished.emit(file_path)
 
@@ -899,19 +1082,26 @@ class TaskCreationInterface(QWidget):
                 parent=self,
             )
 
-        self.video_download_thread = VideoDownloadThread(url, cfg.work_dir.value)
-        self.video_download_thread.finished.connect(self.on_video_download_finished)
-        self.video_download_thread.progress.connect(self.on_create_task_progress)
-        self.video_download_thread.error.connect(self.on_create_task_error)
-        self.video_download_thread.start()
+        thread = VideoDownloadThread(url, cfg.work_dir.value)
+        self.video_download_thread = thread
+        self._download_threads.add(thread)
+        thread.download_finished.connect(self.on_video_download_finished)
+        thread.progress.connect(self.on_create_task_progress)
+        thread.error.connect(self.on_create_task_error)
+        thread.finished.connect(lambda _v=None, t=thread: self._download_threads.discard(t))
+        thread.error.connect(lambda _e=None, t=thread: self._download_threads.discard(t))
+        thread.start()
 
         InfoBar.info(
             self.tr("开始下载"), self.tr("开始下载视频..."), duration=3000, parent=self
         )
 
-    def on_video_download_finished(self, video_file_path):
-        """视频下载完成的回调函数"""
+    def on_video_download_finished(self, video_file_path, subtitle_file_path: str = ""):
+        """视频下载完成的回调函数（视频与字幕由同一信号原子配对，避免多下载并发串字幕）"""
         if video_file_path:
+            if subtitle_file_path and os.path.isfile(subtitle_file_path):
+                key = os.path.normcase(os.path.abspath(video_file_path))
+                self._downloaded_subtitles[key] = str(subtitle_file_path)
             self.record_recent_task(video_file_path)
             self.finished.emit(video_file_path)
             InfoBar.success(
@@ -944,7 +1134,28 @@ class TaskCreationInterface(QWidget):
             self.search_input.setText(self.task.file_path)
 
     def process(self):
-        search_input = self.search_input.text()
+        search_input = self.search_input.text().strip()
+        if os.path.isfile(search_input):
+            kind = self._classify_local_file(search_input)
+            if kind == "subtitle":
+                self._process_file(search_input)
+                return
+            if kind == "unsupported":
+                InfoBar.error(
+                    self.tr("格式错误"),
+                    self.tr("不支持该文件格式，请选择音视频或字幕文件"),
+                    duration=3000,
+                    parent=self,
+                )
+                return
+        elif not self._is_valid_url(search_input):
+            InfoBar.error(
+                self.tr("错误"),
+                self.tr("请输入音视频、字幕文件路径或URL"),
+                duration=3000,
+                parent=self,
+            )
+            return
 
         need_language_settings = cfg.transcribe_model.value in [
             TranscribeModelEnum.WHISPER_CPP,
@@ -958,13 +1169,6 @@ class TaskCreationInterface(QWidget):
             self._process_file(search_input)
         elif self._is_valid_url(search_input):
             self._process_url(search_input)
-        else:
-            InfoBar.error(
-                self.tr("错误"),
-                self.tr("请输入音视频文件路径或URL"),
-                duration=3000,
-                parent=self,
-            )
 
     def show_language_settings(self):
         """显示语言设置对话框"""

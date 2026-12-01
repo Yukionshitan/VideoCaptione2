@@ -1,5 +1,7 @@
 import unittest
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import ASRDataSeg
 from app.core.bk_asr.japanese_segment_refiner import JapaneseSegmentRefiner
 

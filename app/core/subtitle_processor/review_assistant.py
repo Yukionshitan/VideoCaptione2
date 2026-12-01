@@ -16,13 +16,15 @@ import hashlib
 import json
 import re
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from openai import OpenAI
 
+from app.config import CACHE_PATH
 from app.core.bk_asr.asr_data import normalize_basis_text
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
 from app.core.bk_asr.asr_verifier import ASRVerifierReport, compute_kana_similarity
+from app.core.bk_asr.hallucination_phrases import looks_looping
 from app.core.bk_asr.gap_verifier import (
     TIER_AGREED,
     TIER_DISPUTED,
@@ -30,13 +32,16 @@ from app.core.bk_asr.gap_verifier import (
     infer_tier,
 )
 from app.core.entities import SubtitleConfig, TranslatorServiceEnum
+from app.core.storage.cache_manager import CacheManager
 from app.core.subtitle_processor.errors import stage_display_name
 from app.core.subtitle_processor.rate_limit import (
     LLMRequestRunner,
     RateLimitRegistry,
     close_llm_client,
+    extract_cached_prompt_tokens,
     normalize_llm_credentials,
 )
+from app.core.subtitle_processor.segment_cache import normalize_provider_id
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.json_repair import loads as repair_json_loads
 from app.core.utils.logger import setup_logger
@@ -598,7 +603,7 @@ def build_review_queue(
         n_chars = effective_char_count(orig)
         sid = str(seg.get("segment_id") or "")
 
-        if WHISPER_OUTRO_RE.search(orig) or _INLINE_REPEAT_RE.search(orig):
+        if WHISPER_OUTRO_RE.search(orig) or _INLINE_REPEAT_RE.search(orig) or looks_looping(orig):
             iid = f"heur-halluc:{sid or key}"
             items.append(
                 ReviewQueueItem(
@@ -618,16 +623,19 @@ def build_review_queue(
                     meta_badges=["疑似幻觉"],
                 )
             )
-        elif 0 < dur_ms <= SHORT_CUE_MAX_MS and n_chars >= SHORT_CUE_MIN_CHARS:
+        elif 0 < dur_ms < 300 or (0 < dur_ms <= SHORT_CUE_MAX_MS and n_chars >= SHORT_CUE_MIN_CHARS):
             iid = f"heur-dense:{sid or key}"
+            flash = dur_ms < 300
             items.append(
                 ReviewQueueItem(
                     item_id=iid,
                     source="heuristic",
-                    category=CATEGORY_RECOGNITION,
-                    priority=PRIORITY_HIGH,
-                    title=f"第 {row_idx + 1} 行 · 时长极短字数过多 ({dur_s:.1f}s/{n_chars}字)",
-                    plain_reason=f"仅 {dur_s:.1f} 秒却出现 {n_chars} 个字，极可能是幻觉或时间挤压。点试听一听便知，不对可直接「多路重听」或删行。",
+                    category=CATEGORY_ALIGNMENT if flash else CATEGORY_RECOGNITION,
+                    priority=PRIORITY_HIGH if n_chars >= SHORT_CUE_MIN_CHARS else PRIORITY_MEDIUM,
+                    title=(f"第 {row_idx + 1} 行 · 字幕仅显示 {dur_ms} 毫秒" if flash else
+                           f"第 {row_idx + 1} 行 · 时长极短字数过多 ({dur_s:.1f}s/{n_chars}字)"),
+                    plain_reason=("请预览字幕是否一闪而过，并结合相邻对白核对起止时间。" if flash else
+                                  f"仅 {dur_s:.1f} 秒却出现 {n_chars} 个字，请试听核对文字和时间轴。"),
                     start_ms=start_ms,
                     end_ms=end_ms,
                     row_index=row_idx,
@@ -638,16 +646,17 @@ def build_review_queue(
                     meta_badges=["音文反差"],
                 )
             )
-        elif dur_ms >= LONG_CUE_MIN_MS and 0 < n_chars <= LONG_CUE_MAX_CHARS:
+        elif dur_ms >= 10_000 or (dur_ms >= LONG_CUE_MIN_MS and 0 < n_chars <= LONG_CUE_MAX_CHARS):
             iid = f"heur-sparse:{sid or key}"
+            sparse = 0 < n_chars <= LONG_CUE_MAX_CHARS
             items.append(
                 ReviewQueueItem(
                     item_id=iid,
                     source="heuristic",
                     category=CATEGORY_ALIGNMENT,
-                    priority=PRIORITY_HIGH,
-                    title=f"第 {row_idx + 1} 行 · 时长偏长字数极少 ({dur_s:.1f}s/{n_chars}字)",
-                    plain_reason=f"持续 {dur_s:.1f} 秒却只有 {n_chars} 个字，可能漏听了一大截或时间轴拖尾。点试听确认后可点「不是这个意思 · 多路重听」。",
+                    priority=PRIORITY_HIGH if sparse else PRIORITY_MEDIUM,
+                    title=f"第 {row_idx + 1} 行 · 单条字幕持续 {dur_s:.1f} 秒（{n_chars} 字）",
+                    plain_reason="请试听对白何时结束，核对是否需要缩短显示时间或拆句。",
                     start_ms=start_ms,
                     end_ms=end_ms,
                     row_index=row_idx,
@@ -690,6 +699,45 @@ class CandidateComparisonResult:
     used_llm: bool = False
     kana_similarity: Optional[float] = None
     warning: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "meaning_a": str(self.meaning_a or ""),
+            "meaning_b": str(self.meaning_b or ""),
+            "difference_summary": str(self.difference_summary or ""),
+            "recommendation": str(self.recommendation or "uncertain"),
+            "reason": str(self.reason or ""),
+            "confidence": str(self.confidence or "medium"),
+            "used_llm": bool(self.used_llm),
+            "kana_similarity": self.kana_similarity,
+            "warning": str(self.warning or ""),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "CandidateComparisonResult":
+        rec = str(data.get("recommendation") or "uncertain").strip()
+        if rec not in ("A", "B", "same", "uncertain"):
+            rec = "uncertain"
+        conf = str(data.get("confidence") or "medium").strip().lower()
+        if conf not in ("high", "medium", "low"):
+            conf = "medium"
+        sim = data.get("kana_similarity")
+        if sim is not None:
+            try:
+                sim = float(sim)
+            except (TypeError, ValueError):
+                sim = None
+        return cls(
+            meaning_a=str(data.get("meaning_a") or "").strip(),
+            meaning_b=str(data.get("meaning_b") or "").strip(),
+            difference_summary=str(data.get("difference_summary") or "").strip(),
+            recommendation=rec,
+            reason=str(data.get("reason") or "").strip(),
+            confidence=conf,
+            used_llm=bool(data.get("used_llm", True)),
+            kana_similarity=sim,
+            warning=str(data.get("warning") or "").strip(),
+        )
 
     def format_display(self, label_a: str = "候选 A", label_b: str = "候选 B") -> str:
         lines: List[str] = []
@@ -780,6 +828,24 @@ def _local_kana_fallback(
     )
 
 
+COMPARE_CACHE_VERSION = "compare-zh-v1"
+
+
+def _is_unconfigured_or_public_aux_llm(subtitle_config: Optional[SubtitleConfig]) -> bool:
+    if subtitle_config is None:
+        return True
+    service = subtitle_config.translator_service or TranslatorServiceEnum.OPENAI
+    base_url_raw = str(subtitle_config.base_url or "").strip()
+    api_key_raw = str(subtitle_config.api_key or "").strip()
+    is_public_endpoint = (
+        "ddg.bkfeng.top" in base_url_raw.lower()
+        or api_key_raw == "please-do-not-use-for-personal-purposes"
+    )
+    return service != TranslatorServiceEnum.OPENAI and (
+        not (base_url_raw and subtitle_config.llm_model) or is_public_endpoint
+    )
+
+
 def compare_candidates_in_chinese(
     *,
     label_a: str,
@@ -794,6 +860,8 @@ def compare_candidates_in_chinese(
     client: Any = None,
     timeout: float = 25.0,
     stop_event: Optional[threading.Event] = None,
+    use_cache: Optional[bool] = None,
+    cache_manager: Any = None,
 ) -> CandidateComparisonResult:
     """Compare one or two source-language candidates in plain Chinese using surrounding dialogue."""
     a = (text_a or "").strip()
@@ -823,11 +891,12 @@ def compare_candidates_in_chinese(
 
     own_client = False
     model = "gpt-4o-mini"
+    base_url = ""
+    api_key = ""
     if client is None:
-        service = subtitle_config.translator_service or TranslatorServiceEnum.OPENAI
-        if service != TranslatorServiceEnum.OPENAI and not (subtitle_config.base_url and subtitle_config.llm_model):
+        if _is_unconfigured_or_public_aux_llm(subtitle_config):
             return _local_kana_fallback(
-                a, b, warning="当前翻译服务不是大模型接口，请在设置中配置 LLM 后使用中文语境对比。"
+                a, b, warning="当前翻译服务不是大模型接口，请在设置中配置个人 LLM 后使用中文语境对比。"
             )
         try:
             base_url, api_key = normalize_llm_credentials(
@@ -836,10 +905,10 @@ def compare_candidates_in_chinese(
         except ValueError as exc:
             return _local_kana_fallback(a, b, warning=f"LLM 配置未就绪（{exc}），已回退本地读音比对。")
         model = (subtitle_config.llm_model or "").strip() or "gpt-4o-mini"
-        client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
         own_client = True
     elif subtitle_config is not None:
         model = (subtitle_config.llm_model or "").strip() or model
+        base_url = str(subtitle_config.base_url or "")
 
     user_parts = [
         _format_context_lines(before_context, "前文语境"),
@@ -856,6 +925,41 @@ def compare_candidates_in_chinese(
         user_parts.append(f"\n作品背景与专名参考：\n{custom_prompt.strip()[:1200]}")
 
     user_prompt = "\n".join(user_parts)
+    if use_cache is not None:
+        should_cache = bool(use_cache)
+    elif not own_client and cache_manager is None:
+        should_cache = False
+    else:
+        should_cache = bool(getattr(subtitle_config, "use_cache", True))
+
+    cache_params = {
+        "op": "review_compare_zh",
+        "version": COMPARE_CACHE_VERSION,
+        "provider": normalize_provider_id(base_url),
+        "prompt_hash": hashlib.sha256(_COMPARE_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16],
+    }
+    resolved_cache = cache_manager
+    own_cache = False
+    if should_cache:
+        try:
+            if resolved_cache is None:
+                resolved_cache = CacheManager(CACHE_PATH)
+                own_cache = True
+            cached_raw = resolved_cache.get_llm_result(user_prompt, model, **cache_params)
+            if cached_raw:
+                cached_parsed = json.loads(cached_raw)
+                if isinstance(cached_parsed, dict):
+                    if own_cache and resolved_cache is not None:
+                        try:
+                            resolved_cache.db_manager.close()
+                        except Exception:
+                            pass
+                    return CandidateComparisonResult.from_dict(cached_parsed)
+        except Exception as exc:
+            logger.debug("读取中文对比缓存失败，改为实时请求：%s", exc)
+
+    if own_client:
+        client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
     try:
         check_cancelled()
 
@@ -877,6 +981,9 @@ def compare_candidates_in_chinese(
         else:
             resp = send()
         check_cancelled()
+        cached_pt = extract_cached_prompt_tokens(getattr(resp, "usage", None))
+        if cached_pt > 0:
+            logger.debug("中文语境对比命中服务端 Prompt Cache: cached_prompt_tokens=%d", cached_pt)
         raw_content = ""
         if getattr(resp, "choices", None):
             msg = getattr(resp.choices[0], "message", None)
@@ -891,7 +998,7 @@ def compare_candidates_in_chinese(
         conf = str(parsed.get("confidence") or "medium").strip().lower()
         if conf not in ("high", "medium", "low"):
             conf = "medium"
-        return CandidateComparisonResult(
+        result = CandidateComparisonResult(
             meaning_a=str(parsed.get("meaning_a") or "").strip(),
             meaning_b=str(parsed.get("meaning_b") or "").strip(),
             difference_summary=str(parsed.get("difference_summary") or "").strip(),
@@ -901,17 +1008,44 @@ def compare_candidates_in_chinese(
             used_llm=True,
             kana_similarity=compute_kana_similarity(a, b) if a and b else None,
         )
+        if should_cache and resolved_cache is not None and result.used_llm and not result.warning:
+            try:
+                resolved_cache.set_llm_result(
+                    user_prompt,
+                    json.dumps(result.to_dict(), ensure_ascii=False),
+                    model,
+                    **cache_params,
+                )
+            except Exception as exc:
+                logger.debug("写入中文对比缓存失败：%s", exc)
+        return result
     except Exception as exc:
         check_cancelled()
         logger.warning("中文语境对比调用失败：%s", exc)
         return _local_kana_fallback(a, b, warning=f"大模型请求失败（{str(exc)[:100]}），已回退本地比对。")
     finally:
-        if own_client:
+        if own_client and client is not None:
             close_llm_client(client, logger)
+        if own_cache and resolved_cache is not None:
+            try:
+                resolved_cache.db_manager.close()
+            except Exception:
+                pass
 
 
-_BATCH_GLOSS_SYSTEM_PROMPT = """你是一位专门协助不懂外语（如不懂日语）用户的字幕复听中文顾问。
-用户的输出**仅供只读参考**：用户已经怀疑原字幕有误并重听出了若干候选原文，请结合每条的前后中文语境，将每个候选原文简洁准确地译成中文，并标注它与前后剧情的契合度。
+_CHINESE_TARGET_LANGUAGES = frozenset({"简体中文", "繁体中文"})
+
+
+def is_chinese_target_language(target_language: Any) -> bool:
+    """Return True when the project's target translation language is Simplified or Traditional Chinese."""
+    if target_language is None:
+        return False
+    value = getattr(target_language, "value", target_language)
+    return str(value or "").strip() in _CHINESE_TARGET_LANGUAGES
+
+
+_BATCH_GLOSS_SYSTEM_PROMPT = """你是一位专门协助不懂外语（如不懂日语）用户的字幕复听中文译者与审校顾问。
+用户怀疑原字幕有误并重听出了若干候选原文，请结合每条的前后语境与作品背景，为每个候选原文提供**可直接作为中文字幕上屏的自然译文**，并标注它与前后剧情的契合度。
 
 严格要求：
 1. 只输出一个合法 JSON 对象，不要 markdown 代码块或多余文字。
@@ -923,7 +1057,7 @@ _BATCH_GLOSS_SYSTEM_PROMPT = """你是一位专门协助不懂外语（如不懂
          "glosses": [
            {
              "text": "原样抄录对应候选原文",
-             "chinese": "简明直白的中文意思",
+             "chinese": "自然、口语化、可直接上屏的中文字幕译文（不要加括号解释、出处说明或点评）",
              "fit": "good | possible | unlikely",
              "note": "不超过 18 字的契合度或幻觉提醒（如：契合前文漫画话题 / 疑似片尾套话）"
            }
@@ -931,7 +1065,8 @@ _BATCH_GLOSS_SYSTEM_PROMPT = """你是一位专门协助不懂外语（如不懂
        }
      ]
    }
-3. 严禁虚构不存在的 id；如果是明显套话、复读或与上下文毫无关联的胡言乱语，fit 标为 "unlikely"。"""
+3. "chinese" 字段必须干净自然、贴合上下文语气，可直接作为成片字幕使用；所有解释、提醒、语气说明只写在 "note" 字段里。
+4. 严禁虚构不存在的 id；如果是明显套话、复读或与上下文毫无关联的胡言乱语，fit 标为 "unlikely"。"""
 
 
 def gloss_candidates_batch_in_chinese(
@@ -939,9 +1074,12 @@ def gloss_candidates_batch_in_chinese(
     *,
     subtitle_config: Optional[SubtitleConfig] = None,
     custom_prompt: str = "",
+    target_language: Any = None,
     client: Any = None,
     timeout: float = 30.0,
     stop_event: Optional[threading.Event] = None,
+    chunk_size: int = 15,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, Dict[str, Dict[str, str]]]:
     """Batch-translate multi-pass ASR candidates into read-only Chinese glosses in one LLM call.
 
@@ -964,8 +1102,7 @@ def gloss_candidates_batch_in_chinese(
     base_url = ""
     api_key = ""
     if own_client:
-        service = subtitle_config.translator_service or TranslatorServiceEnum.OPENAI
-        if service != TranslatorServiceEnum.OPENAI and not (subtitle_config.base_url and subtitle_config.llm_model):
+        if _is_unconfigured_or_public_aux_llm(subtitle_config):
             return {}
         try:
             base_url, api_key = normalize_llm_credentials(subtitle_config.base_url, subtitle_config.api_key)
@@ -999,78 +1136,116 @@ def gloss_candidates_batch_in_chinese(
     if not payload_items:
         return {}
 
+    resolved_lang = target_language
+    if not resolved_lang and subtitle_config is not None:
+        resolved_lang = getattr(subtitle_config, "target_language", None)
+    resolved_lang_str = str(getattr(resolved_lang, "value", resolved_lang) or "").strip()
+    system_prompt = _BATCH_GLOSS_SYSTEM_PROMPT
+    if resolved_lang_str == "繁体中文":
+        system_prompt += '\n5. 所有 "chinese" 译文必须输出自然流畅的繁体中文。'
+
+    out: Dict[str, Dict[str, Dict[str, str]]] = {}
+    step = max(1, int(chunk_size or 15))
+    prompt_suffix = (
+        f"\n\n作品背景与专名参考：\n{custom_prompt.strip()[:1200]}"
+        if custom_prompt and custom_prompt.strip()
+        else ""
+    )
     try:
         check_cancelled()
-        user_content = json.dumps({"items": payload_items}, ensure_ascii=False)
-        if custom_prompt and custom_prompt.strip():
-            user_content += f"\n\n作品背景与专名参考：\n{custom_prompt.strip()[:1200]}"
         if own_client:
             client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout, max_retries=0)
-
-        def send():
-            return client.chat.completions.create(
-                model=model,
-                temperature=0.1,
-                messages=[
-                    {"role": "system", "content": _BATCH_GLOSS_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_content},
-                ],
-            )
-
-        if own_client:
             bucket = RateLimitRegistry.get_bucket(base_url, api_key, max_concurrency=subtitle_config.thread_num)
             runner = LLMRequestRunner(
                 bucket, stop_event or threading.Event(), logger, stage="review", cancel_message="中文参考已取消",
             )
-            resp = runner.invoke(send, metric_field="batch_gloss_requests", max_rate_limit_retries=1, max_transient_retries=1)
         else:
-            resp = send()
-        check_cancelled()
-        raw = ""
-        if getattr(resp, "choices", None):
-            msg = getattr(resp.choices[0], "message", None)
-            raw = (getattr(msg, "content", None) or "").strip()
-        parsed = repair_json_loads(raw) if raw else None
-        if not isinstance(parsed, dict):
-            return {}
-        out: Dict[str, Dict[str, Dict[str, str]]] = {}
-        for entry in parsed.get("items") or ():
-            if not isinstance(entry, dict):
-                continue
-            rid = str(entry.get("id") or "")
-            if not rid:
-                continue
-            gloss_map: Dict[str, Dict[str, str]] = {}
-            raw_glosses = entry.get("glosses")
-            if isinstance(raw_glosses, list):
-                for g in raw_glosses:
-                    if not isinstance(g, dict):
-                        continue
-                    txt = str(g.get("text") or "").strip()
-                    zh = str(g.get("chinese") or "").strip()
-                    fit = str(g.get("fit") or "possible").strip().lower()
-                    if fit not in ("good", "possible", "unlikely"):
-                        fit = "possible"
-                    note = str(g.get("note") or "").strip()
-                    if txt and zh:
-                        gloss_map[txt] = {"chinese": zh, "fit": fit, "note": note}
-            elif isinstance(raw_glosses, dict):
-                for txt, val in raw_glosses.items():
-                    if isinstance(val, dict):
-                        zh = str(val.get("chinese") or "").strip()
-                        fit = str(val.get("fit") or "possible").strip().lower()
-                        note = str(val.get("note") or "").strip()
-                    else:
-                        zh, fit, note = str(val or "").strip(), "possible", ""
-                    if txt and zh:
-                        gloss_map[str(txt).strip()] = {"chinese": zh, "fit": fit, "note": note}
-            if gloss_map:
-                out[rid] = gloss_map
+            runner = None
+
+        total_items = len(payload_items)
+        for offset in range(0, total_items, step):
+            check_cancelled()
+            chunk = payload_items[offset:offset + step]
+            user_content = json.dumps({"items": chunk}, ensure_ascii=False) + prompt_suffix
+
+            def send(content=user_content):
+                return client.chat.completions.create(
+                    model=model,
+                    temperature=0.1,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": content},
+                    ],
+                )
+
+            try:
+                if runner is not None:
+                    resp = runner.invoke(
+                        send,
+                        metric_field="batch_gloss_requests",
+                        max_rate_limit_retries=1,
+                        max_transient_retries=1,
+                    )
+                else:
+                    resp = send()
+                check_cancelled()
+                raw = ""
+                if getattr(resp, "choices", None):
+                    msg = getattr(resp.choices[0], "message", None)
+                    raw = (getattr(msg, "content", None) or "").strip()
+                parsed = repair_json_loads(raw) if raw else None
+                if isinstance(parsed, dict):
+                    for entry in parsed.get("items") or ():
+                        if not isinstance(entry, dict):
+                            continue
+                        rid = str(entry.get("id") or "")
+                        if not rid:
+                            continue
+                        gloss_map: Dict[str, Dict[str, str]] = {}
+                        raw_glosses = entry.get("glosses")
+                        if isinstance(raw_glosses, list):
+                            for g in raw_glosses:
+                                if not isinstance(g, dict):
+                                    continue
+                                txt = str(g.get("text") or "").strip()
+                                zh = str(g.get("chinese") or "").strip()
+                                fit = str(g.get("fit") or "possible").strip().lower()
+                                if fit not in ("good", "possible", "unlikely"):
+                                    fit = "possible"
+                                note = str(g.get("note") or "").strip()
+                                if txt and zh:
+                                    gloss_map[txt] = {"chinese": zh, "fit": fit, "note": note}
+                        elif isinstance(raw_glosses, dict):
+                            for txt, val in raw_glosses.items():
+                                if isinstance(val, dict):
+                                    zh = str(val.get("chinese") or "").strip()
+                                    fit = str(val.get("fit") or "possible").strip().lower()
+                                    note = str(val.get("note") or "").strip()
+                                else:
+                                    zh, fit, note = str(val or "").strip(), "possible", ""
+                                if txt and zh:
+                                    gloss_map[str(txt).strip()] = {"chinese": zh, "fit": fit, "note": note}
+                        if gloss_map:
+                            out[rid] = gloss_map
+            except Exception as chunk_exc:
+                check_cancelled()
+                logger.warning(
+                    "批量生成重听候选中文参考分批失败 (%d–%d/%d)：%s",
+                    offset + 1,
+                    min(offset + len(chunk), total_items),
+                    total_items,
+                    chunk_exc,
+                )
+            if progress is not None:
+                try:
+                    progress(min(offset + len(chunk), total_items), total_items)
+                except Exception:
+                    pass
         return out
     except Exception as exc:
         check_cancelled()
         logger.warning("批量生成重听候选中文参考失败：%s", exc)
-        return {}
+        return out
     finally:
         if own_client and client is not None:
             close_llm_client(client, logger)

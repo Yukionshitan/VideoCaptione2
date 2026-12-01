@@ -155,7 +155,8 @@ class InterfaceTests(unittest.TestCase):
         ) as success:
             self.widget.on_video_synthesis_finished(task)
         folder.assert_not_called()
-        success.assert_not_called()
+        self.assertEqual(success.call_args.args[:2], ("字幕文件已就绪", "video.srt"))
+        self.assertEqual(self.widget.status_label.toolTip(), "video.srt")
         self.assertIn("字幕文件已就绪", self.widget.status_label.text())
 
     def test_batch_soft_subtitles_finish_without_starting_a_video_worker(self):

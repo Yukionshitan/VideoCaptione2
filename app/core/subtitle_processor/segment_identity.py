@@ -1,5 +1,7 @@
 """Stable segment identity mapping and strict cross-session recovery."""
 
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 import uuid
@@ -226,14 +228,14 @@ def recover_segment_identities(
     incoming_hashes = [compute_basis_text_hash(seg.text) for seg in incoming_segments]
 
     # Pass 0: explicit segment_id already carried on incoming segments (must be unique on both sides)
+    anchors_by_id = defaultdict(list)
+    for j, anchor in enumerate(persisted_anchors):
+        if anchor.segment_id:
+            anchors_by_id[anchor.segment_id].append(j)
     pass0_edges: List[Tuple[int, int]] = []
     for i, seg in enumerate(incoming_segments):
         sid = (getattr(seg, "segment_id", "") or "").strip()
-        if not sid:
-            continue
-        for j, anchor in enumerate(persisted_anchors):
-            if anchor.segment_id and anchor.segment_id == sid:
-                pass0_edges.append((i, j))
+        pass0_edges.extend((i, j) for j in anchors_by_id.get(sid, ()))
     p0_unique, p0_amb_l, p0_amb_r = _resolve_unique_bipartite(pass0_edges)
     for i, j in p0_unique:
         result.matched[i] = persisted_anchors[j]
@@ -244,21 +246,17 @@ def recover_segment_identities(
     used_anchors.update(p0_amb_r)
 
     # Pass 1: exact (start_ms, end_ms, normalized_text_hash) — strict 1-to-1 uniqueness
+    exact_anchors = defaultdict(list)
+    for j, anchor in enumerate(persisted_anchors):
+        if j not in used_anchors:
+            for digest in anchor_hashes[j]:
+                exact_anchors[anchor.start_ms, anchor.end_ms, digest].append(j)
     pass1_edges: List[Tuple[int, int]] = []
     for i, seg in enumerate(incoming_segments):
         if i in used_incoming:
             continue
-        seg_hash = incoming_hashes[i]
-        for j, anchor in enumerate(persisted_anchors):
-            if j in used_anchors:
-                continue
-            if (
-                seg.start_time == anchor.start_ms
-                and seg.end_time == anchor.end_ms
-                and seg_hash
-                and seg_hash in anchor_hashes[j]
-            ):
-                pass1_edges.append((i, j))
+        anchor_key = (seg.start_time, seg.end_time, incoming_hashes[i])
+        pass1_edges.extend((i, j) for j in exact_anchors.get(anchor_key, ()))
     p1_unique, p1_amb_l, p1_amb_r = _resolve_unique_bipartite(pass1_edges)
     for i, j in p1_unique:
         result.matched[i] = persisted_anchors[j]
@@ -270,18 +268,31 @@ def recover_segment_identities(
 
     # Pass 2: high-confidence overlap (same normalized text + strong IoU or close start)
     # Build complete candidate graph first so 1-to-N / N-to-1 collisions are detected as ambiguous.
+    timed_anchors = defaultdict(list)
+    longest_duration = defaultdict(int)
+    for j, anchor in enumerate(persisted_anchors):
+        if j not in used_anchors:
+            for digest in anchor_hashes[j]:
+                timed_anchors[digest].append((anchor.start_ms, j))
+                longest_duration[digest] = max(longest_duration[digest], anchor.end_ms - anchor.start_ms)
+    for candidates in timed_anchors.values():
+        candidates.sort()
     pass2_edges: List[Tuple[int, int]] = []
     for i, seg in enumerate(incoming_segments):
         if i in used_incoming:
             continue
         seg_hash = incoming_hashes[i]
-        if not seg_hash:
+        candidates = timed_anchors.get(seg_hash, [])
+        if not candidates:
             continue
-        for j, anchor in enumerate(persisted_anchors):
-            if j in used_anchors:
-                continue
-            if seg_hash not in anchor_hashes[j]:
-                continue
+        if iou_threshold > 0:
+            # A positive overlap requires start < cue end and start + duration > cue start.
+            earliest = seg.start_time - longest_duration[seg_hash]
+            first = bisect_right(candidates, (earliest, len(persisted_anchors)))
+            last = bisect_left(candidates, (seg.end_time, -1))
+            candidates = candidates[first:last]
+        for _, j in candidates:
+            anchor = persisted_anchors[j]
             iou = _interval_iou(seg.start_time, seg.end_time, anchor.start_ms, anchor.end_ms)
             close_start = abs(seg.start_time - anchor.start_ms) <= start_tolerance_ms
             if iou >= iou_threshold or (close_start and iou > 0.0):

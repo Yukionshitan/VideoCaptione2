@@ -73,12 +73,16 @@ class SubtitleWorkspace(QObject):
     - Isolated ephemeral ASR diagnostic storage (never persisted into Translation Core v2.2 cache).
     """
 
+    project_about_to_change = pyqtSignal()
     project_loaded = pyqtSignal(str)
     dirty_changed = pyqtSignal(bool)
+    review_draft_recovered = pyqtSignal(str)
+    review_draft_stale = pyqtSignal(str)
     processing_changed = pyqtSignal(bool)
     shadow_report_changed = pyqtSignal()
     gap_scan_changed = pyqtSignal()
     review_state_changed = pyqtSignal()
+    relisten_cache_changed = pyqtSignal()
     revisions_changed = pyqtSignal()
     source_revisions_changed = pyqtSignal()
     stale_write_rejected = pyqtSignal(object)  # StaleWriteRejection
@@ -92,6 +96,7 @@ class SubtitleWorkspace(QObject):
         self._model = None
         self.subtitle_path: Optional[str] = None
         self.source_subtitle_layout: str = "仅原文"
+        self.editing_source_subtitle = False
         self.task: Any = None
         self.audition_media_path: Optional[str] = None
         self.state_snapshot: Optional[Tuple[Any, int]] = None
@@ -101,7 +106,11 @@ class SubtitleWorkspace(QObject):
         self.shadow_report: Any = None
         self.dismissed_review_ids: Set[str] = set()
         self.pending_synthesis: Optional[Tuple[str, str]] = None
+        self.work_output_path: Optional[str] = None
+        self.publish_output_path: Optional[str] = None
+        self.batch_review_file_path: Optional[str] = None
         self.custom_prompt_text: str = ""
+        self.target_language: str = ""
         self.last_agent_pack_dir: Optional[str] = None
         self.agent_session_id = uuid4().hex
         self.agent_advisories: dict[str, dict] = {}
@@ -116,6 +125,7 @@ class SubtitleWorkspace(QObject):
         # Never persisted to TranslationCache or SegmentTranslationCache.
         self.ephemeral_asr_diagnostics: Dict[str, dict] = {}
         self._dirty: bool = False
+        self._review_metadata_dirty = False
         self._processing_owner: Optional[QObject] = None
         self._processing_snapshot_provider: Optional[Callable[[], dict]] = None
         self._edit_service: Any = None
@@ -155,6 +165,31 @@ class SubtitleWorkspace(QObject):
         if self._processing_snapshot_provider is None:
             return None
         return self._processing_snapshot_provider()
+
+    def effective_target_language(self) -> str:
+        """Return the project's bound target language, falling back to segment state or global config."""
+        if self.target_language:
+            return self.target_language
+        sub_cfg = getattr(self.task, "subtitle_config", None)
+        if sub_cfg is not None and getattr(sub_cfg, "need_translate", False) and getattr(sub_cfg, "target_language", None):
+            lang = sub_cfg.target_language
+            text = str(getattr(lang, "value", lang) or "").strip()
+            if text:
+                return text
+        if self._model is not None and getattr(self._model, "_data", None):
+            counts: Dict[str, int] = {}
+            for row in self._model._data.values():
+                if not isinstance(row, dict):
+                    continue
+                lang = str(row.get("translation_language") or "").strip()
+                if lang and (row.get("translated_subtitle") or "").strip():
+                    counts[lang] = counts.get(lang, 0) + 1
+            if counts:
+                return max(counts.items(), key=lambda item: item[1])[0]
+        from app.common.config import cfg
+
+        lang = cfg.target_language.value
+        return str(getattr(lang, "value", lang) or "")
 
     @property
     def model(self):
@@ -198,7 +233,21 @@ class SubtitleWorkspace(QObject):
         flag = bool(value)
         if self._dirty != flag:
             self._dirty = flag
-            self.dirty_changed.emit(flag)
+            self.dirty_changed.emit(self.has_unsaved_changes)
+
+    @property
+    def review_metadata_dirty(self) -> bool:
+        return self._review_metadata_dirty
+
+    @review_metadata_dirty.setter
+    def review_metadata_dirty(self, value: bool) -> None:
+        if self._review_metadata_dirty != bool(value):
+            self._review_metadata_dirty = bool(value)
+            self.dirty_changed.emit(self.has_unsaved_changes)
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        return self._dirty or self._review_metadata_dirty
 
     @property
     def is_processing(self) -> bool:
@@ -493,6 +542,15 @@ class SubtitleWorkspace(QObject):
         if item_id and item_id not in self.dismissed_review_ids:
             self.dismissed_review_ids.add(item_id)
             self.review_state_changed.emit()
+
+    def dismiss_review_items(self, item_ids: Iterable[str], *, notify: bool = True) -> int:
+        added = {item_id for item_id in item_ids if item_id} - self.dismissed_review_ids
+        if not added:
+            return 0
+        self.dismissed_review_ids.update(added)
+        if notify:
+            self.review_state_changed.emit()
+        return len(added)
 
     def undismiss_review_item(self, item_id: str) -> None:
         if item_id in self.dismissed_review_ids:

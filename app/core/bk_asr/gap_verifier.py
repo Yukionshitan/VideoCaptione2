@@ -16,7 +16,7 @@ import wave
 
 from app.config import MODEL_PATH, ROOT_PATH
 from app.core.utils.cancellation import check_cancelled, run_process
-from .asr_data import ASRDataSeg
+from .asr_data import ASRData, ASRDataSeg
 from .gap_review import (
     DETECTOR_VERSION,
     GapRegion,
@@ -514,6 +514,49 @@ def _write_clips(audio_path, folder, regions, *, min_decode_ms: int = MIN_DECODE
     return clips
 
 
+def _read_whisper_json_cues(path: Path, bounds) -> list[ASRDataSeg] | None:
+    def interval(item):
+        if not isinstance(item, dict):
+            return None
+        start, end = item.get("start"), item.get("end")
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in (start, end)):
+            return None
+        return round(start * 1000), round(end * 1000)
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    segments = payload.get("segments") if isinstance(payload, dict) else None
+    if not isinstance(segments, list):
+        return None
+    cues = []
+    valid_output = not segments
+    for item in segments:
+        times = interval(item)
+        if times is None or not 0 <= times[0] < times[1] or not isinstance(item.get("text"), str):
+            continue
+        valid_output = True
+        start, end = times
+        text = item.get("text")
+        if bounds is not None and not (bounds[0] <= start < end <= bounds[1]):
+            words = item.get("words")
+            inside = []
+            for word in words if isinstance(words, list) else ():
+                span = interval(word)
+                if span is not None and bounds[0] <= span[0] < bounds[1] and span[0] <= span[1] <= bounds[1]:
+                    inside.append((span, word.get("word", "")))
+            timed = [(a, b) for (a, b), _ in inside if a < b]
+            if not timed:
+                continue
+            start, end = min(a for a, _ in timed), max(b for _, b in timed)
+            text = "".join(word for _, word in inside if isinstance(word, str))
+        text = text.strip() if isinstance(text, str) else ""
+        if text and not text.startswith(("【", "[", "(", "（")):
+            cues.append(ASRDataSeg(text, start, end))
+    return sorted(cues, key=lambda cue: cue.start_time) if valid_output else None
+
+
 def _whisper_clips(engine, clips, progress):
     if not engine.repair_model:
         return
@@ -553,14 +596,27 @@ def _whisper_clips(engine, clips, progress):
             completed = False
             logger.warning("部分 Whisper 空档未能复听：%s", error)
         for entry in group:
+            path = Path(entry["path"])
+            bounds = entry.get("target_bounds")
             try:
-                srt = Path(entry["path"]).with_suffix(".srt").read_text(encoding="utf-8-sig")
-            except OSError:
-                continue
-            words = engine._make_segments(srt)
-            entry["whisper_decoded"] = completed or bool(words)
-            if "target_bounds" in entry:
-                start, end = entry["target_bounds"]
+                srt = path.with_suffix(".srt").read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError):
+                srt = None
+            parsed = ASRData.from_srt(srt, layout="仅原文").segments if srt else []
+            bad_timing = any(cue.end_time <= cue.start_time for cue in parsed)
+            crosses_boundary = bounds is not None and any(
+                cue.start_time < edge < cue.end_time for cue in parsed for edge in bounds
+            )
+            json_cues = None
+            if not parsed or bad_timing or crosses_boundary:
+                json_cues = _read_whisper_json_cues(path.with_suffix(".json"), bounds)
+            words = json_cues or []
+            if not words and srt is not None:
+                words = engine._make_segments(srt)
+            empty_srt = srt is not None and not srt.strip() and not getattr(engine, "_has_word_metadata", False)
+            entry["whisper_decoded"] = bool(words) or (completed and (json_cues is not None or empty_srt))
+            if bounds is not None:
+                start, end = bounds
                 words = [cue for cue in words if start <= cue.start_time < cue.end_time <= end]
             entry["whisper"] = "".join(cue.text.strip() for cue in words)
             if words:

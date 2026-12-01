@@ -24,6 +24,7 @@ from app.core.bk_asr.gap_review import load_gap_store, save_gap_store
 from app.core.bk_asr.gap_verifier import GapReviewCue, TIER_AGREED
 from app.core.entities import TargetLanguageEnum
 from app.core.subtitle_processor import agent_reviewer as agent
+from app.core.subtitle_processor.agent_review.packer import managed_cli_pack_root
 from app.core.subtitle_processor.review_assistant import build_review_queue
 from app.core.subtitle_processor.translation_state import ProjectTranslationState
 from app.view.subtitle_interface import SubtitleInterface
@@ -479,6 +480,7 @@ class AgentReviewStateTests(_IsolatedCase):
         self.assertIn("seg-1", {item.segment_id for item in self.export(page).items})
 
     def test_failed_worker_output_cannot_be_imported_and_successful_output_is_verified(self):
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "local")}))
         page = self.page()
         page.model.update_all(rows())
         script = self.base / "local CLI.py"
@@ -497,7 +499,7 @@ class AgentReviewStateTests(_IsolatedCase):
         self.assertTrue(page._local_worker.wait(10000))
         self.app.processEvents()
         self.assertEqual(page.model.rowCount(), 2)
-        root = agent.default_agent_pack_dir(page.workspace.subtitle_path)
+        root = managed_cli_pack_root(page.workspace.subtitle_path, None, page.workspace.agent_session_id)
         failed = next(root.glob("batch-*/decisions.json"))
         self.assertFalse((failed.parent / agent.AGENT_CLI_RESULT_RECEIPT).exists())
         self.assertFalse(page.import_agent_decisions())

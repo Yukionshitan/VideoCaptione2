@@ -16,6 +16,7 @@ from app.core.bk_asr.asr_data import (
     compute_basis_text_hash,
     is_translation_basis_mismatched,
 )
+from app.core.bk_asr.hallucination_phrases import looks_looping
 
 
 class TranslationRow(NamedTuple):
@@ -222,6 +223,7 @@ class RiskFlag:
     def requires_review(self):
         return self.code in {
             "suspected_untranslated",
+            "kana_in_chinese_translation",
             "phonetic_divergence",
             "glossary_mismatch",
             "basis_mismatch",
@@ -242,7 +244,6 @@ _LATIN_LETTERS = re.compile(r"[A-Za-z]")
 _HAN_CHARS = re.compile(r"[㐀-鿿]")
 _SYMBOL_LOOP_RE = re.compile(r"^[〜～ー\-~・…\s。、，．.,!?！？♪♫★☆]+$")
 _ELONGATION_CHAR_RE = re.compile(r"[〜～ー~…]")
-_INLINE_REPEAT_RE = re.compile(r"([^\s、。,.!?！？〜～ー]{3,30})(?:[\s、。,.!?！？]*\1){2,}")
 
 _KAKASI_UNINIT = object()
 _KAKASI_INSTANCE = _KAKASI_UNINIT
@@ -409,6 +410,16 @@ def assess_content_risks(
                     message="译文与原文高度一致，疑似漏翻（若为专名/片名/缩写可标记已复核）",
                 )
             )
+        elif _CHINESE_TARGET.search(target_language or "") and _JAPANESE.search(tr):
+            unchecked = tr
+            for term, approved in glossary_pairs:
+                if term in src or term in effective_src:
+                    unchecked = unchecked.replace(approved, "")
+            if _JAPANESE.search(unchecked):
+                row_flags.append(RiskFlag(
+                    code="kana_in_chinese_translation", tier="L2", column="translation",
+                    message="中文译文中含日文假名，请核对人名写法或漏译片段",
+                ))
 
         # 3. Verified glossary consistency check
         if tr and glossary_pairs:
@@ -496,7 +507,7 @@ def assess_sequence_risks(
                 ),
             )
             continue
-        if _INLINE_REPEAT_RE.search(src):
+        if looks_looping(src):
             _add(
                 idx,
                 RiskFlag(

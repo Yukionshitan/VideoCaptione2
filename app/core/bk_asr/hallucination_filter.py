@@ -6,13 +6,40 @@ import math
 import re
 
 from .asr_data import ASRDataSeg
-from .hallucination_phrases import load_phrase_catalog, normalize
+from .hallucination_phrases import load_phrase_catalog, looks_looping, normalize
 from .hallucination_settings import HallucinationConfig
 
-FILTER_VERSION = "whisper-evidence-v10"
+FILTER_VERSION = "whisper-evidence-v14"
 REPEATED_PHRASE = re.compile(r"(.{3,60}?)\1+")
 REPETITION_REASON = "repetition_with_anomalous_alignment"
 CUE_PADDING_MS = 120
+_KATA_TO_HIRA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
+
+
+def _phrase_confirmed(orig_norm: str, retry_norm: str, language: str = "", *, allow_substring=True) -> bool:
+    if not orig_norm or not retry_norm:
+        return False
+    if orig_norm == retry_norm or (allow_substring and orig_norm in retry_norm):
+        return True
+    if SequenceMatcher(None, orig_norm, retry_norm, autojunk=False).ratio() >= 0.8:
+        return True
+    if (language or "").split("-")[0].lower() == "ja" and len(retry_norm) >= 3:
+        orig_hira = orig_norm.translate(_KATA_TO_HIRA)
+        retry_hira = retry_norm.translate(_KATA_TO_HIRA)
+        if SequenceMatcher(None, orig_hira, retry_hira, autojunk=False).ratio() >= 0.8:
+            return True
+        length_ratio = min(len(orig_norm), len(retry_norm)) / max(len(orig_norm), len(retry_norm))
+        if length_ratio >= 0.65:
+            try:
+                from . import asr_verifier
+                asr_verifier._to_hiragana(orig_norm)
+                if asr_verifier._KAKASI_CONVERTER is not None:
+                    kana_sim = asr_verifier.compute_kana_similarity(orig_norm, retry_norm)
+                    if kana_sim is not None and kana_sim >= 0.85:
+                        return True
+            except Exception:
+                pass
+    return False
 
 
 @dataclass
@@ -75,32 +102,44 @@ def _repeat_counts(metadata):
 
 
 def _word_alignment(item):
-    tokens, times, offsets = [], [], [0]
+    tokens, times, span_times, offsets = [], [], [], [0]
     for word in item.get("words") or []:
         token = normalize(word.get("word", ""))
-        if not token:
-            continue
         start, end = word.get("start"), word.get("end")
+        if not token:
+            if (span_times
+                    and all(isinstance(t, (int, float)) and math.isfinite(t) for t in (start, end))
+                    and end >= start):
+                punct_start, punct_end = round(start * 1000), round(end * 1000)
+                if (punct_start >= span_times[-1][0]
+                        and punct_start <= span_times[-1][1] + 500
+                        and punct_end > span_times[-1][1]):
+                    span_times[-1] = (span_times[-1][0], punct_end)
+            continue
         if (not all(isinstance(t, (int, float)) and math.isfinite(t) for t in (start, end))
                 or end < start):
             return None
+        ms_span = (round(start * 1000), round(end * 1000))
         tokens.append(token)
-        times.append((round(start * 1000), round(end * 1000)))
+        times.append(ms_span)
+        span_times.append(ms_span)
         offsets.append(offsets[-1] + len(token))
     text = "".join(tokens)
     if text and text == normalize(item.get("text", "")):
-        return text, offsets, times
+        return text, offsets, times, span_times
     return None
 
 
 def _repeat_windows(metadata, config, catalog):
     minimum = math.ceil(config.repeat_min_count)
-    pattern = re.compile(r"(.{3,60}?)\1{" + str(minimum - 1) + r",}")
+    min_short = max(5, minimum + 2)
+    short_pattern = re.compile(r"(.{2})\1{" + str(min_short - 1) + r",}")
+    long_pattern = re.compile(r"(.{3,60}?)\1{" + str(minimum - 1) + r",}")
     for index, item in enumerate(metadata):
         alignment = _word_alignment(item)
         if alignment is None:
             continue
-        text, offsets, times = alignment
+        text, offsets, times, span_times = alignment
         # A decoder can emit hundreds of copies of one kana in a single
         # segment. The phrase detector below deliberately skips such matches.
         pure_loop = re.fullmatch(r"([ぁ-ゖァ-ヺ])\1{15,}", text)
@@ -112,7 +151,7 @@ def _repeat_windows(metadata, config, catalog):
             collapsed = short_words * 2 >= len(times) or (prefixed_loop and short_words >= 2)
             if 0 < elapsed < len(text) * 50 and collapsed:
                 decision = {
-                    "start_ms": times[0][0], "end_ms": times[-1][1], "segment_index": index,
+                    "start_ms": span_times[0][0], "end_ms": span_times[-1][1], "segment_index": index,
                     "text": item["text"], "decision": "kept",
                     "reason": "collapsed_kana_alignment" if pure_loop else "repetition_retry_unavailable",
                     "repair_candidate": True, "matched_cues": 0,
@@ -121,7 +160,7 @@ def _repeat_windows(metadata, config, catalog):
                                  "characters_per_second": round(len(text) * 1000 / elapsed, 2),
                                  "short_words": short_words, "aligned_words": len(times)},
                 }
-                yield _RepeatWindow(decision, text, offsets, times, 0, len(text), set())
+                yield _RepeatWindow(decision, text, offsets, span_times, 0, len(text), set())
                 continue
         boundaries = {offset: i for i, offset in enumerate(offsets)}
         compression = item.get("compression_ratio") or 0
@@ -129,7 +168,9 @@ def _repeat_windows(metadata, config, catalog):
         for start in offsets[:-1]:
             if start < next_start:
                 continue
-            match = pattern.match(text, start)
+            match = short_pattern.match(text, start)
+            if not match or len(set(match[1])) < 2:
+                match = long_pattern.match(text, start)
             if not match:
                 continue
             phrase = match[1]
@@ -165,8 +206,8 @@ def _repeat_windows(metadata, config, catalog):
             remainder = text[after_char:]
             if after_char == match.end() and 0 < len(remainder) < width and phrase.startswith(remainder):
                 after_char = len(text)
-            start_ms = times[boundaries[first_char]][0]
-            end_ms = times[boundaries[after_char] - 1][1]
+            start_ms = span_times[boundaries[first_char]][0]
+            end_ms = span_times[boundaries[after_char] - 1][1]
             if end_ms <= start_ms:
                 continue
             decision = {
@@ -181,7 +222,7 @@ def _repeat_windows(metadata, config, catalog):
                     "bad_word_timing": True, "known_phrase": catalog.matches(phrase),
                 },
             }
-            yield _RepeatWindow(decision, text, offsets, times, first_char, after_char, intact)
+            yield _RepeatWindow(decision, text, offsets, span_times, first_char, after_char, intact)
             next_start = match.end()
 
 
@@ -244,22 +285,43 @@ def _repeat_cue_parts(cue, window):
     return None
 
 
-def _repair_repetition(segments, window, retranscribe, catalog):
+def _repair_repetition(segments, window, retranscribe, catalog, language, independent_reading):
     decision = window.decision
+    overlapping_indices = [
+        index for index, cue in enumerate(segments)
+        if _cue_overlap(cue, decision["start_ms"], decision["end_ms"]) > 0
+    ]
+    if not overlapping_indices:
+        decision["repair_candidate"] = False
+        decision["reason"] = "no_overlapping_cues"
+        return segments, []
     mapped = {}
-    for index, cue in enumerate(segments):
-        if _cue_overlap(cue, decision["start_ms"], decision["end_ms"]) > 0:
-            parts = _repeat_cue_parts(cue, window)
-            if parts is not None:
-                mapped[index] = parts
+    for index in overlapping_indices:
+        parts = _repeat_cue_parts(segments[index], window)
+        if parts is not None:
+            mapped[index] = parts
     if not mapped:
         decision["reason"] = "cue_mapping_mismatch"
         return segments, []
 
     start_ms = min(parts[0] for parts in mapped.values())
     end_ms = max(parts[1] for parts in mapped.values())
-    if any(_cue_overlap(cue, start_ms, end_ms) > 0 and index not in mapped
-           for index, cue in enumerate(segments)):
+    clip_start_floor, clip_end_ceil = start_ms, end_ms
+    for index, cue in enumerate(segments):
+        if index in mapped:
+            continue
+        ov = _cue_overlap(cue, start_ms, end_ms)
+        if ov <= 0:
+            continue
+        cue_dur = max(1, cue.end_time - cue.start_time)
+        if ov <= 500 and ov * 4 < cue_dur and cue.start_time < start_ms and cue.end_time < end_ms:
+            clip_start_floor = max(clip_start_floor, cue.end_time)
+        elif ov <= 500 and ov * 4 < cue_dur and cue.start_time > start_ms and cue.end_time > end_ms:
+            clip_end_ceil = min(clip_end_ceil, cue.start_time)
+        else:
+            decision["reason"] = "cue_mapping_mismatch"
+            return segments, []
+    if clip_start_floor >= clip_end_ceil:
         decision["reason"] = "cue_mapping_mismatch"
         return segments, []
     collapsed_kana = decision["evidence"].get("single_kana_loop", False)
@@ -267,32 +329,51 @@ def _repair_repetition(segments, window, retranscribe, catalog):
         return segments, []
 
     # The callback returns absolute timestamps, including the surrounding audio.
-    retry = (retranscribe(start_ms, end_ms) or []) if retranscribe is not None else []
+    retry = retranscribe(start_ms, end_ms) if retranscribe is not None else []
+    if retry is None:
+        decision["reason"] = "repetition_retry_failed"
+        return segments, []
     replacement = []
     for cue in sorted(retry, key=lambda cue: cue.start_time):
-        if ((collapsed_kana or decision["evidence"].get("prefixed_kana_loop"))
-                and re.search(r"([ぁ-ゖァ-ヺ])\1{7,}", normalize(cue.text))):
-            continue
         overlap = _cue_overlap(cue, start_ms, end_ms)
         if overlap <= 0 or overlap * 2 < cue.end_time - cue.start_time or not normalize(cue.text):
             continue
-        start = max(cue.start_time, start_ms, replacement[-1].end_time if replacement else start_ms)
-        end = min(cue.end_time, end_ms)
+        start = max(cue.start_time, clip_start_floor, replacement[-1].end_time if replacement else clip_start_floor)
+        end = min(cue.end_time, clip_end_ceil)
         if start < end:
             replacement.append(ASRDataSeg(cue.text, start, end))
     retry_text = "".join(cue.text for cue in replacement)
     original = normalize(decision["text"])
-    if any(m.group() not in original for m in catalog.pattern.finditer(normalize(retry_text))):
+    if looks_looping(retry_text):
+        decision["reason"] = "repetition_retry_unconfirmed"
+        decision["evidence"]["retry_text"] = retry_text
+        return segments, []
+    retry_norm = normalize(retry_text)
+    if any(m.group() not in original for m in catalog.pattern.finditer(retry_norm)):
         decision["reason"] = "repetition_retry_introduced_phrase"
         decision["evidence"]["retry_text"] = retry_text
         return segments, []
     empty_known_repeat = not replacement and decision["evidence"].get("known_phrase", False)
-    if not replacement:
-        if not collapsed_kana and not empty_known_repeat:
-            decision["reason"] = "repetition_retry_unconfirmed"
+    if not replacement and not collapsed_kana and not empty_known_repeat:
+        decision["reason"] = "repetition_retry_unconfirmed"
+        return segments, []
+
+    # Replacing several cues needs support for the whole reading. A shared short
+    # fragment in a longer independent transcript cannot justify dropping the rest.
+    ja_repeat = (language or "").split("-")[0].lower() == "ja" and REPEATED_PHRASE.fullmatch(retry_norm)
+    if independent_reading is not None or ja_repeat:
+        reading = independent_reading(start_ms, end_ms) if independent_reading else None
+        text = "".join(cue.text for cue in (reading or []) if _cue_overlap(cue, start_ms, end_ms) > 0)
+        confirmed = reading is not None and not looks_looping(text) and (
+            _phrase_confirmed(retry_norm, normalize(text), language, allow_substring=False)
+            if replacement else not text.strip()
+        )
+        decision["evidence"].update(retry_text=retry_text, verification_confirmed=confirmed)
+        if reading is not None:
+            decision["evidence"].update(verification_engine="qwen", verification_text=text)
+        if not confirmed:
+            decision["reason"] = "repetition_retry_not_corroborated"
             return segments, []
-        # Keep the corrupt source in the audit. Leave the uncovered interval
-        # available for listening instead of guessing how many beeps were real.
 
     # A second pass can miss a genuine repetition between two alignment faults.
     # Keep the intact cue when the new transcript has no words at its time.
@@ -321,7 +402,7 @@ def _repair_repetition(segments, window, retranscribe, catalog):
 def filter_hallucinations(
     segments: list[ASRDataSeg], metadata: list[dict], config=None, *,
     language="", duration=None, catalog=None, decisions=None, retranscribe=None,
-    verify_phrase=None,
+    verify_phrase=None, verification_sources=None, verify_repair=None,
 ) -> tuple[list[ASRDataSeg], list[dict]]:
     config = config if isinstance(config, HallucinationConfig) else HallucinationConfig(**(config or {}))
     if not config.enabled:
@@ -333,7 +414,7 @@ def filter_hallucinations(
     evidence, candidates = [], []
     for index, item in enumerate(metadata):
         entry = _word_evidence(item, config, language)
-        known = catalog.matches(item.get("text", ""))
+        known, isolated_greeting = catalog.classify(item.get("text", ""))
         high_compression = (item.get("compression_ratio") or 0) > config.compression_ratio_threshold
         repeated = repeats[index] >= config.repeat_min_count
         bonus = (0.5 * (int(high_compression) + int(repeated))) if config.supplementary_signals else 0.0
@@ -344,9 +425,14 @@ def filter_hallucinations(
         bad_timing = entry["word_alignment_available"] and entry["timing_score"] > 0 and score >= config.anomaly_threshold
         no_speech = item.get("no_speech_prob", 0) > 0.6
         low_logprob = item.get("avg_logprob", 0) < -1.0
-        in_scope = not config.known_only or known
+        duration_sec = max(0.0, item["end"] - item["start"])
+        abnormal_duration = duration_sec <= 0.25 or duration_sec >= 8.0
+        in_scope = not config.known_only or known or isolated_greeting
         candidate = in_scope and bad_timing and (known or entry["weak_word_confidence"] or no_speech)
-        entry.update({"known_phrase": known, "compression_ratio": item.get("compression_ratio"),
+        if in_scope and isolated_greeting and (bad_timing or abnormal_duration):
+            candidate = True
+        entry.update({"known_phrase": known, "isolated_greeting": isolated_greeting,
+                      "compression_ratio": item.get("compression_ratio"),
                       "high_compression": high_compression, "repetition_count": repeats[index],
                       "repeated": repeated, "supplementary_score": bonus, "total_score": round(score, 4),
                       "bad_word_timing": bad_timing, "no_speech_probability": item.get("no_speech_prob"),
@@ -391,50 +477,103 @@ def filter_hallucinations(
             or (entry["average_log_probability"] is not None and entry["average_log_probability"] < -0.45)
             or entry["weak_word_count"] >= 1
         )
-        isolated = left >= 8.0 and right is not None and right >= 8.0
-        isolated_greeting = normalize(item.get("text", "")) in getattr(catalog, "isolated_phrases", ())
+        isolated_greeting = entry["isolated_greeting"]
         strong_known = entry["known_phrase"] and (
             entry["repetition_count"] >= 2 or (entry["bad_word_timing"] and left >= config.long_gap_seconds
                                                and right is not None and right >= config.long_gap_seconds)
         )
+        verification_candidate = False
+        unlisted_verification = False
         if isolated_greeting:
-            # Legitimate greetings are common in dialogue; require both measured gaps and bad timing.
+            # Legitimate greetings are common in dialogue; require isolation or independent verification.
             abnormal_duration = end - start <= 0.25 or end - start >= 8.0
-            if isolated and (entry["bad_word_timing"] or abnormal_duration):
-                reason = "isolated_greeting_with_anomalous_timing"
+            long_left = left >= 6.0
+            long_right = right is not None and right >= 6.0
+            isolated_both = long_left and long_right
+            isolated_extreme = abnormal_duration and (long_left or long_right)
+            isolated_chained = (previous_bad or next_bad) and (long_left or long_right)
+            if (entry["in_scope"]
+                    and (isolated_both or isolated_extreme or isolated_chained)
+                    and (entry["bad_word_timing"] or abnormal_duration)):
+                verification_candidate = True
+            elif (entry["in_scope"] and config.supplementary_signals and context
+                  and (entry["bad_word_timing"] or abnormal_duration or entry["low_logprob"]
+                       or (entry["average_log_probability"] is not None
+                           and entry["average_log_probability"] < -0.60
+                           and entry["weak_word_count"] >= 1))):
+                verification_candidate = True
             silent_decode = anomalous = False
-        verification_candidate = entry["known_phrase"] and (strong_known or silent_decode or anomalous or moderate_risk)
+        elif entry["known_phrase"] and (
+            strong_known or silent_decode or anomalous or moderate_risk
+            or (config.supplementary_signals and entry["bad_word_timing"]
+                and (left >= config.long_gap_seconds
+                     or (right is not None and right >= config.long_gap_seconds)
+                     or previous_bad or next_bad))
+        ):
+            verification_candidate = True
+        elif (not silent_decode and not anomalous and entry["in_scope"]
+              and config.supplementary_signals and context
+              and entry["bad_word_timing"] and entry["timing_score"] >= 10.0
+              and entry["average_log_probability"] is not None
+              and entry["average_log_probability"] <= -0.85
+              and entry["low_probability_fraction"] >= 0.30):
+            verification_candidate = True
+            unlisted_verification = True
+
         if verification_candidate:
-            entry["suspicious_known_phrase"] = True
+            if unlisted_verification:
+                entry["suspicious_unlisted_anomaly"] = True
+            else:
+                entry["suspicious_known_phrase"] = True
             if verify_phrase is not None:
                 start_ms, end_ms = round(start * 1000), round(end * 1000)
                 retry = verify_phrase(start_ms, end_ms)
-                if retry is None:
-                    if strong_known:
-                        reason = "known_phrase_retry_failed_with_strong_evidence"
-                    else:
-                        kept_override = "suspicious_known_phrase_retry_failed"
+                verifier = (verification_sources or {}).get((start_ms, end_ms))
+                if verifier:
+                    entry["verification_engine"] = verifier
+                overlapping = [
+                    cue for cue in (retry or [])
+                    if cue.end_time > cue.start_time
+                    and _cue_overlap(cue, start_ms, end_ms) > 0
+                    and 2 * _cue_overlap(cue, start_ms, end_ms) >= min(end_ms - start_ms, cue.end_time - cue.start_time)
+                ]
+                retry_text = "".join(cue.text.strip() for cue in overlapping)
+                if retry is None or looks_looping(retry_text):
+                    if retry is not None:
+                        entry["verification_text"] = retry_text
+                        entry["verification_issue"] = "looping_reading"
+                    kept_override = (
+                        "suspicious_unlisted_retry_failed" if unlisted_verification
+                        else "suspicious_known_phrase_retry_failed"
+                    )
                 else:
-                    overlapping = [
-                        cue for cue in retry
-                        if _cue_overlap(cue, max(0, start_ms - 500), end_ms + 500) > 0
-                    ]
-                    retry_text = "".join(cue.text.strip() for cue in overlapping)
                     retry_norm = normalize(retry_text)
                     orig_norm = normalize(item.get("text", ""))
-                    confirmed = bool(retry_norm) and (
-                        orig_norm in retry_norm or
-                        SequenceMatcher(None, orig_norm, retry_norm, autojunk=False).ratio() >= 0.8
-                    )
+                    confirmed = _phrase_confirmed(orig_norm, retry_norm, language)
                     entry["verification_text"] = retry_text
-                    entry["verification_confirmed"] = confirmed
-                    if confirmed:
-                        kept_override = "known_phrase_verified_real"
+                    entry["verification_confirmed"] = confirmed and verifier != "whisper"
+                    if verifier == "whisper":
+                        if confirmed:
+                            kept_override = "phrase_repeated_by_whisper"
+                        elif retry_norm:
+                            kept_override = "whisper_retry_diverged"
+                        else:
+                            kept_override = "whisper_retry_empty_unconfirmed"
+                    elif confirmed:
+                        kept_override = "unlisted_phrase_verified_real" if unlisted_verification else "known_phrase_verified_real"
                     else:
-                        reason = "known_phrase_unconfirmed_on_retry"
+                        reason = (
+                            "unlisted_hallucination_unconfirmed_on_retry"
+                            if unlisted_verification
+                            else "known_phrase_unconfirmed_on_retry"
+                        )
                         kept_override = None
             else:
-                kept_override = "suspicious_known_phrase_unverified"
+                kept_override = (
+                    "suspicious_unlisted_unverified"
+                    if unlisted_verification
+                    else "suspicious_known_phrase_unverified"
+                )
         elif silent_decode:
             reason = "no_speech_and_low_confidence"
         elif anomalous:
@@ -459,17 +598,44 @@ def filter_hallucinations(
             rejected.append(decision)
 
     kept, removed = [], []
-    rejected_texts = [(item, normalize(item["text"])) for item in rejected]
-    for segment in segments:
+    rejected_texts = []
+    for item in rejected:
+        seg_idx = item["segment_index"]
+        raw_item = metadata[seg_idx]
+        next_start_ms = round(metadata[seg_idx + 1]["start"] * 1000) if seg_idx + 1 < len(metadata) else None
+        rejected_texts.append((item, normalize(item["text"]), _word_alignment(raw_item), next_start_ms))
+
+    def _matches_rejected(segment, item, raw_text, alignment, next_start_ms):
         text = normalize(segment.text)
-        match = next((item for item, raw_text in rejected_texts
-                      if text and text in raw_text and _cue_fits(segment, item["start_ms"], item["end_ms"])), None)
+        if not text or text not in raw_text:
+            return False
+        if _cue_fits(segment, item["start_ms"], item["end_ms"]):
+            return True
+        # Faster-Whisper-XXL SRT output can linger the final cue of a segment up to ~800ms
+        # into trailing silence to satisfy minimum display duration.
+        if (alignment is not None
+                and raw_text.endswith(text)
+                and segment.end_time > item["end_ms"] + CUE_PADDING_MS
+                and segment.end_time <= item["end_ms"] + 800
+                and (next_start_ms is None or segment.end_time <= next_start_ms)):
+            _, offsets, _, span_times = alignment
+            pos = len(raw_text) - len(text)
+            first_word = bisect_right(offsets, pos) - 1
+            if 0 <= first_word < len(span_times):
+                word_start = span_times[first_word][0]
+                if abs(segment.start_time - word_start) <= CUE_PADDING_MS:
+                    return True
+        return False
+
+    for segment in segments:
+        match = next((item for item, raw_text, alignment, next_start_ms in rejected_texts
+                      if _matches_rejected(segment, item, raw_text, alignment, next_start_ms)), None)
         if match:
             removed.append({**match, "start_ms": segment.start_time, "end_ms": segment.end_time,
                             "text": segment.text})
         else:
             kept.append(segment)
-    for item, raw_text in rejected_texts:
+    for item, raw_text, _, _ in rejected_texts:
         item["matched_cues"] = sum(row["segment_index"] == item["segment_index"] for row in removed)
         item["unmatched_cues"] = sum(
             _cue_overlap(cue, item["start_ms"], item["end_ms"]) > 0
@@ -485,7 +651,10 @@ def filter_hallucinations(
         repair = retranscribe
         if repair is None and window.decision["evidence"].get("known_phrase"):
             repair = verify_phrase
-        kept, replaced = _repair_repetition(kept, window, repair, catalog)
+        kept, replaced = _repair_repetition(
+            kept, window, repair, catalog, language,
+            verify_repair if retranscribe is not None else None,
+        )
         removed.extend(replaced)
         if decisions is not None:
             decisions.append(window.decision)

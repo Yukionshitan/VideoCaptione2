@@ -576,7 +576,7 @@ class BaseTranslator(ABC):
                         basis_text_hash=seg.basis_text_hash,
                         corrected_text=seg.corrected_text,
                     )
-                    if seg.edit_origin != "user_requested":
+                    if seg.edit_origin not in ("user_requested", "user_edited"):
                         seg.edit_origin = value.edit_origin or "llm"
                     seg.review_status = value.review_status or "pending"
                 else:
@@ -591,7 +591,7 @@ class BaseTranslator(ABC):
                         translation_basis=seg.translation_basis,
                         basis_text_hash=seg.basis_text_hash,
                     )
-                    if seg.edit_origin != "user_requested":
+                    if seg.edit_origin not in ("user_requested", "user_edited"):
                         seg.edit_origin = "llm"
                     seg.review_status = "pending"
             except Exception as e:
@@ -716,6 +716,31 @@ class OpenAITranslator(BaseTranslator):
             project_hint=self.project_hint,
             sample_sources=sample_sources,
         )
+
+    def _effective_glossary_version(self) -> str:
+        base = (self.glossary_version or "").strip()
+        active_pairs = getattr(self, "_active_cast_pairs", None) or ()
+        if not active_pairs:
+            return base
+        serialized_pairs = sorted(
+            [
+                (
+                    getattr(p, "role_ja", ""),
+                    getattr(p, "va_ja", ""),
+                    getattr(p, "role_zh", ""),
+                    getattr(p, "va_zh", ""),
+                    getattr(p, "role_reading", ""),
+                    getattr(p, "va_reading", ""),
+                    tuple(getattr(p, "role_aliases", ()) or ()),
+                    tuple(getattr(p, "va_aliases", ()) or ()),
+                )
+                for p in active_pairs
+            ]
+        )
+        cast_fp = hashlib.sha256(
+            json.dumps(serialized_pairs, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        return f"{base}|cast:{cast_fp}" if base else f"cast:{cast_fp}"
 
     def _split_chunks(self, subtitle_dict):
         """Semantic + timing boundary chunker with parameterized ChunkingConfig."""
@@ -1045,7 +1070,7 @@ class OpenAITranslator(BaseTranslator):
                 temperature=self.temperature,
                 is_reflect=self.is_reflect,
                 prompt_hash=params["prompt_hash"],
-                glossary_version=self.glossary_version,
+                glossary_version=self._effective_glossary_version(),
                 mode="batch",
             )
             seg_request = build_translation_request(
@@ -1737,7 +1762,7 @@ class GoogleTranslator(BaseTranslator):
             use_cache=use_cache,
         )
         self.session = requests.Session()
-        self.endpoint = "http://translate.google.com/m"
+        self.endpoint = "https://translate.google.com/m"
         self.headers = {
             "User-Agent": "Mozilla/4.0 (compatible;MSIE 6.0;Windows NT 5.1;SV1;.NET CLR 1.1.4322;.NET CLR 2.0.50727;.NET CLR 3.0.04506.30)"
         }

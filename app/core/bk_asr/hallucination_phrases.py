@@ -10,6 +10,17 @@ from app.config import RESOURCE_PATH
 
 PHRASE_DIRECTORY = RESOURCE_PATH / "hallucination_phrases"
 
+_LOOP_PATTERNS = (
+    re.compile(r"([^\s、。,.!?！？]{3,30})(?:[\s、。,.!?！？]*\1){2,}"),
+    re.compile(r"([^\s、。,.!?！？]{1,2})(?:[\s、。,.!?！？]+\1){3,}"),
+    re.compile(r"([^\s、。,.!?！？]{2})(?:[\s、。,.!?！？]*\1){4,}"),
+    re.compile(r"([^\s\d、。,.!?！？…ー〜~])\1{5,}"),
+)
+
+
+def looks_looping(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _LOOP_PATTERNS)
+
 
 def normalize(text: str) -> str:
     return "".join(char for char in unicodedata.normalize("NFKC", text).casefold()
@@ -23,8 +34,36 @@ class PhraseCatalog:
     versions: dict
     isolated_phrases: frozenset = frozenset()
 
+    def classify(self, text: str) -> tuple[bool, bool]:
+        """Recognize complete sequences and distinguish greeting-only readings."""
+        norm = normalize(text)
+        if not norm:
+            return False, False
+        # Literals and editable regexes can recognize the same token. Track each
+        # reachable boundary once so long loops followed by dialogue stay cheap.
+        isolated_only = {0}
+        with_known = set()
+        for start in range(len(norm)):
+            if start not in isolated_only and start not in with_known:
+                continue
+            for greeting in self.isolated_phrases:
+                if norm.startswith(greeting, start):
+                    end = start + len(greeting)
+                    if start in isolated_only:
+                        isolated_only.add(end)
+                    if start in with_known:
+                        with_known.add(end)
+            if self.pattern.match(norm, start):
+                for end in range(start + 1, len(norm) + 1):
+                    if self.pattern.fullmatch(norm, start, end):
+                        with_known.add(end)
+        return len(norm) in with_known, len(norm) in isolated_only
+
     def matches(self, text: str) -> bool:
-        return bool(self.pattern.fullmatch(normalize(text)))
+        return self.classify(text)[0]
+
+    def matches_isolated(self, text: str) -> bool:
+        return self.classify(text)[1]
 
 
 def load_phrase_catalog(language="", directory=None) -> PhraseCatalog:
@@ -39,9 +78,14 @@ def load_phrase_catalog(language="", directory=None) -> PhraseCatalog:
         raw = path.read_bytes()
         data = json.loads(raw.decode("utf-8-sig"))
         versions[path.stem] = data["version"]
-        isolated.update(normalize(text) for text in data.get("isolated_phrases", []))
-        patterns.extend(re.escape(normalize(text)) for text in data.get("phrases", []) if normalize(text))
+        isolated.update(norm for text in data.get("isolated_phrases", []) if (norm := normalize(text)))
+        patterns.extend(re.escape(norm) for text in data.get("phrases", []) if (norm := normalize(text)))
         patterns.extend(data.get("patterns", []))
         digest.update(path.name.encode("utf-8") + b"\0" + raw)
-    pattern = re.compile("(?:" + "|".join(patterns) + ")+" if patterns else r"(?!)")
-    return PhraseCatalog(pattern, digest.hexdigest(), versions, frozenset(isolated))
+    pattern = re.compile("|".join(dict.fromkeys(patterns)) if patterns else r"(?!)")
+    return PhraseCatalog(
+        pattern,
+        digest.hexdigest(),
+        versions,
+        frozenset(isolated),
+    )

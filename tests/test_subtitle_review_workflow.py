@@ -531,6 +531,10 @@ class ReviewAssistantUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "未完成重听"):
                     multipass_retranscribe_rows(str(media), rows)
 
+                qwen.return_value = {2: {"text": next_line}}
+                with self.assertRaisesRegex(RuntimeError, "未完成重听"):
+                    multipass_retranscribe_rows(str(media), rows)
+
                 qwen.return_value = {0: {"text": ""}}
                 no_candidate = multipass_retranscribe_rows(str(media), rows)[0]
                 self.assertEqual(no_candidate.candidates, [])
@@ -542,6 +546,25 @@ class ReviewAssistantUnitTests(unittest.TestCase):
                 self.assertEqual(result.recommended_text, "")
                 self.assertEqual([candidate.text for candidate in result.candidates], [current])
                 self.assertIn("扩窗±1s·Whisper", result.candidates[0].sources)
+
+                def crossing_srt(cmd, **_):
+                    clip = Path(cmd[1])
+                    if not clip.stem.endswith("-wide"):
+                        raise subprocess.CalledProcessError(1, cmd)
+                    clip.with_suffix(".srt").write_text(
+                        f"1\n00:00:00,700 --> 00:00:02,400\n{next_line}{current}\n", encoding="utf-8"
+                    )
+                    segment = {"text": next_line + current, "start": 0.7, "end": 2.4, "words": [
+                        {"word": next_line, "start": 0.7, "end": 1.0},
+                        {"word": current, "start": 1.1, "end": 1.8},
+                    ]}
+                    clip.with_suffix(".json").write_text(json.dumps({"segments": [segment]}), encoding="utf-8")
+
+                process.side_effect = crossing_srt
+                qwen.return_value = {}
+                result = multipass_retranscribe_rows(str(media), rows)[0]
+                self.assertTrue(result.decode_succeeded)
+                self.assertEqual([candidate.text for candidate in result.candidates], [current])
 
 
 class FiveStepWorkflowUITests(_IsolatedCase):
@@ -645,6 +668,27 @@ class FiveStepWorkflowUITests(_IsolatedCase):
             self.assertIs(home.stackedWidget.currentWidget(), home.video_synthesis_interface)
             self.assertTrue(ass_out.is_file())
             self.assertIn("你有全套吗？", ass_out.read_text(encoding="utf-8"))
+
+    def test_pending_translation_dialog_ignores_only_repeated_vocals(self):
+        review = SubtitleReviewInterface()
+        self._widgets.append(review)
+        review.workspace.task = SimpleNamespace(subtitle_config=SubtitleConfig(need_translate=True))
+        cfg.set(cfg.subtitle_layout, "原文在上", save=False)
+        review.model.update_all(ASRData([
+            ASRDataSeg("ああ ああああ", 0, 1000, segment_id="vocal"),
+            ASRDataSeg("ああ、本当ですか？", 1100, 2100, segment_id="dialogue"),
+        ]).to_json())
+
+        with patch("app.view.subtitle_review_interface.QMessageBox") as prompt_type:
+            prompt = prompt_type.return_value
+            translate, ignore, proceed, cancel = [object() for _ in range(4)]
+            prompt.addButton.side_effect = [translate, ignore, proceed, cancel]
+            prompt.clickedButton.return_value = ignore
+            self.assertFalse(review._confirm_untranslated_rows())
+
+        self.assertEqual(review.model._data["1"]["review_status"], "ignored")
+        self.assertNotEqual(review.model._data["2"].get("review_status"), "ignored")
+        self.assertTrue(review.workspace.dirty)
 
     def test_review_page_inline_gap_accept_dismiss_and_low_risk_fold(self):
         review = SubtitleReviewInterface()
@@ -1075,6 +1119,108 @@ class FiveStepWorkflowUITests(_IsolatedCase):
             self.assertEqual(dlg.table.columnCount(), 7)
             self.assertIn("破灭之刃", dlg.table.item(0, 6).text())
             self.assertEqual(len(dlg.findChildren(PrimaryPushButton)), 1)
+
+    def test_relisten_ranking_catches_short_loops_demotes_single_model_hallucinations_and_collapses_kana(self):
+        # 1) 1-2 char Whisper loops (e.g. 335-char はい、はい、...) must be flagged and lose to clean Qwen output
+        loop_335 = "はい、" * 110 + "はい。"
+        cands, best, _ = _rank_multipass_candidates(
+            [
+                ("常规原声·Whisper", loop_335),
+                ("轻声增强·Whisper", loop_335),
+                ("常规原声·Qwen", "はい。"),
+            ],
+            current_text="OK!",
+        )
+        self.assertEqual(best, "はい。")
+        self.assertFalse(cands[0].is_looping)
+        self.assertTrue(cands[1].is_looping)
+
+        # 2) Single-model Whisper hallucination loses to Qwen real speech, AND 90x trailing kana collapses cleanly
+        cands2, best2, _ = _rank_multipass_candidates(
+            [
+                ("常规原声·Whisper", "私はあなたを愛しています。"),
+                ("轻声增强·Whisper", "私はあなたを愛しています。"),
+                ("常规原声·Qwen", "気持ち、気持ちいい。" + "あ" * 90),
+            ],
+            current_text="行く!",
+        )
+        self.assertEqual(best2, "気持ち、気持ちいい。あああ…")
+        self.assertFalse(cands2[0].is_looping)
+
+        # 3) Single-model Whisper outro alone is NOT auto-recommended blindly
+        cands3, best3, note3 = _rank_multipass_candidates(
+            [("常规原声·Whisper", "お疲れ様でした。")],
+            current_text="お!",
+        )
+        self.assertEqual(best3, "")
+        self.assertIn("套话/幻觉", note3)
+        self.assertEqual(len(cands3), 1)
+
+        # 4) Cross-model agreement on real greeting (Whisper + Qwen both hear it) IS recommended
+        _, best4, _ = _rank_multipass_candidates(
+            [
+                ("常规原声·Whisper", "お疲れ様でした。"),
+                ("常规原声·Qwen", "お疲れ様でした。"),
+            ],
+            current_text="お!",
+        )
+        self.assertEqual(best4, "お疲れ様でした。")
+
+    def test_update_data_preserves_user_edited_origin_after_relisten_and_retranslate(self):
+        from app.components.subtitle_table_model import SubtitleTableModel
+
+        model = SubtitleTableModel(
+            {
+                "1": {
+                    "start_time": 1000,
+                    "end_time": 2500,
+                    "original_subtitle": "旧の誤認識",
+                    "translated_subtitle": "旧误译",
+                    "edit_origin": "llm",
+                    "review_status": "pending",
+                }
+            }
+        )
+        # Simulates accepting relisten source edit (sets edit_origin="user_edited")
+        model.setData(model.index(0, 2), "気持ち、気持ちいい。")
+        self.assertEqual(model._data["1"]["edit_origin"], "user_edited")
+
+        # Retranslating that row must NOT downgrade edit_origin back to "llm"
+        model.update_data({"1": "好舒服，太舒服了。"})
+        self.assertEqual(model._data["1"]["translated_subtitle"], "好舒服，太舒服了。")
+        self.assertEqual(model._data["1"]["edit_origin"], "user_edited")
+
+    def test_legacy_relisten_results_recompute_selection_and_keep_only_matching_glosses(self):
+        loop = "はい、" * 110 + "はい。"
+        tail = "気持ちいい。" + "あ" * 90
+        payload = dict(current_text="旧文", whisper_text=loop, qwen_text=tail, recommended_text=loop,
+                       candidates=[dict(text=loop, sources=["Whisper"], is_looping=False),
+                                   dict(text=tail, sources=["Qwen"], chinese_gloss="旧的长尾译文")])
+        mp = MultiPassRowResult.from_dict(payload)
+        self.assertEqual(mp.recommended_text, "気持ちいい。あああ…")
+        self.assertEqual(mp.to_row_result().qwen_text, mp.recommended_text)
+        self.assertFalse(mp.candidates[0].chinese_gloss)
+        self.assertTrue(mp.candidates[1].is_looping)
+        payload["qwen_text"] = "はい。"
+        payload["candidates"][1].update(text="はい。", chinese_gloss="是。")
+        restored = MultiPassRowResult.from_dict(payload)
+        self.assertEqual((restored.recommended_text, restored.candidates[0].chinese_gloss), ("はい。", "是。"))
+        self.assertEqual(RowRetranscribeResult.from_dict(payload).recommended_text, "はい。")
+        payload.update(qwen_text="", candidates=payload["candidates"][:1])
+        single = RowRetranscribeResult.from_dict(payload)
+        self.assertEqual(single.recommended_text, "")
+        self.assertEqual(single.to_multipass_result().recommended_text, "")
+        self.assertEqual(MultiPassRowResult.from_dict(payload).recommended_text, "")
+
+    def test_review_flags_flash_and_long_display_even_for_ordinary_character_counts(self):
+        rows = {
+            "1": dict(start_time=100, end_time=300, original_subtitle="行こう。"),
+            "2": dict(start_time=1000, end_time=18_800, original_subtitle="かわいそうね。"),
+            "3": dict(start_time=19_000, end_time=19_300, original_subtitle="うん。"),
+        }
+        items = build_review_queue(rows)
+        self.assertEqual([(it.row_index, it.category) for it in items],
+                         [(0, "alignment_anomaly"), (1, "alignment_anomaly")])
 
 
 if __name__ == "__main__":

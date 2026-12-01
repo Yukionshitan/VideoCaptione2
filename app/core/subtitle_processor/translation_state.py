@@ -32,6 +32,7 @@ from app.core.subtitle_processor.segment_identity import (
     apply_recovered_identities,
     ensure_segment_ids,
 )
+from app.core.utils.atomic_io import atomic_write_json as _atomic_write_json
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("translation_state")
@@ -271,28 +272,7 @@ def project_file_lock(path: Path):
 
 def atomic_write_json(path: Path, payload: Dict[str, Any], *, keep_backup: bool = True) -> None:
     """Crash-safe JSON write: temp file -> flush + fsync -> rotate .bak -> atomic os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(serialized)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if keep_backup and path.is_file():
-            bak_path = Path(str(path) + ".bak")
-            try:
-                shutil.copy2(path, bak_path)
-            except OSError as exc:
-                logger.warning("创建状态备份失败 %s: %s", bak_path, exc)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    _atomic_write_json(path, payload, indent=2, keep_backup=keep_backup, logger=logger)
 
 
 def _read_json_with_backup(path: Path) -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -328,6 +308,8 @@ class ProjectTranslationState:
     segments: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     recovered_from_backup: bool = False
     agent_review_dismissals: Set[str] = field(default_factory=set)
+    reviewed_subtitle: Dict[str, Any] = field(default_factory=dict)
+    target_language: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         payload = {
@@ -348,6 +330,10 @@ class ProjectTranslationState:
             payload["audio_sha256"] = self.audio_sha256
         if self.agent_review_dismissals:
             payload["agent_review_dismissals"] = sorted(self.agent_review_dismissals)
+        if self.reviewed_subtitle:
+            payload["reviewed_subtitle"] = self.reviewed_subtitle
+        if self.target_language:
+            payload["target_language"] = self.target_language
         return payload
 
     @classmethod
@@ -357,6 +343,7 @@ class ProjectTranslationState:
         if version > STATE_SCHEMA_VERSION:
             logger.warning("状态文件 schema_version=%s 高于当前版本 %s，按兼容模式读取", version, STATE_SCHEMA_VERSION)
         dismissals = data.get("agent_review_dismissals")
+        reviewed_subtitle = data.get("reviewed_subtitle")
         return cls(
             project_id=str(data.get("project_id", "")),
             project_label=str(data.get("project_label", "")),
@@ -370,7 +357,50 @@ class ProjectTranslationState:
             segments=dict(data.get("segments") or {}),
             recovered_from_backup=recovered_from_backup,
             agent_review_dismissals={key for key in dismissals if isinstance(key, str)} if isinstance(dismissals, list) else set(),
+            reviewed_subtitle=reviewed_subtitle if isinstance(reviewed_subtitle, dict) else {},
+            target_language=str(data.get("target_language") or "").strip(),
         )
+
+    def resolved_target_language(self, segments: Optional[Sequence[ASRDataSeg]] = None) -> str:
+        """Return persisted project target language, inferring from translated segments for legacy states."""
+        if self.target_language:
+            return self.target_language
+        counts: Dict[str, int] = {}
+        for seg in segments or ():
+            lang = str(getattr(seg, "translation_language", "") or "").strip()
+            if lang and getattr(seg, "translated_text", ""):
+                counts[lang] = counts.get(lang, 0) + 1
+        if counts:
+            return max(counts.items(), key=lambda item: item[1])[0]
+        for rec in self.segments.values():
+            if not isinstance(rec, dict):
+                continue
+            lang = str(rec.get("translation_language") or "").strip()
+            if lang and rec.get("translated_text"):
+                counts[lang] = counts.get(lang, 0) + 1
+        if counts:
+            return max(counts.items(), key=lambda item: item[1])[0]
+        return ""
+
+    def record_reviewed_subtitle(self, source: Path, output: Path, segment_ids: Sequence[str]) -> None:
+        self.reviewed_subtitle = {
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "output_path": str(output.resolve()),
+            "output_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+            "segment_ids": list(segment_ids),
+        }
+
+    def reviewed_output_for(self, source: Path) -> Optional[Path]:
+        record = self.reviewed_subtitle
+        output = record.get("output_path")
+        if not isinstance(output, str) or not output or not source.is_file():
+            return None
+        if hashlib.sha256(source.read_bytes()).hexdigest() != record.get("source_sha256"):
+            return None
+        target = Path(output)
+        if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == record.get("output_sha256"):
+            return target
+        return None
 
     def identity_matches(
         self,
@@ -740,6 +770,8 @@ class ProjectTranslationState:
                 "review_status": review_status,
                 "correction_decision": prev.get("correction_decision", "pending"),
                 "source_gap_id": seg.source_gap_id or prev.get("source_gap_id", ""),
+                "timing_origin": seg.timing_origin,
+                "source_word_ids": seg.source_word_ids,
                 "updated_at": now,
                 "revision_history": history,
             }
@@ -751,8 +783,9 @@ class ProjectTranslationState:
         *,
         force: bool = False,
         on_saved: Optional[Callable[[], None]] = None,
+        on_rollback: Optional[Callable[[], None]] = None,
     ):
-        """Check the revision and run on_saved after committing state, all under the project lock."""
+        """Commit state and run any publication or rollback hooks under the project lock."""
         with project_file_lock(path):
             disk, from_backup = _read_json_with_backup(path)
             if disk is None and (path.exists() or Path(str(path) + ".bak").exists()):
@@ -760,10 +793,15 @@ class ProjectTranslationState:
             revision = int(disk["state_revision"]) if disk and "state_revision" in disk else 0
             if not force and revision != self.state_revision:
                 raise StateConflictError(f"项目已被其他窗口修改，请重新打开并核对后保存：{path}")
-            yield
-            payload = self.to_dict()
-            payload["state_revision"] = revision + 1
-            atomic_write_json(path, payload, keep_backup=not from_backup)
+            try:
+                yield
+                payload = self.to_dict()
+                payload["state_revision"] = revision + 1
+                atomic_write_json(path, payload, keep_backup=not from_backup)
+            except BaseException:
+                if on_rollback is not None:
+                    on_rollback()
+                raise
             self.state_revision = revision + 1
             if on_saved is not None:
                 on_saved()
@@ -808,7 +846,81 @@ class ProjectTranslationState:
         )
 
 
-def load_review_subtitle(file_path, layout=None, *, video_path=None):
+def _restore_srt_orientation(data: ASRData, state: ProjectTranslationState) -> bool:
+    """Use saved bilingual rows as direction evidence when opening an SRT without a layout override."""
+    pairs = set()
+    for rec in state.segments.values():
+        if not isinstance(rec, dict):
+            continue
+        for variant in (rec, *rec.get("other_translations", {}).values()):
+            source, translation = variant.get("current_source_text"), variant.get("translated_text")
+            if source and translation and source != translation:
+                pairs.add((rec.get("start_ms"), rec.get("end_ms"), source, translation))
+    forward = reverse = False
+    for seg in data.segments:
+        if seg.translated_text and seg.review_status != "ignored":
+            start, end = seg.start_time, seg.end_time
+            forward |= (start, end, seg.text, seg.translated_text) in pairs
+            reverse |= (start, end, seg.translated_text, seg.text) in pairs
+    if reverse and not forward:
+        for seg in data.segments:
+            if seg.translated_text and seg.review_status != "ignored":
+                seg.text, seg.translated_text = seg.translated_text, seg.text
+        return True
+    return False
+
+
+def _legacy_reviewed_output(source: Path, video_path, state: ProjectTranslationState, raw: ASRData):
+    """Recover old projects only when a linked final file matches the whole frozen set."""
+    frozen = {sid for sid, rec in state.segments.items() if rec.get("review_status") == "frozen"}
+    if not frozen or not frozen.issubset({seg.segment_id for seg in raw.segments}):
+        return
+    stem = source.with_name(source.name[:-len(".raw.srt")])
+    locations = [stem.parent / f"{stem.name}{ext}" for ext in (".srt", ".ass")]
+    if video_path:
+        locations.insert(0, Path(video_path).with_suffix(".srt"))
+    for output in dict.fromkeys(locations):
+        if not output.is_file() or Path(resolve_project_source(str(output), video_path)).resolve() != source.resolve():
+            continue
+        try:
+            data = ASRData.from_subtitle_file(output)
+        except (OSError, ValueError):
+            continue
+        if output.suffix.lower() == ".srt":
+            _restore_srt_orientation(data, state)
+        active = [(seg.start_time, seg.end_time, seg.text, seg.translated_text) for seg in data.segments]
+        frozen_rows = ((sid, state.segments[sid]) for sid in frozen)
+        saved = {
+            (rec["start_ms"], rec["end_ms"], rec["current_source_text"], rec["translated_text"]): sid
+            for sid, rec in frozen_rows
+        }
+        if set(active) == saved.keys() and len(active) == len(frozen) == len(saved):
+            ignored = [seg.segment_id for seg in raw.segments if seg.review_status == "ignored"]
+            state.record_reviewed_subtitle(source, output, [saved[key] for key in active] + ignored)
+            return
+
+
+def _read_reviewed_rows(source: Path, state: ProjectTranslationState) -> Optional[ASRData]:
+    record = state.reviewed_subtitle
+    ids = record.get("segment_ids")
+    if not isinstance(ids, list) or any(not isinstance(sid, str) or sid not in state.segments for sid in ids):
+        return None
+    if hashlib.sha256(source.read_bytes()).hexdigest() != record.get("source_sha256"):
+        return None
+    rows = []
+    fields = ("corrected_text", "translation_note", "original_asr_text", "source_gap_id", "translation_basis",
+              "basis_text", "basis_text_hash", "basis_status", "edit_origin", "review_status",
+              "translation_language", "row_version", "timing_origin", "source_word_ids")
+    for sid in ids:
+        rec = state.segments[sid]
+        rows.append(ASRDataSeg(
+            rec["current_source_text"], rec["start_ms"], rec["end_ms"], rec["translated_text"],
+            segment_id=sid, **{field: rec[field] for field in fields if field in rec},
+        ))
+    return ASRData(rows)
+
+
+def load_review_subtitle(file_path, layout=None, *, video_path=None, include_source_layout=False, restore_reviewed=True):
     """Read the subtitle, gap sidecar, and saved revision under the same project lock."""
     from app.core.bk_asr.gap_review import is_saved_empty_subtitle, load_gap_store, restore_segment_links, sync_gap_records
     from app.core.subtitle_processor.subtitle_cleaner import recheck_ignored_cues
@@ -818,11 +930,29 @@ def load_review_subtitle(file_path, layout=None, *, video_path=None):
         state, loaded_path = ProjectTranslationState.load(str(file_path), video_path)
         if loaded_path != path:
             raise StateConflictError("项目关联发生变化，请重新打开字幕")
+        source = Path(file_path)
+        is_raw = source.name.casefold().endswith(".raw.srt")
         data = ASRData.from_subtitle_file(file_path, layout=layout, include_ignored=True)
         store = load_gap_store(file_path)
         if not data.segments and not is_saved_empty_subtitle(file_path, store):
             raise ValueError("字幕文件中没有有效字幕")
-    restore_segment_links(data.segments, store)
-    state.restore_into_segments(data.segments)
-    recheck_ignored_cues(data.segments)
-    return data, sync_gap_records(store["records"], data.segments), state, path
+        swapped = layout is None and not is_raw and source.suffix.casefold() == ".srt" and _restore_srt_orientation(data, state)
+        source_layout = (layout or ("译文在上" if swapped else "原文在上")) if any(
+            (seg.translated_text or "").strip() for seg in data.segments
+        ) else "仅原文"
+        restore_segment_links(data.segments, store)
+        state.restore_into_segments(data.segments)
+        recheck_ignored_cues(data.segments)
+        if restore_reviewed:
+            if is_raw and not state.reviewed_subtitle:
+                _legacy_reviewed_output(source, video_path, state, data)
+            reviewed = _read_reviewed_rows(source, state)
+            if reviewed is not None:
+                data = reviewed
+                output = state.reviewed_output_for(source)
+                if output is not None:
+                    store = load_gap_store(output)
+    result = data, sync_gap_records(store["records"], data.segments), state, path
+    if include_source_layout:
+        return (*result, source_layout)
+    return result

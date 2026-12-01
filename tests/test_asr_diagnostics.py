@@ -17,6 +17,8 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
+import isolated_app_data  # noqa: F401
+
 from app.core.bk_asr.asr_data import (
     ASRData,
     ASRDataSeg,

@@ -530,8 +530,8 @@ def sync_gap_records(records: Sequence[dict], subtitles: Sequence[ASRDataSeg]) -
     """Synchronize gap review records against current subtitles by stable source_gap_id."""
     by_gap_id: Dict[str, ASRDataSeg] = {}
     for seg in subtitles:
-        source_gap_id = getattr(seg, "source_gap_id", "") or ""
-        if source_gap_id:
+        raw_gap_id = str(getattr(seg, "source_gap_id", "") or "")
+        for source_gap_id in (part.strip() for part in raw_gap_id.split(",") if part.strip()):
             by_gap_id[source_gap_id] = seg
 
     synced: List[dict] = []

@@ -149,6 +149,19 @@ def agent_dismissal_key(item_id: str, batch_id: str) -> str:
     return item_id
 
 
+def is_user_edited_uncertain_row(seg: Optional[dict]) -> bool:
+    """Return True if a row was edited by the user and later explicitly flagged as uncertain."""
+    if not seg:
+        return False
+    if str(seg.get("review_status") or "").strip() == "frozen":
+        return False
+    origin = str(seg.get("edit_origin") or "").strip()
+    if origin not in ("user_edited", "user_requested"):
+        return False
+    lines = str(seg.get("translation_note") or "").splitlines()
+    return any(is_manual_review_flag(line) for line in lines)
+
+
 def is_row_protected_from_agent(
     seg: Optional[dict],
     *,
@@ -162,8 +175,7 @@ def is_row_protected_from_agent(
         return True
     origin = str(seg.get("edit_origin") or "").strip()
     if origin in ("user_edited", "user_requested"):
-        lines = str(seg.get("translation_note") or "").splitlines()
-        return not any(is_manual_review_flag(line) for line in lines)
+        return not is_user_edited_uncertain_row(seg)
     return False
 
 

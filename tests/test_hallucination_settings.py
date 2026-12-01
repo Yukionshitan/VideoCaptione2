@@ -335,12 +335,11 @@ class SettingsUITests(unittest.TestCase):
         from PyQt5.QtCore import QEventLoop, QTimer
         from qfluentwidgets import setTheme, Theme
         from app.components.hallucination_setting_group import HallucinationRecordsDialog
-        output = ROOT / "benchmarks/hallucination-settings/ui"
+        output = Path(self.enterContext(tempfile.TemporaryDirectory()))
         def settle_ui():
             loop = QEventLoop()
             QTimer.singleShot(300, loop.quit)
             loop.exec_()
-        output.mkdir(parents=True, exist_ok=True)
         group = self.group()
         group._reset()
         preview = QWidget()
