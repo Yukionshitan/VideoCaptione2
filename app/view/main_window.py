@@ -1,6 +1,6 @@
 import os
+import threading
 
-import psutil
 from PyQt5.QtCore import QSize, QThread, QUrl
 from PyQt5.QtGui import QDesktopServices, QIcon
 from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
@@ -14,7 +14,9 @@ from qfluentwidgets import (
 )
 
 from app.common.config import cfg
-from app.config import ASSETS_PATH
+from app.config import ASSETS_PATH, CACHE_PATH
+from app.core.storage.constants import CACHE_CONFIG
+from app.core.utils.cancellation import terminate_tracked_processes
 from app.thread.version_manager_thread import VersionManager
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.home_interface import HomeInterface
@@ -59,6 +61,9 @@ class MainWindow(FluentWindow):
         # 初始化导航界面
         self.initNavigation()
         self.splashScreen.finish()
+
+        # 后台静默清理过期缓存与孤立证据
+        self._start_background_cache_cleanup()
 
         # 注册退出处理， 清理进程
         import atexit
@@ -261,8 +266,37 @@ class MainWindow(FluentWindow):
             return True
         return False
 
+    @staticmethod
+    def _run_startup_cache_cleanup(cache_path=None):
+        """在后台清理过期缓存与孤立 ASR 证据，不阻塞启动，失败仅忽略。"""
+        target_dir = str(cache_path or CACHE_PATH)
+        db_file = os.path.join(target_dir, CACHE_CONFIG["db_filename"])
+        if not os.path.isfile(db_file):
+            return
+        manager = None
+        try:
+            from app.core.storage.cache_manager import CacheManager
+
+            manager = CacheManager(target_dir)
+            manager.cleanup_old_cache()
+            manager.prune_orphaned_asr_evidence()
+        except Exception:
+            pass
+        finally:
+            if manager is not None:
+                try:
+                    manager.db_manager.close()
+                except Exception:
+                    pass
+
+    def _start_background_cache_cleanup(self):
+        thread = threading.Thread(
+            target=self._run_startup_cache_cleanup,
+            name="startup-cache-cleanup",
+            daemon=True,
+        )
+        thread.start()
+
     def stop(self):
-        # 找到 FFmpeg 进程并关闭
-        process = psutil.Process(os.getpid())
-        for child in process.children(recursive=True):
-            child.kill()
+        # 仅终止应用登记的任务子进程，避免误杀系统打开的浏览器或文件夹等无关进程
+        terminate_tracked_processes(timeout=2.0)

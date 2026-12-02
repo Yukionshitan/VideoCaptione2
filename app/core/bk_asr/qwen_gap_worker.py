@@ -1,5 +1,6 @@
 """Optional CPU worker. Keep its ONNX runtime and NumPy out of the Qt process."""
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -8,7 +9,15 @@ from pathlib import Path
 
 
 def decode(model, manifest, output):
-    dependencies = Path(__file__).resolve().parents[3] / "AppData" / "gap-review-runtime"
+    data_root = os.environ.get("VIDEOCAPTIONER_DATA_ROOT")
+    default_deps = Path(__file__).resolve().parents[3] / "AppData" / "gap-review-runtime"
+    dependencies = (
+        Path(data_root) / "AppData" / "gap-review-runtime"
+        if data_root
+        else default_deps
+    )
+    if not dependencies.is_dir() and default_deps.is_dir():
+        dependencies = default_deps
     if dependencies.is_dir():
         sys.path.insert(0, str(dependencies))
     import numpy as np

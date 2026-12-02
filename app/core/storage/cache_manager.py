@@ -4,7 +4,7 @@ import json
 import logging
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional, TypeVar, Generic
-from sqlalchemy import and_
+from sqlalchemy import and_, exists
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -108,7 +108,7 @@ class CacheManager(BaseManager):
     def set_translation(
         self, text: str, translated_text: str, translator_type: str, **params
     ):
-        """设置翻译缓存"""
+        """设置翻译缓存（upsert，写失败仅记录日志以免中断已完成翻译）"""
         if not text or not translated_text:
             raise ValueError("Text and translated text cannot be empty")
         self._validate_translator_type(translator_type)
@@ -116,19 +116,28 @@ class CacheManager(BaseManager):
         hash_key = self._generate_hash(text, params)
         try:
             with self.db_manager.get_session() as session:
-                translation = TranslationCache(
-                    source_text=text,
-                    translated_text=translated_text,
-                    translator_type=translator_type,
-                    params=params,
-                    content_hash=hash_key,
+                existing = (
+                    session.query(TranslationCache)
+                    .filter_by(content_hash=hash_key, translator_type=translator_type)
+                    .first()
                 )
-                session.add(translation)
+                if existing is not None:
+                    existing.source_text = text
+                    existing.translated_text = translated_text
+                    existing.params = params
+                    existing.created_at = datetime.utcnow()
+                else:
+                    translation = TranslationCache(
+                        source_text=text,
+                        translated_text=translated_text,
+                        translator_type=translator_type,
+                        params=params,
+                        content_hash=hash_key,
+                    )
+                    session.add(translation)
                 session.commit()
-                # self.logger.info(f"Cached translation for {translator_type}")
         except Exception as e:
-            self.logger.error(f"Error setting translation cache: {str(e)}")
-            raise
+            self.logger.warning(f"Error setting translation cache: {str(e)}")
 
     def get_llm_result(self, prompt: str, model_name: str, **params) -> Optional[str]:
         """获取LLM结果缓存"""
@@ -150,26 +159,36 @@ class CacheManager(BaseManager):
             return None
 
     def set_llm_result(self, prompt: str, result: str, model_name: str, **params):
-        """设置LLM结果缓存"""
+        """设置LLM结果缓存（按 content_hash + model_name upsert，写失败仅记日志）"""
         if not prompt or not result or not model_name:
             raise ValueError("Prompt, result and model name cannot be empty")
 
         hash_key = self._generate_hash(prompt, params)
         try:
             with self.db_manager.get_session() as session:
-                llm_result = LLMCache(
-                    prompt=prompt,
-                    result=result,
-                    model_name=model_name,
-                    params=params,
-                    content_hash=hash_key,
+                existing = (
+                    session.query(LLMCache)
+                    .filter_by(content_hash=hash_key, model_name=model_name)
+                    .order_by(LLMCache.id.desc())
+                    .first()
                 )
-                session.add(llm_result)
+                if existing is not None:
+                    existing.prompt = prompt
+                    existing.result = result
+                    existing.params = params
+                    existing.created_at = datetime.utcnow()
+                else:
+                    llm_result = LLMCache(
+                        prompt=prompt,
+                        result=result,
+                        model_name=model_name,
+                        params=params,
+                        content_hash=hash_key,
+                    )
+                    session.add(llm_result)
                 session.commit()
-                # self.logger.info(f"Cached LLM result for {model_name}")
         except Exception as e:
-            self.logger.error(f"Error setting LLM cache: {str(e)}")
-            raise
+            self.logger.warning(f"Error setting LLM cache: {str(e)}")
 
     def get_segment_translation(self, cache_key: str) -> Optional[Dict[str, Any]]:
         """获取单条字幕级翻译缓存（按完整上下文快照指纹精确匹配）"""
@@ -334,29 +353,26 @@ class CacheManager(BaseManager):
 
         try:
             with self.db_manager.get_session() as session:
-                # 检查是否已存在相同的缓存
-                existing_cache = (
-                    session.query(ASRCache)
-                    .filter_by(crc32_hex=crc32_hex, asr_type=asr_type)
-                    .first()
+                now = datetime.utcnow()
+                stmt = insert(ASRCache).values(
+                    crc32_hex=crc32_hex,
+                    asr_type=asr_type,
+                    result_data=result_data,
+                    created_at=now,
+                    updated_at=now,
                 )
-                if existing_cache:
-                    session.query(ASRCache).filter_by(
-                        crc32_hex=crc32_hex, asr_type=asr_type
-                    ).update(
-                        {"result_data": result_data, "updated_at": datetime.utcnow()}
-                    )
-                else:
-                    asr_cache = ASRCache(
-                        crc32_hex=crc32_hex, asr_type=asr_type, result_data=result_data
-                    )
-                    session.add(asr_cache)
-
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["crc32_hex", "asr_type"],
+                    set_={
+                        "result_data": stmt.excluded.result_data,
+                        "updated_at": stmt.excluded.updated_at,
+                    },
+                )
+                session.execute(stmt)
                 session.commit()
                 self.logger.info(f"Cached ASR result for {asr_type}")
         except Exception as e:
-            self.logger.error(f"Error setting ASR cache: {str(e)}")
-            raise
+            self.logger.warning(f"Error setting ASR cache: {str(e)}")
 
     def get_asr_evidence(self, cache_key: str, asr_type: str) -> Optional[dict]:
         """获取与 ASR 缓存对应的完整三层证据轨"""
@@ -434,18 +450,19 @@ class CacheManager(BaseManager):
         """Delete ASREvidenceCache rows that no longer have a parent ASRCache entry."""
         try:
             with self.db_manager.get_session() as session:
-                live_keys = {
-                    (row.crc32_hex, row.asr_type)
-                    for row in session.query(ASRCache.crc32_hex, ASRCache.asr_type).all()
-                }
-                ev_rows = session.query(ASREvidenceCache).all()
-                removed = 0
-                for ev in ev_rows:
-                    if (ev.cache_key, ev.asr_type) not in live_keys:
-                        session.delete(ev)
-                        removed += 1
+                has_parent = exists().where(
+                    and_(
+                        ASRCache.crc32_hex == ASREvidenceCache.cache_key,
+                        ASRCache.asr_type == ASREvidenceCache.asr_type,
+                    )
+                )
+                removed = (
+                    session.query(ASREvidenceCache)
+                    .filter(~has_parent)
+                    .delete(synchronize_session=False)
+                )
                 session.commit()
-                return removed
+                return int(removed or 0)
         except Exception as e:
             self.logger.error(f"Error pruning orphaned ASR evidence cache: {str(e)}")
             return 0

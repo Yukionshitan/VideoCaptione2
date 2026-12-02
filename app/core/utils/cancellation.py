@@ -13,6 +13,53 @@ class TaskCancelled(Exception):
 
 
 _state = threading.local()
+_registry_lock = threading.Lock()
+_tracked_processes: list[subprocess.Popen] = []
+
+
+def register_task_process(process) -> None:
+    """Register a task-owned subprocess so exit cleanup only terminates app workers."""
+    with _registry_lock:
+        _tracked_processes[:] = [p for p in _tracked_processes if p.poll() is None]
+        if process not in _tracked_processes:
+            _tracked_processes.append(process)
+
+
+def terminate_tracked_processes(timeout: float = 2.0) -> int:
+    """Terminate all registered task subprocess trees without killing unrelated children (e.g. browsers)."""
+    with _registry_lock:
+        processes = list(_tracked_processes)
+        _tracked_processes.clear()
+    ps_targets = []
+    killed = 0
+    for proc in processes:
+        if proc.poll() is not None:
+            continue
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int):
+            try:
+                parent = psutil.Process(pid)
+                for child in parent.children(recursive=True):
+                    ps_targets.append(child)
+                    try:
+                        child.kill()
+                        killed += 1
+                    except psutil.Error:
+                        pass
+                ps_targets.append(parent)
+            except psutil.Error:
+                pass
+        try:
+            proc.kill()
+            killed += 1
+        except OSError:
+            pass
+    if ps_targets:
+        try:
+            psutil.wait_procs(ps_targets, timeout=timeout)
+        except psutil.Error:
+            pass
+    return killed
 
 
 def kill_process(process):
@@ -45,6 +92,7 @@ class CancellationToken:
             raise TaskCancelled("任务已取消")
 
     def track(self, process):
+        register_task_process(process)
         with self._lock:
             self._processes = [p for p in self._processes if p.poll() is None]
             self._processes.append(process)
@@ -101,6 +149,7 @@ def request(method, url, **kwargs):
 def start_process(*args, **kwargs):
     check_cancelled()
     process = subprocess.Popen(*args, **kwargs)
+    register_task_process(process)
     token = getattr(_state, "token", None)
     if token is not None:
         token.track(process)

@@ -165,7 +165,7 @@ class VideoInfoCard(CardWidget):
 
         self.progress_label = BodyLabel("0%", self.progress_widget)
         self.progress_label.setFont(mono_font(12, QFont.Medium))
-        self.progress_label.setToolTip(self.tr("语音识别进度；准备和异常片段复查期间显示当前阶段"))
+        self.progress_label.setToolTip(self.tr("显示人声分离或语音识别的当前阶段进度"))
         self.progress_label.setMinimumWidth(
             self.progress_label.fontMetrics().horizontalAdvance("100%")
         )
@@ -388,10 +388,14 @@ class VideoInfoCard(CardWidget):
     def on_transcript_progress(self, value, message):
         """更新转录进度"""
         value = max(0, min(int(value), 100))
-        status = re.sub(r"^\s*\d+(?:\.\d+)?\s*%\s*", "", message)
+        prefix = re.match(r"^\s*(\d{1,3})(?:\.\d+)?\s*%\s*", message)
+        status = message[prefix.end():] if prefix else message
+        if value == 0 and prefix:
+            value = min(int(prefix.group(1)), 100)
         reviewing = value == 99 and ("复查" in status or "复转写" in status)
-        self._set_progress_busy(value == 0 or reviewing)
-        self.progress_label.setText("复查中" if reviewing else ("—" if value == 0 else f"{value}%"))
+        preparing = value == 0 and not prefix
+        self._set_progress_busy(preparing or reviewing)
+        self.progress_label.setText("复查中" if reviewing else ("—" if preparing else f"{value}%"))
         self.progress_status.setText(status)
         self.progress_status.setToolTip(status)
         self.progress_ring.setValue(value)
@@ -736,7 +740,7 @@ class TranscriptionInterface(QWidget):
     def closeEvent(self, event):
         self.video_info_card.stop()
         for thread in tuple(self._info_threads):
-            thread.wait()
+            thread.wait(2000)
         super().closeEvent(event)
 
 

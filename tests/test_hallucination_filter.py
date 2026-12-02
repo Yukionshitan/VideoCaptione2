@@ -504,7 +504,7 @@ class HallucinationFilterTests(unittest.TestCase):
 
 class EngineMetadataTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(dir=ROOT / "_staging")
+        self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         folder = Path(self.directory.name)
         self.audio = folder / "source.wav"

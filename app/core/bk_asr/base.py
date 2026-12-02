@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -190,9 +191,12 @@ class BaseASR:
         # Persist raw ASR evidence BEFORE applying any experimental segmentation projection so
         # toggling `legacy` <-> `dp_experimental` reuses cached raw ASR without GPU re-execution.
         if self.use_cache and self._can_cache_result():
-            self.cache_manager.set_asr_result(
-                cache_key, self.__class__.__name__, resp_data
-            )
+            try:
+                self.cache_manager.set_asr_result(
+                    cache_key, self.__class__.__name__, resp_data
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Failed to persist ASR cache: %s", exc)
             self._save_cached_evidence(cache_key, raw_track)
 
         segments, projected_track = self._apply_segmentation_projection(raw_track, raw_segments)

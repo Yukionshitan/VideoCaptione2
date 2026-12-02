@@ -1023,8 +1023,7 @@ class ProjectService:
                 run_secondary=False,
             )
             try:
-                if report.telemetry.get("missing_speech_checked"):
-                    save_project_shadow_verifier(report, subtitle_path, media_path)
+                save_project_shadow_verifier(report, subtitle_path, media_path)
             except OSError:
                 pass
         else:

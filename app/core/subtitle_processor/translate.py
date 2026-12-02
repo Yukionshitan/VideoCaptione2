@@ -391,7 +391,12 @@ class BaseTranslator(ABC):
                 raise
             except Exception as e:
                 self._check_running()
-                if defer_overload and isinstance(e, BatchTransportError) and e.status_code in OVERLOAD_STATUSES:
+                if (
+                    defer_overload
+                    and isinstance(e, BatchTransportError)
+                    and getattr(e, "retryable", True)
+                    and e.status_code in OVERLOAD_STATUSES
+                ):
                     deferred.append((chunk, options))
                     continue
                 logger.error(f"翻译块失败：{str(e)}")
@@ -1234,10 +1239,33 @@ class OpenAITranslator(BaseTranslator):
             rows, issues = self._check_rows(raw, keys, sources, offset, key_at_pos=key_at_pos)
 
         auto_skipped_keys: Set[str] = set()
+        consecutive_single_failures = 0
+        single_fallback_breaker_limit = 4
+        breaker_tripped_err: Optional[Exception] = None
         for pos, key in key_at_pos.items():
             if key not in issues:
                 continue
             self._check_running()
+            if self.skip_failed and consecutive_single_failures >= single_fallback_breaker_limit:
+                auto_skipped_keys.add(key)
+                reason_detail = truncate_preview(
+                    str(breaker_tripped_err or "连续单行补翻失败触发熔断"), 80
+                )
+                row_err = RowFailure(
+                    row_key=key,
+                    stage="translate",
+                    reason=f"单行补翻熔断跳过（连续失败 {consecutive_single_failures} 行）：{reason_detail}",
+                    original_text=sources[pos],
+                    suggestion="当前模型连续返回无效结果，请检查模型/提示词后重试或手工补翻。",
+                )
+                rows[key] = make_translation_row(
+                    sources[pos],
+                    None,
+                    "",
+                    review_note=f"翻译失败已跳过（批次熔断）：{reason_detail}",
+                )
+                self._record_skipped([row_err])
+                continue
             source = trusted_anchors.get(key, sources[pos])
             if key in rows and issues[key].column == "translation":
                 source = rows[key].corrected_text
@@ -1251,6 +1279,7 @@ class OpenAITranslator(BaseTranslator):
                 )
                 proposed_corr = source if source != sources[pos].strip() else None
                 rows[key] = make_translation_row(sources[pos], proposed_corr, translated)
+                consecutive_single_failures = 0
             except (FatalAPIError, BatchTransportError):
                 raise
             except Exception as err:
@@ -1263,6 +1292,8 @@ class OpenAITranslator(BaseTranslator):
                     suggestion="可编辑该行原文后重试，或点击“跳过失败行并继续”先完成其余字幕。",
                 )
                 if self.skip_failed:
+                    consecutive_single_failures += 1
+                    breaker_tripped_err = err
                     auto_skipped_keys.add(key)
                     rows[key] = make_translation_row(
                         sources[pos],
@@ -1774,11 +1805,12 @@ class GoogleTranslator(BaseTranslator):
 
         for idx, text in subtitle_chunk.items():
             try:
+                lookup_text = text[:5000]  # google translate max length (read/write use identical key)
                 # 检查缓存
                 cache_params = {"target_language": target_lang}
                 cache_result = (
                     self.cache_manager.get_translation(
-                        text, TranslatorType.GOOGLE.value, **cache_params
+                        lookup_text, TranslatorType.GOOGLE.value, **cache_params
                     )
                     if self.use_cache
                     else None
@@ -1789,10 +1821,9 @@ class GoogleTranslator(BaseTranslator):
                     logger.info(f"使用缓存的Google翻译结果：{idx}")
                     continue
 
-                text = text[:5000]  # google translate max length
                 response = self.session.get(
                     self.endpoint,
-                    params={"tl": target_lang, "sl": "auto", "q": text},
+                    params={"tl": target_lang, "sl": "auto", "q": lookup_text},
                     headers=self.headers,
                     timeout=self.timeout,
                 )
@@ -1804,12 +1835,13 @@ class GoogleTranslator(BaseTranslator):
                 if re_result:
                     translated_text = html.unescape(re_result[0])
                     # 保存到缓存
-                    self.cache_manager.set_translation(
-                        text,
-                        translated_text,
-                        TranslatorType.GOOGLE.value,
-                        **cache_params,
-                    )
+                    if self.use_cache:
+                        self.cache_manager.set_translation(
+                            lookup_text,
+                            translated_text,
+                            TranslatorType.GOOGLE.value,
+                            **cache_params,
+                        )
                     result[idx] = translated_text
                 else:
                     result[idx] = "ERROR"
@@ -1879,11 +1911,12 @@ class BingTranslator(BaseTranslator):
         idx_map = []
 
         for idx, text in subtitle_chunk.items():
+            lookup_text = text[:5000]  # 限制文本长度，读写缓存使用相同 key
             # 检查缓存
             cache_params = {"target_language": target_lang}
             cache_result = (
                 self.cache_manager.get_translation(
-                    text, TranslatorType.BING.value, **cache_params
+                    lookup_text, TranslatorType.BING.value, **cache_params
                 )
                 if self.use_cache
                 else None
@@ -1893,7 +1926,7 @@ class BingTranslator(BaseTranslator):
                 result[idx] = cache_result
                 logger.debug(f"使用缓存的Bing翻译结果：{idx}")
             else:
-                texts_to_translate.append({"Text": text[:5000]})  # 限制文本长度
+                texts_to_translate.append({"Text": lookup_text})
                 idx_map.append(idx)
 
         if texts_to_translate:
@@ -1925,12 +1958,13 @@ class BingTranslator(BaseTranslator):
 
                     # 保存到缓存
                     original_text = texts_to_translate[i]["Text"]
-                    self.cache_manager.set_translation(
-                        original_text,
-                        translated_text,
-                        TranslatorType.BING.value,
-                        **{"target_language": target_lang},
-                    )
+                    if self.use_cache:
+                        self.cache_manager.set_translation(
+                            original_text,
+                            translated_text,
+                            TranslatorType.BING.value,
+                            **{"target_language": target_lang},
+                        )
 
                     result[idx] = translated_text
 
@@ -2016,9 +2050,10 @@ class DeepLXTranslator(BaseTranslator):
                 translated_text = payload["data"]
 
                 # 保存到缓存
-                self.cache_manager.set_translation(
-                    text, translated_text, TranslatorType.DEEPLX.value, **cache_params
-                )
+                if self.use_cache:
+                    self.cache_manager.set_translation(
+                        text, translated_text, TranslatorType.DEEPLX.value, **cache_params
+                    )
 
                 result[idx] = translated_text
             except Exception as e:

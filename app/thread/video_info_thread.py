@@ -44,6 +44,7 @@ class VideoInfoThread(QThread):
                 text=True,
                 encoding='utf-8',
                 errors='replace',
+                timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
             )
             info = result.stderr
@@ -132,6 +133,7 @@ class VideoInfoThread(QThread):
                 text=True, 
                 encoding='utf-8', 
                 errors='replace',
+                timeout=15,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
             )
             return result.returncode == 0

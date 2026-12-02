@@ -221,7 +221,7 @@ class FilterSettingsTests(unittest.TestCase):
             self.assertTrue(new.matches("別の文章"))
 
     def test_audit_is_persisted_and_bad_neighbor_file_does_not_break_viewer(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / "_staging") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             report = {"source": "日语视频.mp4", "decisions": [], "removed_cues": 2}
             write_report(Path(directory) / "valid.json", report)
             (Path(directory) / "bad.json").write_text("incomplete", encoding="utf-8")

@@ -47,10 +47,12 @@ class WhisperAPI(BaseASR):
         self.model = whisper_model
         self.language = language
         self.prompt = prompt
+        if self.language == "zh" and not self.prompt:
+            self.prompt = "你好，我们需要使用简体中文，以下是普通话的句子。"
         self.need_word_time_stamp = need_word_time_stamp
 
         logger.info(
-            f"初始化 WhisperCppASR: model={whisper_model}, language={language}, prompt={prompt}"
+            f"初始化 WhisperAPI: model={whisper_model}, language={language}, prompt={self.prompt}"
         )
         self.client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=120, max_retries=0)
 
@@ -73,7 +75,10 @@ class WhisperAPI(BaseASR):
 
     def _get_key(self) -> str:
         """获取缓存键值"""
-        return f"{self.crc32_hex}-{self.model}-{self.language}-{self.prompt}"
+        return (
+            f"{self.crc32_hex}-{self.base_url}-{self.model}-{self.language}-"
+            f"{int(bool(self.need_word_time_stamp))}-{self.prompt}"
+        )
 
     def _build_evidence_track(self, resp_data: dict, segments: list[ASRDataSeg]) -> ASREvidenceTrack:
         raw_words = []
@@ -103,11 +108,10 @@ class WhisperAPI(BaseASR):
     def _submit(self) -> dict:
         """提交音频进行识别"""
         try:
-            if self.language == "zh" and not self.prompt:
-                self.prompt = "你好，我们需要使用简体中文，以下是普通话的句子。"
             args = {}
             if self.need_word_time_stamp and "groq" not in self.base_url:
                 args["timestamp_granularities"] = ["word", "segment"]
+            lang = self.language if self.language and self.language != "auto" else None
             logger.info("开始识别音频...")
             completion = self.client.audio.transcriptions.create(
                 model=self.model,
@@ -115,7 +119,7 @@ class WhisperAPI(BaseASR):
                 response_format="verbose_json",
                 file=("audio.mp3", self.file_binary, "audio/mp3"),
                 prompt=self.prompt,
-                language=None,
+                language=lang,
                 **args,
             )
             logger.info("音频识别完成")

@@ -628,7 +628,7 @@ class FiveStepWorkflowUITests(_IsolatedCase):
             )
             with (
                 patch("app.view.subtitle_interface.InfoBar.success"),
-                patch("app.view.subtitle_interface.remember_media"),
+                patch("app.application.project_service.remember_media"),
                 patch.object(SubtitleInterface, "_prepare_audition"),
             ):
                 tr_page.set_task(task)
@@ -1131,7 +1131,9 @@ class FiveStepWorkflowUITests(_IsolatedCase):
             ],
             current_text="OK!",
         )
-        self.assertEqual(best, "はい。")
+        # A short Qwen-only silence template remains visible for audition.
+        self.assertEqual(best, "")
+        self.assertEqual(cands[0].text, "はい。")
         self.assertFalse(cands[0].is_looping)
         self.assertTrue(cands[1].is_looping)
 
@@ -1204,8 +1206,9 @@ class FiveStepWorkflowUITests(_IsolatedCase):
         payload["qwen_text"] = "はい。"
         payload["candidates"][1].update(text="はい。", chinese_gloss="是。")
         restored = MultiPassRowResult.from_dict(payload)
-        self.assertEqual((restored.recommended_text, restored.candidates[0].chinese_gloss), ("はい。", "是。"))
-        self.assertEqual(RowRetranscribeResult.from_dict(payload).recommended_text, "はい。")
+        self.assertEqual((restored.recommended_text, restored.candidates[0].chinese_gloss), ("", "是。"))
+        self.assertTrue(restored.needs_audition)
+        self.assertEqual(RowRetranscribeResult.from_dict(payload).recommended_text, "")
         payload.update(qwen_text="", candidates=payload["candidates"][:1])
         single = RowRetranscribeResult.from_dict(payload)
         self.assertEqual(single.recommended_text, "")

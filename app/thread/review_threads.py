@@ -183,6 +183,7 @@ class MultiPassRetranscribeThread(CancellableThread):
         custom_prompt: str = "",
         include_merged: bool = True,
         include_wide: bool = True,
+        targets_override=None,
         auto_chinese_gloss: bool = True,
         target_language: str = "",
     ):
@@ -195,6 +196,7 @@ class MultiPassRetranscribeThread(CancellableThread):
         self.custom_prompt = str(custom_prompt or "")
         self.include_merged = bool(include_merged)
         self.include_wide = bool(include_wide)
+        self.targets_override = targets_override
         self.auto_chinese_gloss = bool(auto_chinese_gloss)
         self.target_language = str(target_language or "")
         self._stop_event = threading.Event()
@@ -233,7 +235,7 @@ class MultiPassRetranscribeThread(CancellableThread):
 
     @cancellable_run
     def run(self):
-        from app.core.bk_asr.row_retranscriber import multipass_retranscribe_rows
+        from app.core.bk_asr.row_retranscriber import apply_multipass_context_ranking, multipass_retranscribe_rows
 
         try:
             mp_results = multipass_retranscribe_rows(
@@ -243,12 +245,13 @@ class MultiPassRetranscribeThread(CancellableThread):
                 progress=lambda pct, msg: self.progress.emit(min(85, int(pct * 0.85)), msg),
                 include_merged=self.include_merged,
                 include_wide=self.include_wide,
+                **({"targets_override": self.targets_override} if self.targets_override is not None else {}),
             )
             check_cancelled()
             if self.auto_chinese_gloss and mp_results and self.subtitle_config is not None:
                 reqs = []
                 for idx, item in enumerate(mp_results):
-                    cand_texts = [c.text for c in item.candidates if c.text][:4]
+                    cand_texts = [c.text for c in item.candidates if c.text and not c.is_looping][:5]
                     if not cand_texts:
                         continue
                     before, after, cur_tr = self._context_for_rows(
@@ -285,6 +288,7 @@ class MultiPassRetranscribeThread(CancellableThread):
                                 cand.chinese_gloss = entry.get("chinese", "")
                                 fit = entry.get("fit", "")
                                 note = entry.get("note", "")
+                                cand.fit = fit
                                 fit_zh = {
                                     "good": "契合剧情",
                                     "possible": "可能",
@@ -293,7 +297,7 @@ class MultiPassRetranscribeThread(CancellableThread):
                                 cand.fit_note = " · ".join(p for p in (fit_zh, note) if p)
             check_cancelled()
             self.progress.emit(100, f"多路重听完成（共 {len(mp_results)} 项）")
-            self.finished.emit(mp_results)
+            self.finished.emit([apply_multipass_context_ranking(item) for item in mp_results])
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))

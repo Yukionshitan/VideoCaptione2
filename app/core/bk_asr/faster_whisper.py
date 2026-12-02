@@ -1,5 +1,6 @@
 import codecs
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -25,7 +26,7 @@ from .hallucination_audit import AUDIT_DIRECTORY, changed_boundaries, write_repo
 from .japanese_segment_refiner import REFINER_VERSION, JapaneseSegmentRefiner
 from .qwen_runner import QWEN_MODEL_FOLDER_ALIASES, QwenLocalRunner, resolve_qwen_model_dir
 from .segmentation_router import POST_FILTER_RAW_PROJECTION_VERSION
-from app.config import BIN_PATH, MODEL_PATH
+from app.config import APPDATA_PATH, BIN_PATH, MODEL_PATH
 from app.core.entities import (
     SEGMENTATION_BACKEND_DP_EXPERIMENTAL,
     SEGMENTATION_BACKEND_LEGACY,
@@ -39,6 +40,10 @@ _CJK_PUNCT = r"、。，．！？…・"
 _NON_SPEECH_PREFIXES = ("【", "[", "(", "（")
 _CJK_INLINE_SPACE_RE = re.compile(
     rf"(?<=[{_CJK_CHAR}{_CJK_PUNCT}])[ \t]+(?=[{_CJK_CHAR}])"
+)
+_MDX_PROGRESS_RE = re.compile(
+    r"^\s*MDX\b[^:\r\n]*:\s*\d+(?:\.\d+)?\s*%\s*\|\s*(\d+)\s*/\s*(\d+)\s*\|",
+    re.I,
 )
 
 
@@ -60,6 +65,16 @@ def _parse_progress(output):
     return max(0, min(float(match.group(1)), 100))
 
 
+def _vocal_separation_status(output):
+    match = _MDX_PROGRESS_RE.match(output)
+    if not match:
+        return None
+    done, total = map(int, match.groups())
+    if total <= 0 or done > total:
+        return None
+    return f"{100 * done // total}% 人声分离（{done}/{total}）"
+
+
 def _read_output(stream):
     """Yield (text, complete) without waiting for another CR progress update."""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -71,7 +86,9 @@ def _read_output(stream):
             if line.strip():
                 yield line.strip(), True
         # Some engines refresh with a leading CR and no trailing newline.
-        if "audio seconds/s" in pending and _parse_progress(pending) is not None:
+        if _MDX_PROGRESS_RE.match(pending) or (
+            "audio seconds/s" in pending and _parse_progress(pending) is not None
+        ):
             yield pending.strip(), False
     pending += decoder.decode(b"", final=True)
     if pending.strip():
@@ -120,7 +137,7 @@ class FasterWhisperASR(BaseASR):
         super().__init__(audio_path, use_cache, segmentation_backend=segmentation_backend)
 
         # 基本参数
-        self.model_path = whisper_model
+        self.model_path = getattr(whisper_model, "value", whisper_model)
         self.model_dir = model_dir
         self.faster_whisper_program = faster_whisper_program
         self.need_word_time_stamp = need_word_time_stamp
@@ -132,7 +149,7 @@ class FasterWhisperASR(BaseASR):
         # VAD 参数
         self.vad_filter = vad_filter
         self.vad_threshold = vad_threshold
-        self.vad_method = vad_method
+        self.vad_method = getattr(vad_method, "value", vad_method)
 
         # 音频处理参数
         self.ff_mdx_kim2 = ff_mdx_kim2
@@ -937,6 +954,7 @@ class FasterWhisperASR(BaseASR):
                 oom = False
                 first_progress = None
                 last_progress = None
+                last_separation_status = None
                 self.process = start_process(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -949,6 +967,13 @@ class FasterWhisperASR(BaseASR):
                             tail.append(output)
                             oom = oom or self._is_oom(output)
                             logger.info(output)
+                        separation_status = _vocal_separation_status(output)
+                        if separation_status is not None:
+                            if separation_status != last_separation_status:
+                                # The percentage in the message is local to MDX. Recognition has not started.
+                                callback(0, separation_status)
+                                last_separation_status = separation_status
+                            continue
                         value = _parse_progress(output)
                         if value is not None:
                             if first_progress is None:
@@ -959,7 +984,9 @@ class FasterWhisperASR(BaseASR):
                                 last_progress = progress
                         elif last_progress is None:
                             lowered = output.lower()
-                            if "loading model" in lowered:
+                            if "audio filtering is in progress" in lowered:
+                                callback(0, "音频预处理中")
+                            elif "loading model" in lowered:
                                 callback(0, f"加载模型（{label}）")
                             elif "vad" in lowered:
                                 callback(0, f"检测语音（{label}）")
@@ -1019,15 +1046,84 @@ class FasterWhisperASR(BaseASR):
             "cuda_error_memory_allocation",
         ))
 
+    @staticmethod
+    def _file_content_fingerprint(path: Path) -> str:
+        """Fast content fingerprint (size + head/tail 64KB SHA-256) immune to mtime-only touches."""
+        try:
+            if not path.is_file():
+                return ""
+            size = path.stat().st_size
+            h = hashlib.sha256()
+            chunk = 65536
+            with path.open("rb") as fh:
+                h.update(fh.read(chunk))
+                if size > chunk:
+                    fh.seek(max(chunk, size - chunk))
+                    h.update(fh.read(chunk))
+            return f"{size}:{h.hexdigest()[:16]}"
+        except OSError:
+            return ""
+
+    def _model_file_fingerprint(self) -> str:
+        """Return fast content fingerprint of model.bin when available on disk."""
+        raw_model = str(self.model_path or "")
+        if not raw_model:
+            return ""
+        p = Path(raw_model)
+        selected = p.name.removeprefix("faster-whisper-")
+        model_root = Path(self.model_dir or MODEL_PATH)
+        for candidate in (
+            p / "model.bin",
+            model_root / f"faster-whisper-{selected}" / "model.bin",
+            model_root / p.name / "model.bin",
+        ):
+            fp = self._file_content_fingerprint(candidate)
+            if fp:
+                return fp
+        return ""
+
+    @classmethod
+    def _qwen_dir_fingerprint(cls, qwen_dir: Optional[Path]) -> str:
+        """Fingerprint all Qwen3-ASR ONNX weights and tokenizer files used by qwen_gap_worker."""
+        if qwen_dir is None:
+            return ""
+        root = Path(qwen_dir)
+        parts: List[str] = []
+        for rel in ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx"):
+            fp = cls._file_content_fingerprint(root / rel)
+            if fp:
+                parts.append(f"{rel}={fp}")
+        tok_dir = root / "tokenizer"
+        if tok_dir.is_dir():
+            try:
+                tok_files = sorted(p for p in tok_dir.rglob("*") if p.is_file())
+            except OSError:
+                tok_files = []
+            for p in tok_files:
+                fp = cls._file_content_fingerprint(p)
+                if fp:
+                    parts.append(f"{p.relative_to(root).as_posix()}={fp}")
+        elif tok_dir.is_file():
+            fp = cls._file_content_fingerprint(tok_dir)
+            if fp:
+                parts.append(f"tokenizer={fp}")
+        return "|".join(parts)
+
     def _identity_payload(self, *, native_words=False) -> str:
         cmd = self._build_command("", native_words=native_words)
         language = (self.language or "").split("-")[0].lower()
         qwen_dir = (self._resolve_verify_qwen_dir()
                     if self.hallucination_config.enabled and language in ("", "auto", "ja") else None)
+        qwen_fp = self._qwen_dir_fingerprint(qwen_dir)
+        has_pykakasi = (
+            importlib.util.find_spec("pykakasi") is not None
+            or (Path(APPDATA_PATH) / "gap-review-runtime" / "pykakasi").is_dir()
+        )
         return json.dumps(
             [cmd, self.program_info.fingerprint, self.auto_reduce_batch, FILTER_VERSION, REFINER_VERSION,
              self.hallucination_config.to_dict(), self.phrase_catalog.fingerprint,
-             str(self.repair_model), str(qwen_dir or ""),
+             str(self.repair_model), str(qwen_dir or ""), qwen_fp,
+             self._model_file_fingerprint(), has_pykakasi,
              "multi-file-repair-v2"],
             ensure_ascii=False, sort_keys=True,
         )

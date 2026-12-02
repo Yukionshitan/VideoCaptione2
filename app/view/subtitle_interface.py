@@ -1414,7 +1414,9 @@ class SubtitleInterface(QWidget):
 
     def on_subtitle_optimization_finished(self, video_path, output_path):
         worker = getattr(self, "subtitle_optimization_thread", None)
-        if worker is not None and worker.cancel_token.event.is_set():
+        saved_snapshot = getattr(worker, "saved_state_snapshot", None) if worker is not None else None
+        committed = isinstance(saved_snapshot, tuple)
+        if worker is not None and not committed and worker.cancel_token.event.is_set():
             self.on_subtitle_optimization_cancelled()
             return
         if getattr(worker, "saved_state_snapshot", None) is not None:
@@ -1447,10 +1449,15 @@ class SubtitleInterface(QWidget):
         if counts["corrected"]:
             notes.append(f"{counts['corrected']} 行有校正原文")
 
+        task_review_pref = getattr(self.task, "review_before_synthesis", None)
         should_pause_for_review = bool(
             getattr(self.task, "need_next_task", False)
             and video_path
-            and cfg.review_before_synthesis.value
+            and (
+                cfg.review_before_synthesis.value
+                if task_review_pref is None
+                else task_review_pref
+            )
         )
         if should_pause_for_review:
             self._pending_synthesis = (video_path, output_path)

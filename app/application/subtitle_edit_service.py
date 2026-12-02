@@ -254,32 +254,32 @@ class SubtitleEditService:
         updated_rows: List[int] = []
         guards = write_guards or {}
 
-        if merged_items:
-            merged = merged_items[0]
-            raw_source_rows = sorted({int(r) for r in (merged.get("source_rows") or ())})
-            if guards:
-                live_rows: List[int] = []
-                for orig_r in raw_source_rows:
-                    guard = guards.get(str(orig_r + 1))
+        # Resolve every group against the original row map before any structural edit.
+        data_list = list(self.model._data.values())
+        merged_by_first = {}
+        merged_members = set()
+        for merged in merged_items:
+            raw_rows = sorted(set(merged.get("source_rows") or ()))
+            source_rows = []
+            for orig in raw_rows:
+                row = int(orig)
+                if guards:
+                    guard = guards.get(str(row + 1))
                     if guard is None:
-                        return []
-                    live_key, _rej = self.workspace.validate_write_guard(
-                        guard,
-                        operation="retranscribe",
-                        check_translation_revision=False,
-                        allow_frozen=False,
-                        candidate_text=str(merged.get("text") or "").strip(),
+                        break
+                    key, _ = self.workspace.validate_write_guard(
+                        guard, operation="retranscribe", check_translation_revision=False,
+                        allow_frozen=False, candidate_text=str(merged.get("text") or ""),
                     )
-                    if live_key is None or not live_key.isdigit():
-                        return []
-                    live_rows.append(int(live_key) - 1)
-                source_rows = sorted(set(live_rows))
-            else:
-                source_rows = sorted({r for r in raw_source_rows if 0 <= r < self.model.rowCount()})
-            if not source_rows:
-                return []
-
-            data_list = list(self.model._data.values())
+                    if not key or not key.isdigit():
+                        break
+                    row = int(key) - 1
+                source_rows.append(row)
+            if (len(source_rows) < 2 or len(source_rows) != len(raw_rows)
+                    or source_rows != list(range(source_rows[0], source_rows[-1] + 1))
+                    or source_rows[0] < 0 or source_rows[-1] >= len(data_list)
+                    or merged_members.intersection(source_rows) or not str(merged.get("text") or "").strip()):
+                continue
             first_row = data_list[source_rows[0]]
             new_text = str(merged.get("text") or "").strip()
             new_translation = str(merged.get("translated_text") or "").strip()
@@ -292,6 +292,8 @@ class SubtitleEditService:
                 "edit_origin": "user_edited",
                 "review_status": "frozen" if new_translation else "pending",
             }
+            if merged.get("relisten_choice"):
+                merged_item["relisten_choice"] = dict(merged["relisten_choice"])
             if new_translation:
                 merged_item["translation_basis"] = "source"
                 merged_item["basis_text"] = new_text
@@ -312,22 +314,8 @@ class SubtitleEditService:
                         merged_gap_ids.append(gid)
             if merged_gap_ids:
                 merged_item["source_gap_id"] = ",".join(merged_gap_ids)
-            selected = set(source_rows)
-            new_data = {}
-            inserted_index = -1
-            for i, item in enumerate(data_list):
-                if i == source_rows[0]:
-                    inserted_index = len(new_data)
-                    new_data[str(inserted_index + 1)] = merged_item
-                elif i not in selected:
-                    new_data[str(len(new_data) + 1)] = item
-            self.workspace.structural_edit_occurred.emit()
-            self.workspace.dirty = True
-            self.model.update_all(new_data)
-            self._sync_gap_records_if_present()
-            if inserted_index >= 0:
-                updated_rows.append(inserted_index)
-            return updated_rows
+            merged_by_first[source_rows[0]] = merged_item
+            merged_members.update(source_rows)
 
         for item in single_items:
             row = int(item.get("row_index", -1))
@@ -348,7 +336,7 @@ class SubtitleEditService:
                 row = int(live_key) - 1
             elif item.get("segment_id"):
                 row = self.workspace.row_index_for_segment(str(item["segment_id"]))
-            if not (0 <= row < self.model.rowCount()):
+            if row in merged_members or not (0 <= row < self.model.rowCount()):
                 continue
             new_translation = str(item.get("translated_text") or "").strip()
             if new_translation:
@@ -361,7 +349,22 @@ class SubtitleEditService:
                 )
             else:
                 self.model.setData(self.model.index(row, 2), new_text)
+            if item.get("relisten_choice"):
+                self.model._data[str(row + 1)]["relisten_choice"] = dict(item["relisten_choice"])
             updated_rows.append(row)
+        if merged_by_first:
+            rows_changed = set(updated_rows) | merged_by_first.keys()
+            updated_rows = []
+            new_data = {}
+            for row, live_item in enumerate(self.model._data.values()):
+                if row in merged_members and row not in merged_by_first:
+                    continue
+                if row in rows_changed:
+                    updated_rows.append(len(new_data))
+                new_data[str(len(new_data) + 1)] = merged_by_first.get(row, live_item)
+            self.workspace.structural_edit_occurred.emit()
+            self.model.update_all(new_data)
+            self._sync_gap_records_if_present()
         if updated_rows:
             self.workspace.dirty = True
         return sorted(set(updated_rows))

@@ -45,7 +45,13 @@ def stage_transition(method):
 
 
 class BatchTask:
-    def __init__(self, file_path: str, task_type: BatchTaskType):
+    def __init__(
+        self,
+        file_path: str,
+        task_type: BatchTaskType,
+        *,
+        review_before_synthesis: Optional[bool] = None,
+    ):
         self.file_path = file_path
         self.task_type = task_type
         self.status = BatchTaskStatus.WAITING
@@ -57,6 +63,7 @@ class BatchTask:
         self.subtitle_output_path = None
         self.subtitle_config = None
         self.synthesis_config: Optional[SynthesisConfig] = None
+        self.review_before_synthesis: Optional[bool] = review_before_synthesis
         self.synthesis_only = False
         self.force_synthesis = False
         self.current_thread: Optional[QThread] = None
@@ -81,10 +88,18 @@ class BatchProcessThread(QThread):
         self._retiring_threads = set()
         self._thread_lock = threading.RLock()
 
+    @staticmethod
+    def _review_before_synthesis(batch_task: BatchTask) -> bool:
+        if batch_task.review_before_synthesis is not None:
+            return bool(batch_task.review_before_synthesis)
+        return bool(cfg.review_before_synthesis.value)
+
     def add_task(self, task: BatchTask):
         existing = self.current_tasks.get(task.file_path)
         if existing and existing.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING):
             return False
+        if task.review_before_synthesis is None:
+            task.review_before_synthesis = bool(cfg.review_before_synthesis.value)
         self.current_tasks[task.file_path] = task
         self.task_queue.put(task)
         if not self.isRunning():
@@ -357,7 +372,9 @@ class BatchProcessThread(QThread):
             if batch_task.current_thread in self.threads:
                 self.threads.remove(batch_task.current_thread)
 
-        # 转录完成后创建字幕任务，并锁定本次任务启动时的合成输出模式
+        # 转录完成后创建字幕任务，并锁定本次任务启动时的合成输出模式与审校策略
+        if batch_task.review_before_synthesis is None:
+            batch_task.review_before_synthesis = bool(cfg.review_before_synthesis.value)
         batch_task.source_subtitle_path = task.output_path
         batch_task.synthesis_config = SynthesisConfig(
             need_video=cfg.need_video.value,
@@ -371,6 +388,7 @@ class BatchProcessThread(QThread):
             batch_task.file_path,
             need_next_task=True,
             soft_subtitle=batch_task.synthesis_config.soft_subtitle,
+            stage_for_review=batch_task.review_before_synthesis,
         )
         batch_task.subtitle_output_path = subtitle_task.output_path
         batch_task.subtitle_config = subtitle_task.subtitle_config
@@ -536,7 +554,7 @@ class BatchProcessThread(QThread):
         latest_sub = self._resolve_latest_subtitle_for_synthesis(task)
         if not latest_sub:
             return False
-        if not force and cfg.review_before_synthesis.value and Path(latest_sub).is_file():
+        if not force and self._review_before_synthesis(task) and Path(latest_sub).is_file():
             remaining = self._find_remaining_untranslated_rows(task, latest_sub)
             if remaining:
                 task.status = BatchTaskStatus.NEEDS_REVIEW
@@ -565,7 +583,7 @@ class BatchProcessThread(QThread):
         latest_sub = self._resolve_latest_subtitle_for_synthesis(batch_task)
         if not latest_sub or not Path(latest_sub).is_file():
             raise FileNotFoundError(f"找不到可用于合成的字幕文件：{latest_sub}")
-        if not batch_task.force_synthesis and cfg.review_before_synthesis.value:
+        if not batch_task.force_synthesis and self._review_before_synthesis(batch_task):
             remaining = self._find_remaining_untranslated_rows(batch_task, latest_sub)
             if remaining:
                 batch_task.status = BatchTaskStatus.NEEDS_REVIEW
@@ -651,7 +669,7 @@ class BatchProcessThread(QThread):
         if subtitle_config is not None:
             batch_task.subtitle_config = subtitle_config
 
-        if cfg.review_before_synthesis.value and missing_keys:
+        if self._review_before_synthesis(batch_task) and missing_keys:
             batch_task.status = BatchTaskStatus.NEEDS_REVIEW
             batch_task.progress = 66
             batch_task.synthesis_only = True

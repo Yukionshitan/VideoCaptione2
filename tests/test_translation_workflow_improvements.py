@@ -328,7 +328,7 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
             patch("app.view.subtitle_interface.InfoBar.success"),
             patch("app.view.subtitle_interface.InfoBar.warning"),
             patch("app.view.subtitle_interface.InfoBar.error"),
-            patch("app.view.subtitle_interface.remember_media"),
+            patch("app.application.project_service.remember_media"),
             patch.object(SubtitleInterface, "_prepare_audition"),
         ]
         for p in self._info_patches:

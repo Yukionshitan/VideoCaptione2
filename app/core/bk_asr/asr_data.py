@@ -199,6 +199,7 @@ class ASRDataSeg:
         edit_origin: str = "", review_status: str = "",
         translation_language: str = "", row_version: int = 0,
         timing_origin: str = "", source_word_ids: Optional[List[str]] = None,
+        relisten_choice: Optional[dict] = None,
     ):
         self.text = text
         self.original_asr_text = original_asr_text
@@ -211,6 +212,7 @@ class ASRDataSeg:
         self.basis_text = basis_text
         self.basis_text_hash = basis_text_hash
         self.basis_status = basis_status
+        self.relisten_choice = dict(relisten_choice) if isinstance(relisten_choice, dict) else {}
         self.edit_origin = edit_origin
         self.review_status = review_status
         self.translation_language = translation_language
@@ -237,6 +239,7 @@ class ASRDataSeg:
             "basis_text_hash": self.basis_text_hash,
             "basis_status": self.basis_status,
             "edit_origin": self.edit_origin,
+            "relisten_choice": dict(self.relisten_choice),
             "review_status": self.review_status,
             "translation_language": self.translation_language,
             "row_version": self.row_version,
@@ -649,6 +652,8 @@ class ASRData:
                 result_json[str(i)]["basis_text_hash"] = segment.basis_text_hash
             if segment.basis_status:
                 result_json[str(i)]["basis_status"] = segment.basis_status
+            if segment.relisten_choice:
+                result_json[str(i)]["relisten_choice"] = dict(segment.relisten_choice)
             if segment.edit_origin:
                 result_json[str(i)]["edit_origin"] = segment.edit_origin
             if segment.translation_language:
@@ -936,6 +941,7 @@ class ASRData:
                 basis_text_hash=segment_data.get("basis_text_hash", ""),
                 basis_status=segment_data.get("basis_status", ""),
                 edit_origin=segment_data.get("edit_origin", ""),
+                relisten_choice=segment_data.get("relisten_choice"),
                 review_status=segment_data.get("review_status", ""),
                 translation_language=segment_data.get("translation_language", ""),
                 row_version=segment_data.get("row_version", 0),
@@ -962,8 +968,46 @@ class ASRData:
             end = sum(v * unit for v, unit in zip(parts[4:], units))
             segments.append(ASRDataSeg("\n".join(lines[2:]), start, end))
 
+        has_kana = any(
+            _writing_system(line) == "kana"
+            for seg in segments
+            for line in seg.text.splitlines()
+        )
+
+        _chinese_only_trad_chars = frozenset("們麼這沒裡怎")
+
+        def _looks_non_japanese_han(line: str) -> bool:
+            if _writing_system(line) != "han":
+                return False
+            if any(ch in _chinese_only_trad_chars for ch in line):
+                return True
+            try:
+                line.encode("cp932")
+                return False
+            except UnicodeEncodeError:
+                return True
+
+        def _script(line: str):
+            ws = _writing_system(line)
+            if has_kana and ws == "han":
+                return "zh_han" if _looks_non_japanese_han(line) else "ja_cjk"
+            if has_kana and ws == "kana":
+                return "ja_cjk"
+            return ws
+
         single_scripts = {_writing_system(seg.text) for seg in segments if "\n" not in seg.text} - {None}
         all_pairs = bool(segments) and all(seg.text.count("\n") == 1 for seg in segments)
+        has_file_bilingual_evidence = False
+        if layout is None:
+            pair_lines = [seg.text.splitlines() for seg in segments if seg.text.count("\n") == 1]
+            if any(
+                (s1 := _script(lines[0])) and (s2 := _script(lines[1])) and s1 != s2
+                for lines in pair_lines
+            ):
+                has_file_bilingual_evidence = True
+            elif all_pairs and not has_kana:
+                has_file_bilingual_evidence = True
+
         for index, seg in enumerate(segments):
             lines = seg.text.splitlines()
             if breaks is not None and len(breaks) == len(segments):
@@ -972,8 +1016,11 @@ class ASRData:
                 split = 1
             elif layout is None and len(lines) == 2:
                 # Without metadata, mixed files need evidence of two languages in this cue.
-                first, second = map(_writing_system, lines)
-                split = int(all_pairs or bool(first and second and first != second))
+                first, second = _script(lines[0]), _script(lines[1])
+                split = int(
+                    (all_pairs and has_file_bilingual_evidence)
+                    or bool(first and second and first != second)
+                )
             else:
                 split = 0
             if 0 < split < len(lines):

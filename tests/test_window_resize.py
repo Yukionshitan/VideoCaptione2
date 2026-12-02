@@ -8,10 +8,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from qt_test_support import application as qt_application
-os.environ.setdefault(
-    "QT_QPA_PLATFORM_PLUGIN_PATH",
-    str(ROOT / "runtime/Lib/site-packages/PyQt5/Qt5/plugins"),
-)
 
 from PyQt5.QtCore import QEventLoop, QPoint, QRect, QTimer, Qt
 from PyQt5.QtWidgets import QApplication, QStyle, QStyleOptionButton
@@ -46,11 +42,7 @@ class QtRuntimeTests(unittest.TestCase):
 class WindowResizeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        QApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
-        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-        cls.application = QApplication.instance() or QApplication([])
+        cls.application = qt_application
         items = [getattr(type(cfg), name) for name in dir(type(cfg))]
         cls.original = [(item, item.value) for item in items if hasattr(item, "serialize")]
         cls.save = patch.object(QConfig, "save")

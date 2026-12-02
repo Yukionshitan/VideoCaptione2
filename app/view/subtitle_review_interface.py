@@ -94,6 +94,7 @@ from app.core.bk_asr.gap_review import (
     save_gap_store,
     sync_gap_records,
 )
+from app.core.bk_asr.relisten_groups import group_relisten_rows
 from app.core.bk_asr.row_retranscriber import (
     MultiPassCandidate,
     MultiPassRowResult,
@@ -2184,13 +2185,10 @@ class SubtitleReviewInterface(QWidget):
                 break
         if hit is None:
             return None
+        # ProjectService already restored and ranked the cached readings.
+        # Rebind only the row coordinates; preserve single-pass agreement notes.
         mp = hit if isinstance(hit, MultiPassRowResult) else hit.to_multipass_result()
-        rebound = MultiPassRowResult.from_dict({
-            **mp.to_dict(),
-            "row_index": int(row_index),
-            "row_key": str(row_index + 1),
-            "source_rows": [int(row_index)],
-        })
+        rebound = replace(mp, row_index=row_index, row_key=str(row_index + 1), source_rows=(row_index,))
         self._multipass_cache[row_index] = (current_key, rebound)
         return (current_key, rebound)
 
@@ -2248,7 +2246,7 @@ class SubtitleReviewInterface(QWidget):
                 btn_row = QHBoxLayout()
                 btn_row.setContentsMargins(0, 2, 0, 0)
                 btn_row.setSpacing(6)
-                can_reuse_gloss = bool((cand.chinese_gloss or "").strip()) and is_chinese_target_language(
+                can_reuse_gloss = bool(cand.reusable_gloss) and is_chinese_target_language(
                     self.workspace.effective_target_language() or "简体中文"
                 )
                 if can_reuse_gloss:
@@ -2865,8 +2863,15 @@ class SubtitleReviewInterface(QWidget):
         payload: dict = {"is_merged": False, "row_index": row_index, "text": cleaned}
         target_lang = self.workspace.effective_target_language() or "简体中文"
         reused_gloss = ""
-        if (translated_text or "").strip() and is_chinese_target_language(target_lang):
-            reused_gloss = translated_text.strip()
+        cached = self._resolve_multipass_for_row(row_index)
+        candidate = cached[1].candidate_for(cleaned) if cached and cached[0] == expected_key else None
+        if candidate:
+            payload["relisten_choice"] = cached[1].choice_record(cleaned, explicit=True)
+        if translated_text:
+            retranslate = True
+        if (candidate and candidate.reusable_gloss and translated_text.strip() == candidate.reusable_gloss
+                and is_chinese_target_language(target_lang)):
+            reused_gloss = candidate.reusable_gloss
             payload["translated_text"] = reused_gloss
             payload["translation_language"] = target_lang
         updated = self._apply_retranscribed_rows([payload])
@@ -3226,6 +3231,15 @@ class SubtitleReviewInterface(QWidget):
             aud_act = Action(FIF.VOLUME, self.tr("试听此段原声"))
             aud_act.triggered.connect(self._audition_selected_item)
             menu.addAction(aud_act)
+            selected = items[0]
+            payload = [(it.row_index, "", it.start_ms, it.end_ms, "") for it in self._all_items
+                       if it.row_index >= 0 and not it.is_dismissed]
+            for group in group_relisten_rows(set(payload)):
+                if len(group) > 1 and any(row[0] == selected.row_index for row in group):
+                    group_act = Action(FIF.VOLUME, self.tr("试听相邻疑点"))
+                    group_act.triggered.connect(lambda _, a=group[0][2], b=max(row[3] for row in group): self.audition_span(a, b))
+                    menu.addAction(group_act)
+                    break
             menu.addSeparator()
 
         if corr_rows:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
@@ -18,13 +18,18 @@ from app.config import BIN_PATH, MODEL_PATH
 from app.core.bk_asr.faster_whisper import FasterWhisperASR, clean_cjk_inline_spaces
 from app.core.bk_asr.gap_verifier import (
     READINGS_AGREE,
+    QWEN_SILENCE_STEMS,
+    WHISPER_SILENCE_TEMPLATES,
+    whisper_stock_phrase,
+    japanese_relisten_catalog,
     _measure_pcm_metrics,
     _qwen_clips,
     _whisper_clips,
     compare_readings,
 )
 from app.core.bk_asr.qwen_runner import resolve_qwen_model_dir
-from app.core.bk_asr.hallucination_phrases import load_phrase_catalog, looks_looping, normalize
+from app.core.bk_asr.hallucination_phrases import looks_looping, normalize
+from app.core.bk_asr.relisten_groups import relisten_targets
 from app.core.entities import TranscribeConfig
 from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
@@ -32,21 +37,13 @@ from app.core.utils.logger import setup_logger
 logger = setup_logger("row_retranscriber")
 HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _TRAILING_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}[、。,.!?！？…ー〜~\s]*$")
-_JA_HALLUCINATION_CATALOG = None
-
-
-def _get_ja_phrase_catalog():
-    global _JA_HALLUCINATION_CATALOG
-    if _JA_HALLUCINATION_CATALOG is None:
-        _JA_HALLUCINATION_CATALOG = load_phrase_catalog("ja")
-    return _JA_HALLUCINATION_CATALOG
 
 
 def _is_hallucination_phrase(text: str) -> bool:
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    catalog = _get_ja_phrase_catalog()
+    catalog = japanese_relisten_catalog()
     return any(catalog.classify(cleaned))
 
 
@@ -97,11 +94,15 @@ class RowRetranscribeResult:
     audio_metrics: Optional[dict] = None
     chinese_gloss_map: Optional[dict] = None
     decode_succeeded: bool = True
+    member_spans: tuple = ()
+    baseline_text: str = ""
 
     def to_dict(self) -> dict:
         return {
             "kind": "row",
+            "baseline_text": self.baseline_text,
             "decode_succeeded": self.decode_succeeded,
+            "member_spans": list(self.member_spans),
             "row_index": int(self.row_index),
             "row_key": str(self.row_key),
             "start_ms": int(self.start_ms),
@@ -129,8 +130,10 @@ class RowRetranscribeResult:
         recommended, note = _choose_recommended(whisper, qwen, agreement, current)
         if recommended == (data.get("recommended_text") or "") and previous_note:
             note = previous_note
-        return cls(
+        result = cls(
+            baseline_text=_sanitize_trailing_kana_loop(data.get("baseline_text") or data.get("recommended_text") or recommended),
             row_index=int(data.get("row_index", -1)),
+            member_spans=tuple(tuple(v) for v in data.get("member_spans") or ()),
             row_key=str(data.get("row_key") or ""),
             start_ms=int(data.get("start_ms", 0)),
             end_ms=int(data.get("end_ms", 0)),
@@ -146,6 +149,13 @@ class RowRetranscribeResult:
             audio_metrics=dict(data["audio_metrics"]) if isinstance(data.get("audio_metrics"), dict) else None,
             chinese_gloss_map=dict(data["chinese_gloss_map"]) if isinstance(data.get("chinese_gloss_map"), dict) else None,
         )
+
+        return result.with_context_ranking()
+
+    def with_context_ranking(self):
+        mp = self.to_multipass_result()
+        return replace(self, baseline_text=mp.baseline_text, recommended_text=mp.recommended_text,
+                       status_note=mp.status_note)
 
     def to_multipass_result(self) -> "MultiPassRowResult":
         """Wrap a single-pass dual-model result as MultiPassRowResult for unified inspector display."""
@@ -168,7 +178,9 @@ class RowRetranscribeResult:
             if isinstance(g, dict):
                 cand.chinese_gloss = str(g.get("chinese") or "")
                 cand.fit_note = str(g.get("note") or "")
-        return MultiPassRowResult(
+                cand.fit = str(g.get("fit") or "")
+        ranked = apply_multipass_context_ranking(MultiPassRowResult(
+            baseline_text=self.baseline_text or self.recommended_text,
             row_index=self.row_index,
             row_key=self.row_key,
             start_ms=self.start_ms,
@@ -182,8 +194,14 @@ class RowRetranscribeResult:
             decode_succeeded=self.decode_succeeded,
             is_merged=self.is_merged,
             source_rows=self.source_rows,
+            member_spans=self.member_spans,
             audio_metrics=self.audio_metrics,
-        )
+        ))
+        if (self.status_note and not ranked.needs_audition
+                and ranked.recommended_text == self.recommended_text
+                and not any(c.context_fit for c in cands)):
+            return replace(ranked, status_note=self.status_note)
+        return ranked
 
 
 def relisten_span_key(
@@ -362,6 +380,7 @@ def retranscribe_subtitle_rows(
     pad_ms: int = 300,
     boost_audio: bool = False,
     include_merged: bool = True,
+    targets_override=None,
 ) -> List[RowRetranscribeResult]:
     """Re-transcribe selected subtitle rows locally using Faster-Whisper + Qwen3-ASR.
 
@@ -373,43 +392,12 @@ def retranscribe_subtitle_rows(
         return []
 
     check_cancelled()
-    items = sorted(rows_payload, key=lambda item: (item[0], item[2]))
-    targets: List[dict] = []
-
-    # When multiple contiguous rows are selected (e.g. a 4-line hallucination block spanning <= 45s),
-    # also decode the merged continuous span so the user can replace the whole hallucinated block at once.
-    if include_merged and len(items) >= 2:
-        row_indices = [item[0] for item in items]
-        contiguous = row_indices == list(range(row_indices[0], row_indices[-1] + 1))
-        merged_start = min(item[2] for item in items)
-        merged_end = max(item[3] for item in items)
-        if contiguous and 0 < (merged_end - merged_start) <= 45_000:
-            merged_key = f"{items[0][1]}–{items[-1][1]} (合并整段)"
-            merged_current = " / ".join(dict.fromkeys(item[4].strip() for item in items if item[4].strip()))
-            targets.append(
-                {
-                    "row_index": -1,
-                    "row_key": merged_key,
-                    "start_ms": merged_start,
-                    "end_ms": merged_end,
-                    "current_text": merged_current,
-                    "is_merged": True,
-                    "source_rows": tuple(row_indices),
-                }
-            )
-
-    for row_index, row_key, start_ms, end_ms, current_text in items:
-        targets.append(
-            {
-                "row_index": row_index,
-                "row_key": str(row_key),
-                "start_ms": int(start_ms),
-                "end_ms": int(end_ms),
-                "current_text": str(current_text or ""),
-                "is_merged": False,
-                "source_rows": (row_index,),
-            }
-        )
+    planned = targets_override if targets_override is not None else relisten_targets(rows_payload, include_merged)
+    targets = [t for t in planned if not t.get("audition_only")]
+    deferred = [audition_placeholder(t, multipass=False)
+                for t in planned if t.get("audition_only")]
+    if not targets:
+        return deferred
 
     results: List[RowRetranscribeResult] = []
     with tempfile.TemporaryDirectory(prefix="caption-row-relisten-") as tmp_dir:
@@ -487,6 +475,7 @@ def retranscribe_subtitle_rows(
                     agreement=score,
                     is_merged=target["is_merged"],
                     source_rows=target["source_rows"],
+                    member_spans=tuple(target.get("member_spans", ())),
                     audio_metrics=clip.get("metrics"),
                 )
             )
@@ -495,7 +484,7 @@ def retranscribe_subtitle_rows(
         raise RuntimeError("本地模型未完成重听，请检查日志和模型配置后重试")
     if progress:
         progress(100, f"重听完成，共 {len(results)} 项结果")
-    return results
+    return results + deferred
 
 
 @dataclass
@@ -508,6 +497,26 @@ class MultiPassCandidate:
     is_looping: bool = False
     chinese_gloss: str = ""
     fit_note: str = ""
+    fit: str = ""
+
+    @property
+    def context_fit(self):
+        if self.fit in ("good", "possible", "unlikely"):
+            return self.fit
+        prefix = self.fit_note.split(" · ", 1)[0]
+        return {"契合剧情": "good", "可能": "possible", "不太通顺/疑幻觉": "unlikely"}.get(prefix, "")
+
+    @property
+    def risky(self):
+        return self.context_fit == "unlikely" or self.is_looping or _single_model_stock(self)
+
+    @property
+    def reusable_gloss(self):
+        if self.risky:
+            return ""
+        if re.search(r"[ぁ-ゖァ-ヺヽヾゝゞｦ-ﾝ]", self.chinese_gloss):
+            return ""
+        return self.chinese_gloss.strip()
 
     @property
     def source_label(self) -> str:
@@ -521,6 +530,7 @@ class MultiPassCandidate:
             "is_looping": bool(self.is_looping),
             "chinese_gloss": str(self.chinese_gloss or ""),
             "fit_note": str(self.fit_note or ""),
+            "fit": self.context_fit,
         }
 
     @classmethod
@@ -532,6 +542,7 @@ class MultiPassCandidate:
             is_looping=bool(data.get("is_looping", False)),
             chinese_gloss=str(data.get("chinese_gloss") or ""),
             fit_note=str(data.get("fit_note") or ""),
+            fit=str(data.get("fit") or ""),
         )
 
 
@@ -553,11 +564,17 @@ class MultiPassRowResult:
     source_rows: Tuple[int, ...] = ()
     audio_metrics: Optional[dict] = None
     decode_succeeded: bool = True
+    member_spans: tuple = ()
+    baseline_text: str = ""
+    needs_audition: bool = False
 
     def to_dict(self) -> dict:
         return {
             "kind": "multipass",
+            "baseline_text": self.baseline_text,
+            "needs_audition": self.needs_audition,
             "decode_succeeded": self.decode_succeeded,
+            "member_spans": list(self.member_spans),
             "row_index": int(self.row_index),
             "row_key": str(self.row_key),
             "start_ms": int(self.start_ms),
@@ -588,9 +605,12 @@ class MultiPassRowResult:
         )
         by_text = {}
         by_norm = {}
+        rejected_cleaned = set()
         for c in saved:
-            if not (c.chinese_gloss or c.fit_note):
+            if not (c.chinese_gloss or c.fit_note or c.fit):
                 continue
+            if c.context_fit == "unlikely":
+                rejected_cleaned.add(normalize(_sanitize_trailing_kana_loop(c.text)))
             by_text[c.text] = c
             # Only preserve cached gloss across spacing/punctuation cleanup (same normalized text),
             # never reuse a stale gloss whose source had a 90x trailing kana loop truncated away.
@@ -602,12 +622,17 @@ class MultiPassRowResult:
             if src is not None:
                 cand.chinese_gloss = src.chinese_gloss
                 cand.fit_note = src.fit_note
-        return cls(
+                cand.fit = src.context_fit
+            elif normalize(cand.text) in rejected_cleaned:
+                cand.fit = "unlikely"
+        return apply_multipass_context_ranking(cls(
             row_index=int(data.get("row_index", -1)),
+            member_spans=tuple(tuple(v) for v in data.get("member_spans") or ()),
             row_key=str(data.get("row_key") or ""),
             start_ms=int(data.get("start_ms", 0)),
             end_ms=int(data.get("end_ms", 0)),
             current_text=current,
+            baseline_text=_sanitize_trailing_kana_loop(data.get("baseline_text") or data.get("recommended_text") or recommended),
             candidates=cands,
             whisper_text=whisper,
             qwen_text=qwen,
@@ -617,7 +642,16 @@ class MultiPassRowResult:
             is_merged=bool(data.get("is_merged", False)),
             source_rows=tuple(int(r) for r in (data.get("source_rows") or ())),
             audio_metrics=dict(data["audio_metrics"]) if isinstance(data.get("audio_metrics"), dict) else None,
-        )
+        ))
+
+    def candidate_for(self, text):
+        key = normalize(text)
+        return next((c for c in self.candidates if key and normalize(c.text) == key), None)
+
+    def choice_record(self, text, *, explicit):
+        candidate = self.candidate_for(text)
+        return {"text": text, "explicit": explicit, "high_risk": bool(
+            candidate and (candidate.risky or self.needs_audition))}
 
     def to_row_result(self) -> RowRetranscribeResult:
         """Convert to `RowRetranscribeResult` for seamless display in `RowRetranscribeDialog`."""
@@ -635,8 +669,78 @@ class MultiPassRowResult:
             agreement=None,
             is_merged=self.is_merged,
             source_rows=self.source_rows,
+            member_spans=self.member_spans,
             audio_metrics=self.audio_metrics,
         )
+
+
+def _single_model_stock(candidate):
+    norm = normalize(candidate.text)
+    # Legacy wide-only readings have no parent segment in their cache. Even a
+    # second untimed wide reading cannot locate a template fragment in this row.
+    wide_only = bool(candidate.sources) and all("扩窗" in src for src in candidate.sources)
+    if wide_only and len(norm) >= 2 and any(
+        phrase != norm and (phrase.startswith(norm) or phrase.endswith(norm))
+        for phrase in WHISPER_SILENCE_TEMPLATES
+    ):
+        return True
+    families = _model_families(candidate.sources)
+    if {"whisper", "qwen"} <= families:
+        return False
+    if "whisper" in families:
+        return whisper_stock_phrase(candidate.text)
+    return _is_hallucination_phrase(candidate.text) or ("qwen" in families and norm in QWEN_SILENCE_STEMS)
+
+
+def _candidate_priority(c):
+    fit_order = {"good": 0, "possible": 1, "": 2, "unlikely": 3}
+    return (c.is_looping, _single_model_stock(c), c.matches_rejected,
+            fit_order[c.context_fit], -len(_model_families(c.sources)), -len(c.sources))
+
+
+def audition_placeholder(target, *, multipass):
+    fields = {k: v for k, v in target.items() if k != "audition_only"}
+    fields.update(decode_succeeded=False, status_note="需试听：此碎行随相邻整段重听，可单独编辑")
+    if multipass:
+        return MultiPassRowResult(**fields, needs_audition=True)
+    return RowRetranscribeResult(**fields)
+
+
+def apply_multipass_context_ranking(result):
+    """Apply the same recommendation policy to live results and restored evidence."""
+    ranked = sorted(result.candidates, key=_candidate_priority)
+    baseline = result.baseline_text or result.recommended_text
+    original = next((c for c in ranked if normalize(c.text) == normalize(baseline)), None)
+    withdrawn = original is not None and original.context_fit == "unlikely"
+    eligible = [c for c in ranked if not c.is_looping and not c.matches_rejected
+                and not _single_model_stock(c) and c.context_fit != "unlikely"]
+    if not result.decode_succeeded:
+        eligible = []
+    best = next((c for c in eligible if not withdrawn or c.context_fit == "good"), None)
+    audition = best is None or (withdrawn and not {"whisper", "qwen"} <= _model_families(best.sources))
+    note = result.status_note
+    if best and audition:
+        note = "需试听：原推荐已撤回，置顶候选仅有单模型支持"
+    elif best:
+        note = f"多路重听找到 {len(eligible)} 个新候选（优先：{best.source_label}）"
+    elif any(c.matches_rejected and c.context_fit == "good" for c in ranked):
+        note = "需试听：旧原文更契合语境，可试听后保留"
+    elif withdrawn or any(c.context_fit == "unlikely" for c in ranked):
+        note = "需试听：已撤回可疑推荐"
+
+    def family_text(family):
+        if not result.decode_succeeded:
+            return ""
+        # A withdrawn reading can still be heard, compared and explicitly selected.
+        for pool in (eligible, ranked):
+            for c in pool:
+                if not c.is_looping and family in _model_families(c.sources):
+                    return c.text
+        return ""
+
+    return replace(result, candidates=ranked, baseline_text=baseline,
+                   recommended_text=best.text if best else "", needs_audition=audition,
+                   status_note=note, whisper_text=family_text("whisper"), qwen_text=family_text("qwen"))
 
 
 def _rank_multipass_candidates(
@@ -646,7 +750,6 @@ def _rank_multipass_candidates(
     """Deduplicate, demote exact matches to rejected `current_text`, and pick best novel candidate."""
     cur_norm = normalize(current_text)
     by_norm: dict[str, MultiPassCandidate] = {}
-    order: List[str] = []
 
     for label, text in raw_entries:
         cleaned = _sanitize_trailing_kana_loop(text)
@@ -662,7 +765,6 @@ def _rank_multipass_candidates(
                 is_looping=looks_looping(cleaned),
             )
             by_norm[key] = cand
-            order.append(key)
         else:
             if label not in existing.sources:
                 existing.sources.append(label)
@@ -670,26 +772,14 @@ def _rank_multipass_candidates(
             if len(cleaned) > len(existing.text):
                 existing.text = cleaned
 
-    def _is_single_model_hallucination(cand: MultiPassCandidate) -> bool:
-        return _is_hallucination_phrase(cand.text) and len(_model_families(cand.sources)) <= 1
-
-    candidates = [by_norm[k] for k in order]
-    candidates.sort(
-        key=lambda c: (
-            1 if c.is_looping else 0,
-            1 if _is_single_model_hallucination(c) else 0,
-            1 if c.matches_rejected else 0,
-            -len(_model_families(c.sources)),
-            -len(c.sources),
-        )
-    )
+    candidates = sorted(by_norm.values(), key=_candidate_priority)
 
     if not candidates:
         return [], "", "当前时段未获得文字候选，可试听原声确认"
 
     novel = [
         c for c in candidates
-        if not c.matches_rejected and not c.is_looping and not _is_single_model_hallucination(c)
+        if not c.matches_rejected and not c.is_looping and not _single_model_stock(c)
     ]
     if novel:
         best = novel[0]
@@ -705,7 +795,7 @@ def _rank_multipass_candidates(
 
     halluc_only = [
         c for c in candidates
-        if not c.matches_rejected and not c.is_looping and _is_single_model_hallucination(c)
+        if not c.matches_rejected and not c.is_looping and _single_model_stock(c)
     ]
     if halluc_only:
         return (
@@ -725,6 +815,7 @@ def multipass_retranscribe_rows(
     *,
     include_merged: bool = True,
     include_wide: bool = True,
+    targets_override=None,
 ) -> List[MultiPassRowResult]:
     """Run batched multi-pass local re-transcription (standard + speechnorm + widened window)
     loading Faster-Whisper and Qwen3-ASR at most ONCE across all rows and passes.
@@ -735,39 +826,12 @@ def multipass_retranscribe_rows(
         return []
 
     check_cancelled()
-    items = sorted(rows_payload, key=lambda item: (item[0], item[2]))
-    targets: List[dict] = []
-
-    if include_merged and len(items) >= 2:
-        row_indices = [item[0] for item in items]
-        contiguous = row_indices == list(range(row_indices[0], row_indices[-1] + 1))
-        merged_start = min(item[2] for item in items)
-        merged_end = max(item[3] for item in items)
-        if contiguous and 0 < (merged_end - merged_start) <= 45_000:
-            targets.append(
-                {
-                    "row_index": -1,
-                    "row_key": f"{items[0][1]}–{items[-1][1]} (合并整段)",
-                    "start_ms": merged_start,
-                    "end_ms": merged_end,
-                    "current_text": " / ".join(dict.fromkeys(item[4].strip() for item in items if item[4].strip())),
-                    "is_merged": True,
-                    "source_rows": tuple(row_indices),
-                }
-            )
-
-    for row_index, row_key, start_ms, end_ms, current_text in items:
-        targets.append(
-            {
-                "row_index": row_index,
-                "row_key": str(row_key),
-                "start_ms": int(start_ms),
-                "end_ms": int(end_ms),
-                "current_text": str(current_text or ""),
-                "is_merged": False,
-                "source_rows": (row_index,),
-            }
-        )
+    planned = targets_override if targets_override is not None else relisten_targets(rows_payload, include_merged)
+    targets = [t for t in planned if not t.get("audition_only")]
+    deferred = [audition_placeholder(t, multipass=True)
+                for t in planned if t.get("audition_only")]
+    if not targets:
+        return deferred
 
     pass_specs: List[Tuple[str, str, int, bool]] = [
         ("std", "常规原声", 300, False),
@@ -829,8 +893,6 @@ def multipass_retranscribe_rows(
             qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
 
         per_target_entries: dict[int, List[Tuple[str, str]]] = {i: [] for i in range(len(targets))}
-        per_target_w: dict[int, str] = {}
-        per_target_q: dict[int, str] = {}
         decoded_targets = set()
 
         for c_idx, (t_idx, pass_id, pass_label) in enumerate(clip_meta):
@@ -845,15 +907,11 @@ def multipass_retranscribe_rows(
                 decoded_targets.add(t_idx)
             if w_txt:
                 per_target_entries[t_idx].append((f"{pass_label}·Whisper", w_txt))
-                if pass_id == "std" or t_idx not in per_target_w:
-                    per_target_w[t_idx] = w_txt
             # Qwen's output has no timing. Wider clips can corroborate a line, but may contain its neighbors.
             if q_txt and (pass_id != "wide" or any(
                 normalize(q_txt) == normalize(text) for _, text in per_target_entries[t_idx]
             )):
                 per_target_entries[t_idx].append((f"{pass_label}·Qwen", q_txt))
-                if pass_id == "std" or t_idx not in per_target_q:
-                    per_target_q[t_idx] = q_txt
 
         if not decoded_targets:
             raise RuntimeError("本地模型未完成重听，请检查日志和模型配置后重试")
@@ -865,17 +923,7 @@ def multipass_retranscribe_rows(
             )
             if t_idx not in decoded_targets:
                 note = "该行重听失败，请检查本地模型后重试"
-            # Pick best non-rejected Whisper / Qwen representation for summary columns
-            cur_norm = normalize(target["current_text"])
-            best_w = next(
-                (t for lbl, t in per_target_entries[t_idx] if "Whisper" in lbl and normalize(t) != cur_norm),
-                per_target_w.get(t_idx, ""),
-            )
-            best_q = next(
-                (t for lbl, t in per_target_entries[t_idx] if "Qwen" in lbl and normalize(t) != cur_norm),
-                per_target_q.get(t_idx, ""),
-            )
-            results.append(
+            results.append(apply_multipass_context_ranking(
                 MultiPassRowResult(
                     row_index=target["row_index"],
                     row_key=target["row_key"],
@@ -883,17 +931,16 @@ def multipass_retranscribe_rows(
                     end_ms=target["end_ms"],
                     current_text=target["current_text"],
                     candidates=cands,
-                    whisper_text=_sanitize_trailing_kana_loop(best_w),
-                    qwen_text=_sanitize_trailing_kana_loop(best_q),
                     recommended_text=best_text,
                     status_note=note,
                     decode_succeeded=t_idx in decoded_targets,
                     is_merged=target["is_merged"],
                     source_rows=target["source_rows"],
+                    member_spans=tuple(target.get("member_spans", ())),
                     audio_metrics=row_metrics.get(t_idx),
                 )
-            )
+            ))
 
     if progress:
         progress(100, f"多路重听完成，共 {len(results)} 项")
-    return results
+    return results + deferred

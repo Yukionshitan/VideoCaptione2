@@ -689,7 +689,6 @@ class FasterWhisperSettingWidget(QWidget):
             resolve_program(cfg.faster_whisper_program.value, cfg.faster_whisper_device.value)
         except EnvironmentError as error:
             self.show_error_info(str(error))
-            self._show_model_manager()
         return
 
     def setup_ui(self):
@@ -848,15 +847,6 @@ class FasterWhisperSettingWidget(QWidget):
         # 其他设置组
         self.other_group = SettingCardGroup(self.tr("其他设置"), self)
 
-        # 单词时间戳
-        self.one_word_card = SwitchSettingCard(
-            FIF.UNIT,
-            self.tr("单字时间戳"),
-            self.tr("开启生成单字级时间戳；关闭后使用原始分段断句"),
-            cfg.faster_whisper_one_word,
-            self.other_group,
-        )
-
         # 提示词
         self.prompt_card = LineEditSettingCard(
             cfg.faster_whisper_prompt,
@@ -886,7 +876,6 @@ class FasterWhisperSettingWidget(QWidget):
         self.vad_group.addSettingCard(self.vad_method_card)
 
         # 添加其他设置的卡片
-        self.other_group.addSettingCard(self.one_word_card)
         self.other_group.addSettingCard(self.prompt_card)
 
         # 将所有设置组添加到容器布局

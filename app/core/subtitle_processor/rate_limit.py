@@ -64,9 +64,16 @@ class BatchTransportError(RuntimeError):
     Must NEVER trigger single-line fallback storming.
     """
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retryable: bool = True,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.retryable = bool(retryable)
 
 
 def make_rate_limit_key(base_url: str, api_key: str) -> str:
@@ -263,6 +270,7 @@ class LLMRequestRunner:
 
     def start_pass(self, *, replay: bool = False) -> None:
         self._overload_status = None
+        self._overload_retryable = True
         self._replay = replay
 
     def check_running(self) -> None:
@@ -277,6 +285,7 @@ class LLMRequestRunner:
             raise BatchTransportError(
                 f"LLM 服务持续受限，暂停发出剩余请求（HTTP {self._overload_status}）",
                 status_code=self._overload_status,
+                retryable=self._overload_retryable,
             )
 
     def invoke(
@@ -316,6 +325,7 @@ class LLMRequestRunner:
                         if raw_retry_after is not None and raw_retry_after > self.max_retry_after:
                             if shared_cooldown:
                                 self._overload_status = status
+                                self._overload_retryable = False
                             self.logger.warning(
                                 "LLM 服务端要求等待过久 stage=%s kind=%s status=%s retry_after=%.1fs cap=%.1fs",
                                 self.stage, metric_field, status, raw_retry_after, self.max_retry_after,
@@ -324,6 +334,7 @@ class LLMRequestRunner:
                             raise BatchTransportError(
                                 f"LLM 服务限流等待时间过长（{reason}，服务端要求等待 {int(round(raw_retry_after))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）",
                                 status_code=status,
+                                retryable=False,
                             ) from error
                         delay = raw_retry_after
                         if delay is None:

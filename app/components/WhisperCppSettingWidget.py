@@ -196,7 +196,9 @@ class DownloadDialog(MessageBoxBase):
         self.progress_label.show()
         self.download_button.setEnabled(False)
 
-        self.download_thread = FileDownloadThread(model["mirrorLink"], save_path)
+        self.download_thread = FileDownloadThread(
+            model["mirrorLink"], save_path, expected_sha=model.get("sha", "")
+        )
         self.download_thread.progress.connect(self.update_progress)
         self.download_thread.finished.connect(self.download_finished)
         self.download_thread.error.connect(self.download_error)
@@ -474,7 +476,9 @@ class WhisperCppDownloadDialog(MessageBoxBase):
             self.progress_label.hide()
 
         self.model_download_thread = FileDownloadThread(
-            model["mirrorLink"], os.path.join(MODEL_PATH, model["value"])
+            model["mirrorLink"],
+            os.path.join(MODEL_PATH, model["value"]),
+            expected_sha=model.get("sha", ""),
         )
         self.model_download_thread.progress.connect(_on_model_download_progress)
         self.model_download_thread.finished.connect(_on_model_download_finished)

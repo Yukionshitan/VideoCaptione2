@@ -39,6 +39,7 @@ logger = setup_logger("translation_state")
 
 STATE_SCHEMA_VERSION = 1
 _SAMPLE_BYTES = 65536  # 64 KiB head / mid / tail fingerprint
+LEGACY_UNTAGGED_VARIANT_KEY = "__legacy_untagged__"
 
 
 class StateConflictError(RuntimeError):
@@ -256,7 +257,7 @@ def project_file_lock(path: Path):
     """Serialize a project file's read-modify-write cycle across windows."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(path) + ".lock")
-    lock.setStaleLockTime(0)
+    lock.setStaleLockTime(30000)
     if not lock.tryLock(1000):
         err = lock.error()
         if err == QLockFile.PermissionError:
@@ -344,6 +345,41 @@ class ProjectTranslationState:
             logger.warning("状态文件 schema_version=%s 高于当前版本 %s，按兼容模式读取", version, STATE_SCHEMA_VERSION)
         dismissals = data.get("agent_review_dismissals")
         reviewed_subtitle = data.get("reviewed_subtitle")
+        raw_segments = dict(data.get("segments") or {})
+        target_language = str(data.get("target_language") or "").strip()
+        # One-time migration for legacy empty-key variants (`other_translations[""]`)
+        inferred_lang = target_language
+        if not inferred_lang:
+            counts: Dict[str, int] = {}
+            for rec in raw_segments.values():
+                if isinstance(rec, dict):
+                    lg = str(rec.get("translation_language") or "").strip()
+                    if lg and rec.get("translated_text"):
+                        counts[lg] = counts.get(lg, 0) + 1
+            if counts:
+                inferred_lang = max(counts.items(), key=lambda item: item[1])[0]
+        migrated_segments: Dict[str, Dict[str, Any]] = {}
+        for sid, rec in raw_segments.items():
+            if not isinstance(rec, dict):
+                migrated_segments[sid] = rec
+                continue
+            variants = rec.get("other_translations")
+            if isinstance(variants, dict) and "" in variants:
+                rec = dict(rec)
+                cleaned = {k: v for k, v in variants.items() if str(k or "").strip()}
+                orphan = variants.get("")
+                if isinstance(orphan, dict) and str(orphan.get("translated_text") or "").strip():
+                    rec_lang = str(rec.get("translation_language") or "").strip()
+                    dest_lang = inferred_lang if (inferred_lang and inferred_lang != rec_lang) else ""
+                    if dest_lang and dest_lang not in cleaned:
+                        migrated_entry = dict(orphan)
+                        migrated_entry["translation_language"] = dest_lang
+                        cleaned[dest_lang] = migrated_entry
+                    elif LEGACY_UNTAGGED_VARIANT_KEY not in cleaned:
+                        # Preserve unclassifiable non-empty legacy translation instead of dropping it.
+                        cleaned[LEGACY_UNTAGGED_VARIANT_KEY] = dict(orphan)
+                rec["other_translations"] = cleaned
+            migrated_segments[sid] = rec
         return cls(
             project_id=str(data.get("project_id", "")),
             project_label=str(data.get("project_label", "")),
@@ -354,11 +390,11 @@ class ProjectTranslationState:
             subtitle_path=str(data.get("subtitle_path", "")),
             schema_version=min(version, STATE_SCHEMA_VERSION),
             state_revision=int(data.get("state_revision", 0)),
-            segments=dict(data.get("segments") or {}),
+            segments=migrated_segments,
             recovered_from_backup=recovered_from_backup,
             agent_review_dismissals={key for key in dismissals if isinstance(key, str)} if isinstance(dismissals, list) else set(),
             reviewed_subtitle=reviewed_subtitle if isinstance(reviewed_subtitle, dict) else {},
-            target_language=str(data.get("target_language") or "").strip(),
+            target_language=target_language,
         )
 
     def resolved_target_language(self, segments: Optional[Sequence[ASRDataSeg]] = None) -> str:
@@ -565,6 +601,7 @@ class ProjectTranslationState:
         divergence explicitly via independent ``basis_status='source_changed'`` instead
         of silently clearing historical translations.
         """
+        resolved_lang = self.resolved_target_language(segments)
         for seg in segments:
             if seg.is_reviewed_ignored:
                 continue
@@ -578,7 +615,8 @@ class ProjectTranslationState:
                         corrected_text=seg.corrected_text,
                     )
                 continue
-            if seg.translation_language or (seg.translated_text and seg.segment_id not in self.segments):
+            was_persisted = seg.segment_id in self.segments
+            if seg.translation_language or (seg.translated_text and not was_persisted):
                 # Keep even a freshly edited draft when the user changes language.
                 self.sync_from_segments([seg], action="switch_language")
             current = self.segments.get(seg.segment_id, {})
@@ -587,6 +625,40 @@ class ProjectTranslationState:
             else:
                 saved = current.get("other_translations", {}).get(language, {})
             if not saved and not seg.translation_language:
+                if (
+                    was_persisted
+                    and seg.review_status == "frozen"
+                    and (seg.translated_text or "").strip()
+                    and resolved_lang == language
+                ):
+                    # Legacy persisted frozen row whose project target language matches: preserve frozen track.
+                    seg.translation_language = language
+                    if not seg.basis_status:
+                        seg.basis_status = compute_basis_status(
+                            seg.text,
+                            translated_text=seg.translated_text,
+                            translation_basis=seg.translation_basis,
+                            basis_text_hash=seg.basis_text_hash,
+                            corrected_text=seg.corrected_text,
+                        )
+                    continue
+                if (
+                    was_persisted
+                    and isinstance(current, dict)
+                    and (
+                        current.get("review_status") == "frozen"
+                        or current.get("edit_origin") in ("user_edited", "user_requested")
+                    )
+                    and str(current.get("translated_text") or "").strip()
+                ):
+                    # Unknown-language persisted frozen/manual row: never mislabel as the new language,
+                    # archive the original entry losslessly, and let the new language translate cleanly.
+                    variants = dict(current.get("other_translations") or {})
+                    if LEGACY_UNTAGGED_VARIANT_KEY not in variants:
+                        variants[LEGACY_UNTAGGED_VARIANT_KEY] = {
+                            k: v for k, v in current.items() if k != "other_translations"
+                        }
+                        current["other_translations"] = variants
                 # Untagged legacy/external bilingual row: never skip as frozen for an unverified
                 # language, but keep translated_text as fallback if translation skips/fails.
                 if seg.review_status == "frozen":
@@ -627,6 +699,7 @@ class ProjectTranslationState:
             seg.basis_text = str(saved.get("basis_text", "") or "")
             seg.basis_text_hash = saved_basis_hash
             seg.edit_origin = str(saved.get("edit_origin", "") or "")
+            seg.relisten_choice = dict(saved.get("relisten_choice") or {})
             seg.review_status = str(saved.get("review_status", "") or "pending")
             seg.row_version = int(saved.get("row_version", 0) or 0)
             seg.translation_language = language
@@ -718,10 +791,38 @@ class ProjectTranslationState:
             else:
                 basis_status = computed_basis_status
 
-            variants = dict(prev.get("other_translations") or {})
-            previous_language = prev.get("translation_language", "")
-            if prev and previous_language != seg.translation_language:
+            raw_variants = prev.get("other_translations") or {}
+            variants = {
+                k: v for k, v in raw_variants.items()
+                if str(k or "").strip()
+            }
+            orphan_variant = raw_variants.get("")
+            if (
+                isinstance(orphan_variant, dict)
+                and str(orphan_variant.get("translated_text") or "").strip()
+                and LEGACY_UNTAGGED_VARIANT_KEY not in variants
+            ):
+                variants[LEGACY_UNTAGGED_VARIANT_KEY] = dict(orphan_variant)
+            previous_language = str(prev.get("translation_language") or "").strip()
+            if prev and previous_language and previous_language != seg.translation_language:
                 variants[previous_language] = {k: v for k, v in prev.items() if k != "other_translations"}
+            elif (
+                prev
+                and not previous_language
+                and str(prev.get("translated_text") or "").strip()
+                and (
+                    prev.get("review_status") == "frozen"
+                    or prev.get("edit_origin") in ("user_edited", "user_requested")
+                )
+                and (
+                    (seg.translation_language and prev.get("translated_text") != seg.translated_text)
+                    or (prev.get("review_status") == "frozen" and review_status != "frozen")
+                )
+                and LEGACY_UNTAGGED_VARIANT_KEY not in variants
+            ):
+                variants[LEGACY_UNTAGGED_VARIANT_KEY] = {
+                    k: v for k, v in prev.items() if k != "other_translations"
+                }
             variants.pop(seg.translation_language, None)
 
             prev_row_version = int(prev.get("row_version", 0) or 0)
@@ -767,6 +868,7 @@ class ProjectTranslationState:
                 "row_version": row_version,
                 "row_content_hash": row_content_hash,
                 "edit_origin": seg.edit_origin or prev.get("edit_origin") or "llm",
+                **({"relisten_choice": seg.relisten_choice} if seg.relisten_choice.get("text") == seg.text else {}),
                 "review_status": review_status,
                 "correction_decision": prev.get("correction_decision", "pending"),
                 "source_gap_id": seg.source_gap_id or prev.get("source_gap_id", ""),
@@ -910,7 +1012,7 @@ def _read_reviewed_rows(source: Path, state: ProjectTranslationState) -> Optiona
     rows = []
     fields = ("corrected_text", "translation_note", "original_asr_text", "source_gap_id", "translation_basis",
               "basis_text", "basis_text_hash", "basis_status", "edit_origin", "review_status",
-              "translation_language", "row_version", "timing_origin", "source_word_ids")
+              "translation_language", "row_version", "timing_origin", "source_word_ids", "relisten_choice")
     for sid in ids:
         rec = state.segments[sid]
         rows.append(ASRDataSeg(

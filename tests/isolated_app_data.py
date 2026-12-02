@@ -8,6 +8,12 @@ import tempfile
 
 _profile = tempfile.TemporaryDirectory(prefix="videocaptioner-tests-", ignore_cleanup_errors=True)
 os.environ["VIDEOCAPTIONER_DATA_ROOT"] = _profile.name
+_local_appdata = Path(_profile.name) / "localappdata"
+_roaming_appdata = Path(_profile.name) / "appdata"
+_local_appdata.mkdir(parents=True, exist_ok=True)
+_roaming_appdata.mkdir(parents=True, exist_ok=True)
+os.environ["LOCALAPPDATA"] = str(_local_appdata)
+os.environ["APPDATA"] = str(_roaming_appdata)
 # Release the log file before TemporaryDirectory's Windows cleanup.
 atexit.register(logging.shutdown)
 

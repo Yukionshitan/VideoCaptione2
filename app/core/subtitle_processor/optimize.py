@@ -37,6 +37,14 @@ from app.core.utils.logger import setup_logger
 logger = setup_logger("subtitle_optimizer")
 
 
+def is_optimize_protected(seg) -> bool:
+    """Return True when a subtitle row must be excluded from automatic optimization."""
+    return (
+        getattr(seg, "review_status", "") in ("frozen", "ignored")
+        or getattr(seg, "edit_origin", "") in ("user_edited", "user_requested")
+    )
+
+
 class SubtitleOptimizer:
     """字幕优化器,支持缓存功能"""
 
@@ -111,10 +119,10 @@ class SubtitleOptimizer:
             else:
                 asr_data = subtitle_data
 
-            # 将ASRData转换为字典格式
+            # 将ASRData转换为字典格式（跳过已冻结、已忽略及用户手工编辑过的行，避免覆盖人工修正原文）
             subtitle_dict = {
                 str(i): seg.text for i, seg in enumerate(asr_data.segments, 1)
-                if seg.review_status not in ("frozen", "ignored")
+                if not is_optimize_protected(seg)
             }
 
             # 分批处理字幕

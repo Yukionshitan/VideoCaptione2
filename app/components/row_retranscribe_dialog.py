@@ -47,11 +47,12 @@ from app.core.bk_asr.asr_data import ASRDataSeg
 from app.core.bk_asr.row_retranscriber import (
     MultiPassRowResult,
     RowRetranscribeResult,
+    audition_placeholder,
     relisten_span_key,
     retranscribe_subtitle_rows,
 )
+from app.core.bk_asr.relisten_groups import group_relisten_rows, relisten_targets
 from app.core.entities import SubtitleConfig, TranscribeConfig
-from app.core.bk_asr.hallucination_phrases import normalize
 from app.core.subtitle_processor.review_assistant import (
     PRIORITY_HIGH,
     PRIORITY_LABELS,
@@ -82,6 +83,7 @@ class RowRetranscribeThread(CancellableThread):
         *,
         boost_audio: bool = False,
         include_merged: bool = True,
+        targets_override=None,
         subtitle_rows: Optional[dict] = None,
         subtitle_config: Optional[SubtitleConfig] = None,
         custom_prompt: str = "",
@@ -94,6 +96,7 @@ class RowRetranscribeThread(CancellableThread):
         self.transcribe_config = transcribe_config
         self.boost_audio = bool(boost_audio)
         self.include_merged = bool(include_merged)
+        self.targets_override = targets_override
         self.subtitle_rows = dict(subtitle_rows or {})
         self.subtitle_config = subtitle_config
         self.custom_prompt = str(custom_prompt or "")
@@ -115,6 +118,7 @@ class RowRetranscribeThread(CancellableThread):
                 progress=lambda pct, msg: self.progress.emit(min(85, int(pct * 0.85)) if self.auto_chinese_gloss else pct, msg),
                 boost_audio=self.boost_audio,
                 include_merged=self.include_merged,
+                **({"targets_override": self.targets_override} if self.targets_override is not None else {}),
             )
             check_cancelled()
             if self.auto_chinese_gloss and results and self.subtitle_config is not None:
@@ -165,7 +169,7 @@ class RowRetranscribeThread(CancellableThread):
                         setattr(item, "chinese_gloss_map", glosses.get(str(idx)) or {})
             check_cancelled()
             self.progress.emit(100, f"重听完成，共 {len(results)} 项结果")
-            self.finished.emit(results)
+            self.finished.emit([item.with_context_ranking() for item in results])
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))
@@ -210,6 +214,7 @@ class RowRetranscribeDialog(QDialog):
         self._multipass_details: List[Optional[MultiPassRowResult]] = []
         self.retranslate_after_accept = False
         self._populating = False
+        self._explicit_choices: set[int] = set()
         self._compare_cache: dict[int, str] = {}
         self._compare_request: Optional[tuple[int, str, str]] = None
         self.worker: Optional[RowRetranscribeThread | MultiPassRetranscribeThread] = None
@@ -319,7 +324,8 @@ class RowRetranscribeDialog(QDialog):
         hdr.setSectionResizeMode(1, QHeaderView.Fixed)
         for col in (2, 3, 4, 5, 6):
             hdr.setSectionResizeMode(col, QHeaderView.Stretch)
-        self.table.setColumnWidth(0, 48)
+        label_width = self.table.fontMetrics().horizontalAdvance(self.tr("需试听"))
+        self.table.setColumnWidth(0, max(92, label_width + 36))
         self.table.setColumnWidth(1, 126)
         self.table.verticalHeader().setDefaultSectionSize(52)
         self.table.itemChanged.connect(self._on_item_changed)
@@ -365,6 +371,7 @@ class RowRetranscribeDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.listen_btn = PushButton(FIF.VOLUME, self.tr("试听选中行 (Alt+P)"), self)
+        self.listen_group_btn = PushButton(FIF.VOLUME, self.tr("试听相邻疑点"), self)
         self.stop_listen_btn = TransparentPushButton(FIF.PAUSE, self.tr("停止试听"), self)
         self.cancel_btn = PushButton(self.tr("取消"), self)
         self.apply_only_btn = PushButton(self.tr("仅替换原文"), self)
@@ -373,6 +380,7 @@ class RowRetranscribeDialog(QDialog):
         self._update_apply_button_label()
         for btn in (
             self.listen_btn,
+            self.listen_group_btn,
             self.stop_listen_btn,
             self.cancel_btn,
             self.apply_only_btn,
@@ -384,6 +392,8 @@ class RowRetranscribeDialog(QDialog):
         self.apply_only_btn.setEnabled(False)
         self.apply_and_translate_btn.setEnabled(False)
 
+        self.listen_group_btn.setEnabled(False)
+        self.listen_group_btn.clicked.connect(lambda: self._listen_selected(grouped=True))
         self.listen_btn.clicked.connect(self._listen_selected)
         self.stop_listen_btn.clicked.connect(self.audio_player.stop)
         self.cancel_btn.clicked.connect(self.reject)
@@ -391,6 +401,7 @@ class RowRetranscribeDialog(QDialog):
         self.apply_and_translate_btn.clicked.connect(self._accept_and_retranslate)
 
         btn_row.addWidget(self.listen_btn)
+        btn_row.addWidget(self.listen_group_btn)
         btn_row.addWidget(self.stop_listen_btn)
         btn_row.addStretch(1)
         btn_row.addWidget(self.cancel_btn)
@@ -432,53 +443,21 @@ class RowRetranscribeDialog(QDialog):
             return MultiPassRowResult.from_dict(payload)
         return RowRetranscribeResult.from_dict(payload)
 
-    def _match_cached_payload(
-        self, mode: str
-    ) -> Tuple[list, List[Tuple[int, str, int, int, str]]]:
-        """Partition `rows_payload` into cached entries (rebound to current rows) and uncached rows."""
-        if not self._cached_results:
-            return [], list(self.rows_payload)
-        expected_cls = MultiPassRowResult if mode == "multipass" else RowRetranscribeResult
-        items = sorted(self.rows_payload, key=lambda item: (item[0], item[2]))
-        cached_entries: list = []
-        missing_payload: List[Tuple[int, str, int, int, str]] = []
-
-        for row_index, row_key, start_ms, end_ms, current_text in items:
-            span_key = relisten_span_key(start_ms, end_ms, current_text, is_merged=False)
-            hit = self._cached_results.get(f"{mode}|{span_key}")
-            if isinstance(hit, expected_cls):
-                cached_entries.append(
-                    self._rebind_cached_entry(
-                        hit,
-                        row_index=row_index,
-                        row_key=row_key,
-                        source_rows=(row_index,),
-                    )
-                )
+    def _match_cached_payload(self, mode):
+        cached, missing = [], []
+        expected = MultiPassRowResult if mode == "multipass" else RowRetranscribeResult
+        for target in relisten_targets(self.rows_payload, True):
+            key = relisten_span_key(target["start_ms"], target["end_ms"], target["current_text"],
+                                    is_merged=target["is_merged"])
+            hit = self._cached_results.get(f"{mode}|{key}")
+            if isinstance(hit, expected):
+                cached.append(self._rebind_cached_entry(hit, row_index=target["row_index"],
+                              row_key=target["row_key"], source_rows=target["source_rows"]))
+            elif target.get("audition_only"):
+                cached.append(audition_placeholder(target, multipass=mode == "multipass"))
             else:
-                missing_payload.append((row_index, row_key, start_ms, end_ms, current_text))
-
-        if len(items) >= 2:
-            row_indices = [item[0] for item in items]
-            contiguous = row_indices == list(range(row_indices[0], row_indices[-1] + 1))
-            merged_start = min(item[2] for item in items)
-            merged_end = max(item[3] for item in items)
-            if contiguous and 0 < (merged_end - merged_start) <= 45_000:
-                merged_key = f"{items[0][1]}–{items[-1][1]} (合并整段)"
-                merged_current = " / ".join(dict.fromkeys(item[4].strip() for item in items if item[4].strip()))
-                merged_span = relisten_span_key(merged_start, merged_end, merged_current, is_merged=True)
-                merged_hit = self._cached_results.get(f"{mode}|{merged_span}")
-                if isinstance(merged_hit, expected_cls):
-                    cached_entries.insert(
-                        0,
-                        self._rebind_cached_entry(
-                            merged_hit,
-                            row_index=-1,
-                            row_key=merged_key,
-                            source_rows=tuple(row_indices),
-                        ),
-                    )
-        return cached_entries, missing_payload
+                missing.append(target)
+        return cached, missing
 
     def _persist_results(self, raw_results: list, mode: str) -> None:
         if not raw_results or not mode:
@@ -526,8 +505,9 @@ class RowRetranscribeDialog(QDialog):
                 normalized.append(entry.to_row_result())
                 mp_details.append(entry)
             else:
-                normalized.append(entry)
-                mp_details.append(None)
+                mp = entry.to_multipass_result()
+                normalized.append(mp.to_row_result())
+                mp_details.append(mp)
 
         self.results = normalized
         self._multipass_details = mp_details
@@ -579,7 +559,7 @@ class RowRetranscribeDialog(QDialog):
         mode = self._current_cache_mode()
         self._active_run_mode = mode
         run_payload = list(self.rows_payload)
-        include_merged = True
+        targets_override = None
 
         if not force and self._cached_results and run_payload:
             cached_entries, missing_payload = self._match_cached_payload(mode)
@@ -591,8 +571,9 @@ class RowRetranscribeDialog(QDialog):
                 return
             if cached_entries and missing_payload:
                 self._pending_cached_entries = cached_entries
-                run_payload = missing_payload
-                include_merged = False
+                targets_override = missing_payload
+                required = {idx for target in missing_payload for idx in target["source_rows"]}
+                run_payload = [item for item in run_payload if item[0] in required]
 
         self.busy_bar.show()
         self.busy_bar.start()
@@ -600,15 +581,14 @@ class RowRetranscribeDialog(QDialog):
         self.apply_only_btn.setEnabled(False)
         self.apply_and_translate_btn.setEnabled(False)
         self.listen_btn.setEnabled(False)
+        self.listen_group_btn.setEnabled(False)
         self.cancel_btn.setText(self.tr("取消"))
         self.cancel_btn.setToolTip("")
-        cached_prefix = (
-            f"已命中 {len(self._pending_cached_entries)} 项保存结果，正补充重听其余 {len(run_payload)} 行…"
-            if self._pending_cached_entries
-            else ""
-        )
-        if cached_prefix:
-            self.status_label.setText(self.tr(cached_prefix))
+        if targets_override is not None:
+            hits = sum(entry.decode_succeeded for entry in self._pending_cached_entries)
+            merges = sum(t["is_merged"] for t in targets_override)
+            detail = self.tr(f"（含 {merges} 个合并整段）") if merges else ""
+            self.status_label.setText(self.tr(f"已复用 {hits} 项缓存，正补充重听 {len(targets_override)} 项{detail}…"))
         else:
             self.status_label.setText(
                 self.tr("正在运行多路重听（标准 + 轻声增强 + 扩窗）并准备中文参考…")
@@ -623,7 +603,7 @@ class RowRetranscribeDialog(QDialog):
                 subtitle_rows=self.subtitle_rows,
                 subtitle_config=self.subtitle_config,
                 custom_prompt=self.custom_prompt,
-                include_merged=include_merged,
+                targets_override=targets_override,
                 auto_chinese_gloss=self.auto_chinese_checkbox.isChecked(),
                 target_language=self._target_language,
             )
@@ -633,7 +613,7 @@ class RowRetranscribeDialog(QDialog):
                 run_payload,
                 self.transcribe_config,
                 boost_audio=self.boost_relisten.isChecked(),
-                include_merged=include_merged,
+                targets_override=targets_override,
                 subtitle_rows=self.subtitle_rows,
                 subtitle_config=self.subtitle_config,
                 custom_prompt=self.custom_prompt,
@@ -662,8 +642,9 @@ class RowRetranscribeDialog(QDialog):
         self._pending_cached_entries = []
         if pending:
             self._render_results(pending, from_cache=True)
+            hits = sum(entry.decode_succeeded for entry in pending)
             self.status_label.setText(
-                self.tr(f"其余行重听失败（已恢复 {len(pending)} 项已保存结果）：") + message
+                self.tr(f"补充重听失败（已恢复 {hits} 项保存结果）：") + message
             )
         else:
             self.status_label.setText(self.tr("重听失败：") + message)
@@ -683,7 +664,7 @@ class RowRetranscribeDialog(QDialog):
         pending = list(self._pending_cached_entries)
         self._pending_cached_entries = []
         combined = pending + fresh_results
-        self._render_results(combined, from_cache=False, partial_cached_count=len(pending))
+        self._render_results(combined, from_cache=False, partial_cached_count=sum(r.decode_succeeded for r in pending))
 
     @staticmethod
     def _format_span(row_key: str, start_ms: int, end_ms: int) -> str:
@@ -693,26 +674,24 @@ class RowRetranscribeDialog(QDialog):
 
     def _populate_table(self):
         self._populating = True
+        self._explicit_choices.clear()
         self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(self.results))
-            has_merged = any(r.is_merged for r in self.results)
             m_font = mono_font(11)
             for row, item in enumerate(self.results):
                 check_item = QTableWidgetItem()
                 check_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
-                # Default: if single row or non-merged rows, check rows where recommendation differs & non-empty.
-                # If a merged option exists, keep merged unchecked by default unless user explicitly chooses it.
+                # A merged replacement changes row boundaries and must be selected explicitly.
                 default_checked = (
                     (not item.is_merged)
                     and bool(item.recommended_text)
                     and item.recommended_text.strip() != item.current_text.strip()
                 )
-                if has_merged and not any(
-                    (not r.is_merged) and r.recommended_text and r.recommended_text.strip() != r.current_text.strip()
-                    for r in self.results
-                ):
-                    default_checked = item.is_merged and bool(item.recommended_text)
+                mp = self._multipass_details[row] if row < len(self._multipass_details) else None
+                if mp and mp.needs_audition:
+                    default_checked = False
+                    check_item.setText(self.tr("需试听"))
                 check_item.setCheckState(Qt.Checked if default_checked else Qt.Unchecked)
                 self.table.setItem(row, 0, check_item)
 
@@ -789,6 +768,8 @@ class RowRetranscribeDialog(QDialog):
         row = item.row()
         if not (0 <= row < len(self.results)):
             return
+        if item.column() in (0, 5):
+            self._explicit_choices.add(row)
         if item.column() == 0 and item.checkState() == Qt.Checked:
             target = self.results[row]
             self._populating = True
@@ -826,6 +807,7 @@ class RowRetranscribeDialog(QDialog):
     def _update_row_actions(self, row: int):
         valid = 0 <= row < len(self.results)
         self.listen_btn.setEnabled(valid)
+        self.listen_group_btn.setEnabled(valid)
         if not valid:
             self.compare_chinese_btn.setEnabled(False)
             self.adopt_whisper_btn.setEnabled(False)
@@ -975,16 +957,21 @@ class RowRetranscribeDialog(QDialog):
             if chk is not None:
                 chk.setCheckState(Qt.Checked)
 
-    def _listen_selected(self):
+    def _listen_selected(self, _checked=False, *, grouped=False):
         row = self.table.currentRow()
         if not (0 <= row < len(self.results)):
             return
         item = self.results[row]
+        start, end = item.start_ms, item.end_ms
+        if grouped and not item.is_merged:
+            for group in group_relisten_rows(self.rows_payload):
+                if any(row[0] == item.row_index for row in group):
+                    start, end = group[0][2], max(row[3] for row in group)
+                    break
         pad = 1000 if self.context_preview.isChecked() else 250
         self.audio_player.play_segment(
             self.media_path,
-            item.start_ms,
-            item.end_ms,
+            start, end,
             pad_ms=pad,
             boost_audio=self.boost_relisten.isChecked(),
         )
@@ -1013,29 +1000,11 @@ class RowRetranscribeDialog(QDialog):
         target = (text or "").strip()
         if not target or not (0 <= row < len(self.results)):
             return ""
-        target_norm = normalize(target)
         mp = self._multipass_details[row] if row < len(self._multipass_details) else None
-        if mp is not None and mp.candidates:
-            for cand in mp.candidates:
-                if cand.chinese_gloss and cand.text.strip() == target:
-                    return cand.chinese_gloss.strip()
-            if target_norm:
-                for cand in mp.candidates:
-                    if cand.chinese_gloss and normalize(cand.text) == target_norm:
-                        return cand.chinese_gloss.strip()
-        item = self.results[row]
-        gmap = getattr(item, "chinese_gloss_map", None) or {}
-        if isinstance(gmap, dict) and gmap:
-            direct = gmap.get(target)
-            if isinstance(direct, dict) and str(direct.get("chinese") or "").strip():
-                return str(direct["chinese"]).strip()
-            if target_norm:
-                for cand_txt, entry in gmap.items():
-                    if isinstance(entry, dict) and normalize(cand_txt) == target_norm:
-                        zh = str(entry.get("chinese") or "").strip()
-                        if zh:
-                            return zh
-        return ""
+        if mp is None:
+            mp = self.results[row].to_multipass_result()
+        candidate = mp.candidate_for(target)
+        return candidate.reusable_gloss if candidate else ""
 
     def selected_replacements(self) -> List[dict]:
         """Return adopted row replacement payloads."""
@@ -1062,6 +1031,9 @@ class RowRetranscribeDialog(QDialog):
                 "end_ms": item.end_ms,
                 "text": new_text,
             }
+            mp = self._multipass_details[row] if row < len(self._multipass_details) else None
+            if mp:
+                payload["relisten_choice"] = mp.choice_record(new_text, explicit=row in self._explicit_choices)
             if reuse_gloss:
                 gloss = self._gloss_for_text(row, new_text)
                 if gloss:

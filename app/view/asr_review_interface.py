@@ -633,7 +633,7 @@ class ASRReviewInterface(QWidget):
                         self.tr("保存时间轴修复失败"),
                         str(exc),
                         duration=5000,
-                        parent=self,
+                        parent=err_parent,
                     )
                     return active_mode
                 self.workspace.dirty = False

@@ -522,12 +522,12 @@ class TranscribeConfig:
     whisper_api_prompt: Optional[str] = None
     # Faster Whisper 配置
     faster_whisper_program: Optional[str] = None
-    faster_whisper_model: Optional[FasterWhisperModelEnum] = None
+    faster_whisper_model: Optional[str] = None
     faster_whisper_model_dir: Optional[str] = None
     faster_whisper_device: str = "cuda"
     faster_whisper_vad_filter: bool = True
     faster_whisper_vad_threshold: float = 0.5
-    faster_whisper_vad_method: Optional[VadMethodEnum] = VadMethodEnum.SILERO_V3
+    faster_whisper_vad_method: Optional[str] = VadMethodEnum.SILERO_V3.value
     faster_whisper_ff_mdx_kim2: bool = False
     faster_whisper_ff_speechnorm: bool = False
     faster_whisper_one_word: bool = True
@@ -651,6 +651,9 @@ class SubtitleTask:
 
     # 软字幕开启审校时，翻译结果先暂存工作目录，确认审校后再发布到视频旁
     stage_for_review: bool = False
+
+    # 创建任务时快照的「合成前审校」开关（None 表示沿用旧调用方，回退读取当前配置）
+    review_before_synthesis: Optional[bool] = None
 
     subtitle_config: Optional[SubtitleConfig] = None
 

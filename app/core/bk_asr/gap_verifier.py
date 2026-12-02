@@ -2,6 +2,7 @@
 from array import array
 from collections import Counter
 from difflib import SequenceMatcher
+from functools import lru_cache
 import json
 import logging
 import math
@@ -24,7 +25,7 @@ from .gap_review import (
     audio_sha256,
     new_gap_id,
 )
-from .hallucination_phrases import normalize
+from .hallucination_phrases import load_phrase_catalog, looks_looping, normalize
 from .qwen_runner import QwenLocalRunner
 
 logger = logging.getLogger(__name__)
@@ -121,8 +122,22 @@ REPEAT_STEM_RE = re.compile(r"(.{1,4})\1{5,}")
 SOUND_EFFECT_RE = re.compile(r"^(?:ピ+|ビ+|ぴ+|び+|は+|ふ+|へ+|ほ+|あ+|う+|笑い声|笑声)+$")
 WHISPER_OUTRO_RE = re.compile(
     r"次の動画でお会いしましょう|どうもありがとう(?:ございました|ございます)?|"
-    r"ご視聴(?:いただき|頂き|くださり)?ありがとう|チャンネル登録(?:を)?(?:よろしく)?お願い"
+    r"ご視聴(?:いただき|頂き|くださり)?ありがとう|チャンネル登録(?:を)?(?:よろしく)?お願い|"
+    r"(?:この動画|ビデオ)を?(?:見て(?:くれて|くださって|いただいて)?|ご覧(?:いただき|くださり|くださって)?)"
+    r"(?:どうも|本当に|誠に)?ありがとう"
 )
+
+
+@lru_cache(maxsize=1)
+def japanese_relisten_catalog():
+    return load_phrase_catalog("ja")
+
+
+def whisper_stock_phrase(text):
+    normalized = normalize(text)
+    return (normalized in WHISPER_SILENCE_TEMPLATES
+            or bool(WHISPER_OUTRO_RE.search(normalized))
+            or any(japanese_relisten_catalog().classify(text)))
 
 
 def infer_tier(suggested: str = "", whisper: str = "", qwen: str = "", reason: str = "") -> str:
@@ -540,6 +555,8 @@ def _read_whisper_json_cues(path: Path, bounds) -> list[ASRDataSeg] | None:
         start, end = times
         text = item.get("text")
         if bounds is not None and not (bounds[0] <= start < end <= bounds[1]):
+            if whisper_stock_phrase(text) or looks_looping(text):
+                continue
             words = item.get("words")
             inside = []
             for word in words if isinstance(words, list) else ():
@@ -604,14 +621,11 @@ def _whisper_clips(engine, clips, progress):
                 srt = None
             parsed = ASRData.from_srt(srt, layout="仅原文").segments if srt else []
             bad_timing = any(cue.end_time <= cue.start_time for cue in parsed)
-            crosses_boundary = bounds is not None and any(
-                cue.start_time < edge < cue.end_time for cue in parsed for edge in bounds
-            )
             json_cues = None
-            if not parsed or bad_timing or crosses_boundary:
+            if bounds is not None or not parsed or bad_timing:
                 json_cues = _read_whisper_json_cues(path.with_suffix(".json"), bounds)
             words = json_cues or []
-            if not words and srt is not None:
+            if json_cues is None and srt is not None:
                 words = engine._make_segments(srt)
             empty_srt = srt is not None and not srt.strip() and not getattr(engine, "_has_word_metadata", False)
             entry["whisper_decoded"] = bool(words) or (completed and (json_cues is not None or empty_srt))

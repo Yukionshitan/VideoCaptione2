@@ -29,7 +29,7 @@ from app.core.subtitle_processor.errors import (
     SubtitleProcessError,
     stage_display_name,
 )
-from app.core.subtitle_processor.optimize import SubtitleOptimizer
+from app.core.subtitle_processor.optimize import SubtitleOptimizer, is_optimize_protected
 from app.core.subtitle_processor.segment_identity import ensure_segment_ids
 from app.core.subtitle_processor.split import SubtitleSplitter
 from app.core.subtitle_processor.subtitle_cleaner import (
@@ -46,11 +46,43 @@ from app.core.subtitle_processor.translation_state import (
     resolve_project_source,
 )
 from app.core.task_factory import clean_subtitle_stem
+from app.core.utils.atomic_io import atomic_write_bytes
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 from app.core.utils.performance import measure_stage
 
 logger = setup_logger("subtitle_pipeline_runner")
+
+
+def _norm_resolved_path(path: Any) -> str:
+    try:
+        return str(Path(path).resolve()).casefold()
+    except OSError:
+        return str(Path(path)).casefold()
+
+
+def _snapshot_file(path: Path):
+    try:
+        with path.open("rb") as source:
+            stamp = os.fstat(source.fileno())
+            return source.read(), (stamp.st_atime_ns, stamp.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+def _restore_file(path: Path, snapshot) -> None:
+    if snapshot is None:
+        path.unlink(missing_ok=True)
+        return
+    content, times = snapshot
+    try:
+        unchanged = path.read_bytes() == content
+    except FileNotFoundError:
+        unchanged = False
+    if not unchanged:
+        atomic_write_bytes(path, content)
+    if path.stat().st_mtime_ns != times[1]:
+        os.utime(path, ns=times)
 
 
 @dataclass
@@ -156,7 +188,7 @@ class SubtitlePipelineRunner:
         for i, seg in enumerate(data, 1):
             if seg.review_status == "ignored":
                 continue
-            if stage == "optimize" and seg.review_status == "frozen":
+            if stage == "optimize" and is_optimize_protected(seg):
                 continue
             if stage == "translate" and seg.review_status == "frozen":
                 if (seg.translated_text or "").strip() and (
@@ -191,7 +223,6 @@ class SubtitlePipelineRunner:
         self._set_checkpoint(resume)
         skipped_items = list(resume.skipped) if resume else []
         created_processors: List[Any] = []
-        split_created = False
         media_path = project_media_path if project_media_path is not None else task.video_path
         switching_language = False
 
@@ -202,7 +233,6 @@ class SubtitlePipelineRunner:
             subtitle_path = task.subtitle_path
             assert subtitle_path is not None, "字幕文件路径为空"
             output_name = clean_subtitle_stem(subtitle_path, task.video_path)
-            split_path = str(Path(subtitle_path).parent / f"{output_name}.split.srt")
 
             subtitle_config = task.subtitle_config
             need_split = subtitle_config.need_split and resume is None
@@ -344,10 +374,6 @@ class SubtitlePipelineRunner:
                         segments.extend(result.segments)
                     asr_data = ASRData(segments)
                 check_cancelled()
-                if Path(split_path).resolve() != Path(subtitle_path).resolve():
-                    asr_data.save(save_path=split_path)
-                    split_created = True
-                    self.deps.remember_media_fn(split_path, task.video_path)
                 if clean_hallucinations:
                     asr_data = ASRData(clean_repeated_cues(asr_data.segments, protected_ids))
                 if subtitle_config.need_translate:
@@ -449,7 +475,6 @@ class SubtitlePipelineRunner:
                 )
                 self._begin_stage(asr_data, "正在翻译字幕")
                 logger.info("正在翻译字幕...")
-                os.environ["DEEPLX_ENDPOINT"] = subtitle_config.deeplx_endpoint or ""
                 project_hint = "\n".join(
                     p
                     for p in (
@@ -524,14 +549,37 @@ class SubtitlePipelineRunner:
                     logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
 
             Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
-            with project_state.saving(state_path, on_saved=save_bound_evidence):
+            output_path = Path(task.output_path).resolve()
+            ignored_file = ASRData._ignored_rows_path(str(output_path))
+            output_snapshots: Dict[Path, Any] = {}
+
+            def rollback_output():
+                if not output_snapshots:
+                    return
+                errors = []
+                for path, snapshot in output_snapshots.items():
+                    try:
+                        _restore_file(path, snapshot)
+                    except OSError as exc:
+                        errors.append(f"{path}: {exc}")
+                if errors:
+                    logger.error("自动流水线回滚字幕文件失败：%s", "；".join(errors))
+
+            with project_state.saving(
+                state_path,
+                on_saved=save_bound_evidence,
+                on_rollback=rollback_output,
+            ):
+                output_snapshots = {
+                    path: _snapshot_file(path) for path in (output_path, ignored_file)
+                }
                 asr_data.save(
                     save_path=task.output_path,
                     ass_style=subtitle_config.subtitle_style,
                     layout=subtitle_config.subtitle_layout,
                 )
                 raw_source = Path(resolve_project_source(subtitle_path, media_path)).resolve()
-                output = Path(task.output_path).resolve()
+                output = output_path
                 if raw_source != output and raw_source.is_file():
                     project_state.record_reviewed_subtitle(raw_source, output, [seg.segment_id for seg in asr_data.segments])
                 try:
@@ -565,11 +613,16 @@ class SubtitlePipelineRunner:
                 and not getattr(task, "stage_for_review", False)
             ):
                 export_dir = Path(task.output_path).parent
-                primary_resolved = Path(task.output_path).resolve()
+                protected_paths = {
+                    _norm_resolved_path(task.output_path),
+                    _norm_resolved_path(subtitle_path),
+                }
+                canonical_src = resolve_project_source(subtitle_path, media_path)
+                if canonical_src:
+                    protected_paths.add(_norm_resolved_path(canonical_src))
                 for subtitle_layout in ("原文在上", "译文在上", "仅原文", "仅译文"):
-                    check_cancelled()
                     extra_path = export_dir / f"{output_name}-{subtitle_layout}.srt"
-                    if extra_path.resolve() == primary_resolved:
+                    if _norm_resolved_path(extra_path) in protected_paths:
                         continue
                     asr_data.save(
                         save_path=str(extra_path),
@@ -579,14 +632,6 @@ class SubtitlePipelineRunner:
                     logger.info("字幕保存到 %s", extra_path)
                     self.deps.remember_media_fn(str(extra_path), media_path)
                     remember_translation_project(extra_path, subtitle_path, media_path)
-
-            # 6. Cleanup temp split file
-            check_cancelled()
-            if split_created and os.path.exists(split_path):
-                try:
-                    os.remove(split_path)
-                except OSError as exc:
-                    logger.warning("清理临时断句文件失败 %s: %s", split_path, exc)
 
             untranslated_rows: List[str] = []
             if subtitle_config.need_translate and subtitle_config.subtitle_layout != "仅原文":
@@ -598,7 +643,6 @@ class SubtitlePipelineRunner:
                     and not (seg.translated_text or "").strip()
                 ]
 
-            check_cancelled()
             self._emit_progress(100, "优化完成")
             logger.info("优化完成")
             return PipelineRunResult(

@@ -201,30 +201,41 @@ class TaskFactory:
         )
         staged = bool(need_next_task and video_path and is_soft and defer_publish)
 
+        def _avoid_source_collision(candidate: Path, suffix: str = "-字幕") -> str:
+            try:
+                same_file = (
+                    candidate.resolve().as_posix().casefold()
+                    == source_path.resolve().as_posix().casefold()
+                )
+            except OSError:
+                same_file = (
+                    candidate.parent == source_path.parent
+                    and candidate.name.casefold() == source_path.name.casefold()
+                )
+            if same_file:
+                return str(candidate.with_name(f"{candidate.stem}{suffix}{candidate.suffix}"))
+            return str(candidate)
+
         if need_next_task and video_path:
             if is_soft:
                 if staged:
                     video_dir = Path(video_path).resolve().parent
                     if source_path.resolve().parent != video_dir:
-                        candidate = source_path.parent / f"{output_name}.srt"
-                        if candidate.name.casefold() == source_path.name.casefold():
-                            candidate = source_path.parent / f"{output_name}.review.srt"
-                        output_path = str(candidate)
+                        output_path = _avoid_source_collision(
+                            source_path.parent / f"{output_name}.srt", suffix=".review"
+                        )
                     else:
                         output_path = str(
                             TaskFactory.work_project_dir(video_path) / "subtitle" / f"{output_name}.srt"
                         )
                 else:
-                    output_path = str(Path(video_path).parent / f"{output_name}.srt")
+                    output_path = _avoid_source_collision(Path(video_path).parent / f"{output_name}.srt")
             else:
-                output_path = str(source_path.parent / f"{output_name}.ass")
+                output_path = _avoid_source_collision(source_path.parent / f"{output_name}.ass")
         elif video_path:
-            output_path = str(Path(video_path).parent / f"{output_name}.srt")
+            output_path = _avoid_source_collision(Path(video_path).parent / f"{output_name}.srt")
         else:
-            candidate = source_path.parent / f"{output_name}.srt"
-            if candidate.name.casefold() == source_path.name.casefold():
-                candidate = source_path.parent / f"{output_name}-字幕.srt"
-            output_path = str(candidate)
+            output_path = _avoid_source_collision(source_path.parent / f"{output_name}.srt")
 
         if cfg.split_type.value == SplitTypeEnum.SENTENCE.value:
             split_type = "sentence"
@@ -314,6 +325,7 @@ class TaskFactory:
             subtitle_config=config,
             need_next_task=need_next_task,
             stage_for_review=staged,
+            review_before_synthesis=defer_publish,
         )
 
     @staticmethod
