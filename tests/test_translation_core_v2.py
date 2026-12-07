@@ -224,7 +224,9 @@ class Phase1ProtocolAndBasisTests(unittest.TestCase):
         self.assertEqual(call_api.call_count, 3)
         self.assertEqual(t.metrics.transient_retries, 2)
         self.assertEqual(t._rate_limiter.effective_limit, 1)
-        self.assertGreaterEqual(clock.now, 145.0)
+        # AIMD 503 backoff: isolated 1st retry (~2s) + consecutive 2nd retry (~8s), avoiding legacy 45s stall
+        self.assertGreaterEqual(clock.now, 110.0)
+        self.assertLess(clock.now, 130.0)
 
     def test_length_truncation_bisects_at_largest_gap_and_preserves_all_rows(self):
         t = self._translator(batch_num=4)

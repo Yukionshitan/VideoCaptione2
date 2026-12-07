@@ -32,8 +32,7 @@ def main():
             data = engine.run()
             data.to_srt(save_path=str(args.output / ("words.srt" if words else "sentences.srt")))
             reports.append({"status": "success", "device": args.device, "word_timestamps": words,
-                            "seconds": round(time.perf_counter() - started, 3), **subtitle_stats(data),
-                            "actual_batch_size": engine.last_run.get("actual_batch_size")})
+                            "seconds": round(time.perf_counter() - started, 3), **subtitle_stats(data)})
         except Exception as error:
             reports.append({"status": "error", "device": args.device, "word_timestamps": words,
                             "error": str(error)[-2000:]})

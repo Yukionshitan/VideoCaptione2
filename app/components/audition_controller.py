@@ -17,6 +17,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 from app.common.signal_bus import signalBus
 from app.components.audio_segment_player import AudioSegmentPlayer
+from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.core.subtitle_workspace import SubtitleWorkspace
 
 
@@ -26,6 +27,7 @@ class AuditionController(QObject):
     state_changed = pyqtSignal(str)
     playback_error = pyqtSignal(str)
     missing_audio = pyqtSignal()
+    use_original_audio_changed = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -39,6 +41,7 @@ class AuditionController(QObject):
         self.player = AudioSegmentPlayer(self, prefix=prefix)
         self.active_row: int = -1
         self.active_segment_id: str = ""
+        self._use_original_audio = False
         self.player.state_changed.connect(self._on_player_state_changed)
         self.player.playback_error.connect(self.playback_error.emit)
 
@@ -50,13 +53,34 @@ class AuditionController(QObject):
     def is_playing(self) -> bool:
         return self.player.state != "idle"
 
+    @property
+    def use_original_audio(self) -> bool:
+        return self._use_original_audio
+
     def resolve_media(self) -> Optional[str]:
         return self.workspace.project_service.resolve_media_path()
+
+    def has_dialogue_track(self) -> bool:
+        media = self.workspace.project_service.resolve_media_path(persist_to_workspace=False)
+        source = resolve_project_audio(self.workspace.subtitle_path, media)
+        return bool(source and source.audio_track == "bs_roformer")
+
+    def set_use_original_audio(self, use_original: bool) -> None:
+        use_original = bool(use_original)
+        if self._use_original_audio != use_original:
+            self.stop()
+            self._use_original_audio = use_original
+            self.use_original_audio_changed.emit(use_original)
+
+    def resolve_audio(self) -> Optional[str]:
+        media = self.resolve_media()
+        source = resolve_project_audio(self.workspace.subtitle_path, media, prefer_dialogue=not self._use_original_audio)
+        return source.path if source else media
 
     def prepare_first_row(self) -> None:
         model = self.workspace.model
         first = (model._data.get("1") or {}) if model is not None else {}
-        self.player.prepare(self.resolve_media(), int(first.get("start_time", 0) or 0))
+        self.player.prepare(self.resolve_audio(), int(first.get("start_time", 0) or 0))
 
     def play_span(
         self,
@@ -71,7 +95,7 @@ class AuditionController(QObject):
         prepare_after: bool = False,
     ) -> bool:
         signalBus.play_video_segment(int(start_ms), int(end_ms))
-        media = self.resolve_media()
+        media = self.resolve_audio()
         if not media:
             if prompt_if_missing:
                 self.stop()

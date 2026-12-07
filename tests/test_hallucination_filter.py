@@ -521,7 +521,7 @@ class EngineMetadataTests(unittest.TestCase):
         self.cache.get_asr_result.return_value = None
         self.addCleanup(cache.stop)
         self.engine = FasterWhisperASR(str(self.audio), str(executable), "large-v3", str(folder),
-                                       language="ja", device="cuda", batch_size=4, use_cache=True,
+                                       language="ja", device="cuda", use_cache=True,
                                        audit_dir=folder / "audit")
 
     def process(self, command, metadata=True, code=0, **kwargs):
@@ -820,17 +820,29 @@ class EngineMetadataTests(unittest.TestCase):
                 srt = self.engine._run()
         self.assertIn(THANKS, srt)
 
-    def test_oom_retry_cannot_reuse_metadata_from_the_failed_attempt(self):
-        calls = []
+    def test_cuda_fallback_cannot_reuse_metadata_from_the_failed_worker(self):
         def start(command, **kwargs):
+            if Path(command[2]).name == "whisper_gpu_worker.py":
+                config = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+                Path(config["output_json"]).write_text(
+                    json.dumps({"segments": [evidence()]}), encoding="utf-8",
+                )
+                process = Mock()
+                process.stdout = io.BytesIO(b"out of memory\n")
+                process.wait.return_value = process.poll.return_value = 1
+                return process
             path = Path(command[command.index("-l") - 1]).with_suffix(".json")
             self.assertFalse(path.exists())
-            calls.append(command)
-            return self.process(command, metadata=len(calls) == 1, code=1 if len(calls) == 1 else 0)
-        with patch("app.core.bk_asr.faster_whisper.subprocess.Popen", side_effect=start):
-            with self.assertLogs("faster_whisper", level="WARNING"):
-                srt = self.engine._run()
-        self.assertEqual(len(calls), 2)
+            return self.process(command, metadata=False)
+
+        worker_spec = (Path(sys.executable), self.audio.parent, None)
+        with (
+            patch.object(self.engine, "_resolve_ct2_worker_spec", return_value=worker_spec),
+            patch("app.core.bk_asr.faster_whisper.start_process", side_effect=start) as launch,
+            self.assertLogs("faster_whisper", level="WARNING"),
+        ):
+            srt = self.engine._run()
+        self.assertEqual(launch.call_count, 2)
         self.assertIn(THANKS, srt)
 
     def test_stage2_known_phrase_verification_requires_counter_evidence(self):

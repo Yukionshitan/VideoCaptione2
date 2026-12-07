@@ -11,6 +11,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -23,8 +24,15 @@ from openai import OpenAI
 from app.config import CACHE_PATH
 from app.core.bk_asr.asr_data import normalize_basis_text
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
-from app.core.bk_asr.asr_verifier import ASRVerifierReport, compute_kana_similarity
-from app.core.bk_asr.hallucination_phrases import looks_looping
+from app.core.bk_asr.asr_verifier import (
+    ASRVerifierReport,
+    _COMMON_BACKCHANNEL_NORMS,
+    _MIXED_LATIN_GIBBERISH_RE,
+    _STRICT_FOREIGN_SCRIPT_RE,
+    compute_kana_similarity,
+)
+from app.core.bk_asr.hallucination_audit import VerificationRegion, shares_verification_span
+from app.core.bk_asr.hallucination_phrases import looks_looping, normalize
 from app.core.bk_asr.gap_verifier import (
     TIER_AGREED,
     TIER_DISPUTED,
@@ -71,6 +79,8 @@ CATEGORY_ALIGNMENT = "alignment_anomaly"
 
 # Overlong single cues (>= 7s) are noticeable even without understanding Japanese.
 OVERLONG_ALIGNMENT_MS = 7000
+LONG_REVIEW_GAP_MS = 30_000
+OVERLONG_DISPLAY_MS = 10_000
 _KATAKANA_TO_HIRAGANA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
 # Heuristic acoustic-vs-text mismatch bounds (zero-cost cues where a listener hears an instant mismatch)
 SHORT_CUE_MAX_MS = 1100
@@ -79,6 +89,19 @@ LONG_CUE_MIN_MS = 6500
 LONG_CUE_MAX_CHARS = 3
 _INLINE_REPEAT_RE = re.compile(r"([^\s、。,.!?！？]{2,20})(?:[\s、。,.!?！？]*\1){2,}")
 _EFFECTIVE_CHAR_RE = re.compile(r"[^\s、。,.!?！？「」『』（）()・…~～\-—]")
+_JA_SCRIPT_CHECK_RE = re.compile(r"[ぁ-ゖァ-ヺ]")
+_OVERLONG_GREETING_RE = re.compile(
+    r"^(?:おやすみなさい|おやすみ|お疲れ様でした|お疲れ様です|ごちそうさまでした|ごちそうさま|"
+    r"おはようございます|さようなら|ありがとうございました)[。！？?!…\s]*$"
+)
+_REPETITION_NOTE_HINT_RE = re.compile(r"连续重复|单句内出现连续重复|符号/长音循环")
+_UNVERIFIED_GAP_MEDIUM_MS = 2500
+_AXIS_LABELS = {
+    "acoustic": "声学",
+    "timing": "时序",
+    "semantic": "文本",
+    "repetition": "重复",
+}
 
 
 def effective_char_count(text: str) -> int:
@@ -94,13 +117,18 @@ _REASON_CODE_LABELS = {
     "known_hallucination_phrase": "命中常见片尾/静音幻觉套话",
     "high_no_speech_prob": "无人声概率偏高",
     "low_avg_logprob": "识别置信度偏低",
+    "very_low_avg_logprob": "整句识别置信度极低",
+    "near_silent_vocal_track": "人声轨几乎无声",
     "high_compression_ratio": "文本重复压缩率异常",
     "weak_speech": "该段人声音量偏轻",
     "low_word_prob": "逐词识别置信度偏低",
+    "low_mean_word_probability": "平均词置信度偏低",
     "non_target_language": "混入非目标语种字符",
+    "unexpected_non_japanese_script": "混入异语种或乱码字符",
     "stretched_short_word": "短词时间被异常拉长",
     "overlong_word_duration": "单词时长跨度异常偏长",
     "collapsed_word_timing": "词级时间戳疑似挤压坍塌",
+    "low_confidence_word_cluster": "连续低置信词簇",
     "projection_boundary_drift": "字幕边界与原始词时间戳略有偏移",
     "secondary_not_run": "尚未运行第二模型复听",
     "dedup_covered_by_gap_review": "已与漏句复查重合",
@@ -160,6 +188,18 @@ def humanize_verifier_evidence(
                 "疑似漏听人声（有复听候选）",
                 f"空档持续 {dur_s:.1f} 秒且检测到语音。不用懂日语：点试听听一下是不是真有人在说话，或点「用中文对比」看候选意思是否贴合前后剧情。",
             )
+        if "secondary_not_run" in codes:
+            if dur_ms < _UNVERIFIED_GAP_MEDIUM_MS:
+                return (
+                    PRIORITY_LOW,
+                    f"疑似短空档（未复听 · {dur_s:.1f}s）",
+                    f"空档仅 {dur_s:.1f} 秒且未经第二模型复听，多为换气或背景音；如需集中排查漏句请点顶部「扫描漏句」。",
+                )
+            return (
+                PRIORITY_MEDIUM,
+                f"疑似漏听人声（未复听 · {dur_s:.1f}s）",
+                f"空档持续 {dur_s:.1f} 秒但尚未经第二模型复听。点试听听出“有人在说话（不是纯BGM/呼吸声）”即可扫描漏句补录。",
+            )
         return (
             PRIORITY_HIGH,
             "疑似漏听人声",
@@ -179,11 +219,11 @@ def humanize_verifier_evidence(
                 "疑似静音 / 片尾幻觉",
                 "该时段疑似没人说话却冒出字幕（如片尾套话）。点试听确认无人说话即可直接删除该行。",
             )
-        if suspect == "language" or "non_target_language" in codes:
+        if suspect == "language" or codes & {"non_target_language", "unexpected_non_japanese_script"}:
             return (
                 PRIORITY_HIGH,
-                "疑似识别错语种",
-                "原文混入其他语种字符，可能是噪声误识。结合中文译文和试听决定重听或删除。",
+                "疑似识别错语种 / 混入乱码",
+                "原文混入其他语种或异常拉丁乱码字符，极可能是识别误识。结合中文译文和试听决定重听或删除。",
             )
         if ev.primary_text and ev.secondary_text:
             if _same_subtitle_text(ev.primary_text, ev.secondary_text):
@@ -197,7 +237,7 @@ def humanize_verifier_evidence(
                 "双模型识别分歧",
                 "当前原文与 Qwen 独立复听不一致。不懂日语可直接点「用中文对比两版差异」，看哪版意思更贴合前后中文剧情。",
             )
-        if suspect == "weak_speech" or codes & {"weak_speech", "low_word_prob"}:
+        if suspect == "weak_speech" or codes & {"weak_speech", "low_word_prob", "low_mean_word_probability"}:
             if decision == "shadow_confirmed_ok":
                 return (
                     PRIORITY_LOW,
@@ -243,7 +283,7 @@ class ReviewQueueItem:
     """Unified actionable review item surfaced in `4 字幕核查`."""
 
     item_id: str
-    source: str  # "translation" | "verifier" | "gap"
+    source: str
     category: str  # CATEGORY_*
     priority: str  # PRIORITY_HIGH | PRIORITY_MEDIUM | PRIORITY_LOW
     title: str
@@ -264,6 +304,24 @@ class ReviewQueueItem:
     is_dismissed: bool = False
     meta_badges: List[str] = field(default_factory=list)
     dismissal_key: str = ""
+    # Region evidence belongs to the whole interval, never to a single editable row.
+    region_members: tuple = ()
+
+    @property
+    def is_verification_region(self) -> bool:
+        return self.source == "verification_region"
+
+    def live_region_rows(self, model_data, *, include_frozen=False):
+        indices = []
+        for idx, sid, start, end, text in self.region_members:
+            row = model_data.get(str(idx + 1), {})
+            if (row.get("review_status") == "ignored" or
+                    (not include_frozen and row.get("review_status") == "frozen")):
+                continue
+            if ((row.get("segment_id") or "", row.get("start_time"), row.get("end_time"),
+                 (row.get("original_subtitle") or "").strip()) == (sid, start, end, text)):
+                indices.append(idx)
+        return indices
 
     @property
     def is_low_risk(self) -> bool:
@@ -277,6 +335,11 @@ def _review_dismissal_key(item: ReviewQueueItem, row: dict, error_revision: str,
         if item.item_id.startswith("tr-fail:"):
             error = {key: value for key, value in item.raw_ref.items() if key != "row_key"}
             evidence.extend([error_revision, error])
+    elif item.source == "verification_region":
+        region = item.raw_ref
+        # Row numbers can change after editing unrelated earlier subtitles.
+        evidence = [region.run_id, region.start_ms, region.end_ms, region.original, region.reason, region.issue,
+                    region.retry, region.engine, region.verification, [m[1:] for m in item.region_members]]
     elif item.source == "verifier":
         ev = item.raw_ref
         evidence.extend([
@@ -292,21 +355,305 @@ def _review_dismissal_key(item: ReviewQueueItem, row: dict, error_revision: str,
     return f"{item.item_id}@{hashlib.sha256(encoded).hexdigest()}"
 
 
+def _review_timing_signals(model_data, evidence):
+    """Locate long gaps and one corroborating stretched word per overlong display cue."""
+    if not evidence:
+        return {}, {}
+    timeline = sorted(
+        (int(row["start_time"]), int(row["end_time"]), int(key) - 1)
+        for key, row in model_data.items()
+        if key.isdigit() and row.get("review_status") != "ignored"
+        and row.get("start_time") is not None and row.get("end_time") is not None
+    )
+    starts = [start for start, _, _ in timeline]
+    previous_ends = []
+    covered_until = None
+    gaps = {}
+    for start, end, row_idx in timeline:
+        previous_ends.append(covered_until)
+        if covered_until is not None and start - covered_until >= LONG_REVIEW_GAP_MS:
+            gaps[row_idx] = start - covered_until
+        covered_until = end if covered_until is None else max(covered_until, end)
+
+    longest_by_row = {}
+    for index, ev in enumerate(evidence):
+        if (ev.error_category != CATEGORY_ALIGNMENT or ev.secondary_text
+                or "stretched_short_word" not in ev.reason_codes
+                or ev.decision in ("shadow_noise_suppressed", "shadow_confirmed_ok")):
+            continue
+        pos = bisect_right(starts, ev.start_ms) - 1
+        if pos < 0:
+            continue
+        start, end, row_idx = timeline[pos]
+        # Require unique containment. An unbound word on a shared boundary must
+        # not turn a neighbouring subtitle into an actionable editing target.
+        if (end - start < OVERLONG_DISPLAY_MS or not ev.start_ms < ev.end_ms <= end
+                or (previous_ends[pos] is not None and previous_ends[pos] > ev.start_ms)
+                or (pos + 1 < len(starts) and starts[pos + 1] < ev.end_ms)):
+            continue
+        row = model_data[str(row_idx + 1)]
+        if ev.segment_id and row.get("segment_id") != ev.segment_id:
+            continue
+        word = normalize(ev.primary_text or "")
+        if not word or word not in normalize(row.get("original_subtitle") or ""):
+            continue
+        duration = ev.end_ms - ev.start_ms
+        if row_idx not in longest_by_row or duration > longest_by_row[row_idx][0]:
+            longest_by_row[row_idx] = duration, index
+    return gaps, {index: row_idx for row_idx, (_, index) in longest_by_row.items()}
+
+
+def _verification_region_items(regions, model_data):
+    if not regions or not model_data:
+        return
+    rows = [(int(key) - 1, row.get("segment_id") or "", int(row["start_time"]), int(row["end_time"]),
+             (row.get("original_subtitle") or "").strip())
+            for key, row in model_data.items() if key.isdigit() and row.get("review_status") != "ignored"
+            and row.get("start_time") is not None and row.get("end_time") is not None]
+    for region in regions:
+        members = tuple(m for m in rows if shares_verification_span(m[2], m[3], region.start_ms, region.end_ms))
+        reason = ("请连听整段，再逐行核对下列字幕。" if members else
+                  "当前没有对应的有效字幕行，可试听原声并标记已核查。")
+        if region.shared:
+            reason = "两份识别读数有相同字句：" + "、".join(region.shared) + "。 " + reason
+        if region.reason == "cue_mapping_mismatch":
+            reason += " 本段复读与字幕边界未能对齐。"
+        elif region.issue == "looping_reading":
+            reason += " 核验读数出现循环，无法确认原文。"
+        elif region.reason == "repetition_retry_not_corroborated":
+            reason += " 两份读数未能确认整段复读的替换文本。"
+        engine = {"qwen": "Qwen", "whisper": "Whisper"}.get(region.engine, region.engine)
+        yield ReviewQueueItem(
+            item_id=f"verifier:region-{region.start_ms}-{region.end_ms}", source="verification_region",
+            category=CATEGORY_RECOGNITION, priority=PRIORITY_HIGH,
+            title=f"核验未决 · 整段试听（{len(members)} 行）", plain_reason=reason,
+            start_ms=region.start_ms, end_ms=region.end_ms, region_members=members, raw_ref=region,
+            official_text="\n".join(f"#{m[0] + 1} {m[4]}" for m in members),
+            candidate_a_label=("Whisper 初识" if region.retry is None else
+                               "Whisper 局部重听" if region.retry else "Whisper 局部重听（空读数）"),
+            candidate_a_text=region.original if region.retry is None else region.retry,
+            candidate_b_label=f"{engine} 核验".strip(), candidate_b_text=region.verification,
+        )
+
+
+def _fuse_row_review_items(
+    items: List[ReviewQueueItem],
+    model_data: Dict[str, dict],
+    verification_regions: Sequence[VerificationRegion] = (),
+) -> List[ReviewQueueItem]:
+    """Apply 4-axis orthogonal signal fusion and per-row ASR deduplication.
+
+    Axes:
+      1. acoustic: cross-model divergence / low logprob / high no_speech / non-backchannel weak_speech
+      2. timing: stretched short word on overlong row / collapsed word timing / unreadable flash / sparse cue
+      3. semantic: foreign-script leak / known hallucination phrase / substantive correction / translation failure
+      4. repetition: single-kana loop / phrase repetition / consecutive repetition
+
+    Preserves all `CATEGORY_TRANSLATION` items (for the translation tab) while collapsing
+    correlated same-row ASR alerts into one primary card and escalating only on true cross-axis
+    corroboration (never on same-axis echoes like weak_speech + low_confidence_word_cluster or
+    projection_boundary_drift).
+    """
+    rowless: List[ReviewQueueItem] = []
+    by_row: Dict[int, List[ReviewQueueItem]] = {}
+    for item in items:
+        if item.row_index < 0:
+            rowless.append(item)
+        else:
+            by_row.setdefault(item.row_index, []).append(item)
+
+    vr_spans = [
+        (int(r.start_ms), int(r.end_ms))
+        for r in (verification_regions or ())
+        if getattr(r, "end_ms", 0) > getattr(r, "start_ms", 0)
+    ]
+
+    fused: List[ReviewQueueItem] = list(rowless)
+    for row_idx, row_items in by_row.items():
+        tr_items = [it for it in row_items if it.category == CATEGORY_TRANSLATION]
+        asr_items = [it for it in row_items if it.category != CATEGORY_TRANSLATION]
+        if not asr_items:
+            fused.extend(tr_items)
+            continue
+
+        row = (model_data or {}).get(str(row_idx + 1), {})
+        orig = (row.get("original_subtitle") or "").strip()
+        orig_norm = normalize(orig)
+        row_start = int(row.get("start_time", asr_items[0].start_ms))
+        row_end = int(row.get("end_time", asr_items[0].end_ms))
+        dur_ms = max(0, row_end - row_start)
+        note_text = (row.get("translation_note") or "").strip()
+        is_backchannel = (
+            orig_norm in _COMMON_BACKCHANNEL_NORMS
+            or (0 < len(orig_norm) <= 2 and dur_ms < 3000)
+        )
+
+        axes = {"acoustic": 0, "timing": 0, "semantic": 0, "repetition": 0}
+        if any(shares_verification_span(row_start, row_end, vs, ve) for vs, ve in vr_spans):
+            axes["acoustic"] = 3
+
+        for it in row_items:
+            ev = it.raw_ref if it.source == "verifier" else None
+            codes = set(getattr(ev, "reason_codes", ()) or ())
+            suspect = str(getattr(ev, "suspect_type", "") or "")
+            has_divergent_secondary = bool(
+                ev is not None
+                and ev.secondary_text
+                and not _same_subtitle_text(ev.primary_text or orig, ev.secondary_text)
+            )
+            if has_divergent_secondary or (
+                codes & {"high_no_speech_prob", "very_low_avg_logprob", "low_avg_logprob", "near_silent_vocal_track"}
+            ) or (it.priority == PRIORITY_HIGH and "长空档后的字幕识别置信度偏低" in it.title):
+                axes["acoustic"] = max(axes["acoustic"], 3)
+            elif suspect == "weak_speech" or (
+                codes & {"weak_speech", "low_word_prob", "low_mean_word_probability", "low_confidence_word_cluster"}
+            ):
+                if getattr(ev, "decision", "") == "shadow_confirmed_ok":
+                    axes["acoustic"] = max(axes["acoustic"], 1)
+                elif is_backchannel and not has_divergent_secondary:
+                    axes["acoustic"] = max(axes["acoustic"], 1)
+                else:
+                    axes["acoustic"] = max(axes["acoustic"], 2)
+
+            if (
+                (it.item_id.startswith(("heur-dense:", "heur-sparse:")) and it.priority == PRIORITY_HIGH)
+                or ("stretched_short_word" in codes and dur_ms >= OVERLONG_DISPLAY_MS)
+                or ("collapsed_word_timing" in codes)
+            ):
+                axes["timing"] = max(axes["timing"], 3)
+            elif (
+                "overlong_word_duration" in codes
+                or (it.category == CATEGORY_ALIGNMENT and dur_ms >= OVERLONG_ALIGNMENT_MS and "projection_boundary_drift" not in codes)
+                or it.item_id.startswith(("heur-dense:", "heur-sparse:"))
+            ):
+                axes["timing"] = max(axes["timing"], 2)
+            elif "stretched_short_word" in codes:
+                axes["timing"] = max(axes["timing"], 1)
+
+            if (
+                suspect == "language"
+                or bool(codes & {"non_target_language", "unexpected_non_japanese_script"})
+                or it.item_id.startswith(("heur-lang:", "tr-fail:", "tr-empty:"))
+                or suspect == "hallucination"
+                or "known_hallucination_phrase" in codes
+                or (it.item_id.startswith("heur-halluc:") and (
+                    bool(WHISPER_OUTRO_RE.search(orig)) or bool(_OVERLONG_GREETING_RE.match(orig))
+                ))
+            ):
+                axes["semantic"] = max(axes["semantic"], 3)
+            elif (
+                (it.item_id.startswith("tr-note:") and not _REPETITION_NOTE_HINT_RE.search(note_text))
+                or (it.item_id.startswith("tr-corr:") and it.priority != PRIORITY_LOW)
+            ):
+                axes["semantic"] = max(axes["semantic"], 2)
+
+            if "single_kana_loop" in codes:
+                axes["repetition"] = max(axes["repetition"], 3)
+            elif (
+                suspect == "repetition"
+                or bool(codes & {"phrase_repetition_loop", "identical_consecutive_tokens"})
+                or (it.item_id.startswith("heur-halluc:") and not (
+                    bool(WHISPER_OUTRO_RE.search(orig)) or bool(_OVERLONG_GREETING_RE.match(orig))
+                ))
+                or (it.item_id.startswith("tr-note:") and bool(_REPETITION_NOTE_HINT_RE.search(note_text)))
+            ):
+                if dur_ms >= 8000 or looks_looping(orig):
+                    axes["repetition"] = max(axes["repetition"], 3)
+                else:
+                    axes["repetition"] = max(axes["repetition"], 2)
+
+        active_axes = [name for name in ("acoustic", "timing", "semantic", "repetition") if axes[name] >= 2]
+
+        # Demote isolated low-value ASR noise (routine backchannel weak_speech, natural emphatic short repeat)
+        for it in asr_items:
+            ev = it.raw_ref if it.source == "verifier" else None
+            codes = set(getattr(ev, "reason_codes", ()) or ())
+            suspect = str(getattr(ev, "suspect_type", "") or "")
+            if (
+                not active_axes
+                and it.priority == PRIORITY_MEDIUM
+                and (suspect == "weak_speech" or bool(codes & {"weak_speech", "low_word_prob", "low_mean_word_probability"}))
+                and is_backchannel
+                and not it.candidate_b_text
+            ):
+                it.priority = PRIORITY_LOW
+                it.title = f"第 {row_idx + 1} 行 · 短应答轻声（低风险）"
+            elif (
+                active_axes == ["repetition"]
+                and axes["repetition"] < 3
+                and it.priority == PRIORITY_HIGH
+                and (suspect == "repetition" or it.item_id.startswith("heur-halluc:"))
+                and not it.candidate_b_text
+                and "single_kana_loop" not in codes
+                and dur_ms < 5000
+                and len(orig_norm) <= 18
+                and not looks_looping(orig)
+            ):
+                it.priority = PRIORITY_LOW
+                it.title = f"第 {row_idx + 1} 行 · 短语自然重复（低风险）"
+
+        # Collapse multiple ASR items for the same row into one primary fused card.
+        asr_items.sort(
+            key=lambda it: (
+                PRIORITY_ORDER.get(it.priority, 2),
+                0 if it.candidate_b_text else 1,
+                0 if it.category == CATEGORY_RECOGNITION else 1,
+                it.item_id,
+            )
+        )
+        primary = asr_items[0]
+        if len(asr_items) > 1:
+            merged_badges = list(primary.meta_badges)
+            for secondary in asr_items[1:]:
+                for badge in secondary.meta_badges:
+                    if badge == "字幕边界与原始词时间戳略有偏移":
+                        continue
+                    if badge not in merged_badges:
+                        merged_badges.append(badge)
+                if not primary.candidate_b_text and secondary.candidate_b_text:
+                    primary.candidate_a_label = secondary.candidate_a_label
+                    primary.candidate_a_text = secondary.candidate_a_text
+                    primary.candidate_b_label = secondary.candidate_b_label
+                    primary.candidate_b_text = secondary.candidate_b_text
+            primary.meta_badges = merged_badges[:4]
+
+        if len(active_axes) >= 2:
+            axis_tag = "多维确认(" + "+".join(_AXIS_LABELS[a] for a in active_axes[:3]) + ")"
+            if primary.priority != PRIORITY_HIGH:
+                primary.priority = PRIORITY_HIGH
+            if axis_tag not in primary.meta_badges:
+                primary.meta_badges = [axis_tag, *primary.meta_badges][:4]
+
+        fused.append(primary)
+        if primary.priority in (PRIORITY_HIGH, PRIORITY_MEDIUM):
+            for tr_it in tr_items:
+                if "ASR交叉提示" not in tr_it.meta_badges:
+                    tr_it.meta_badges = [*tr_it.meta_badges, "ASR交叉提示"][:4]
+        fused.extend(tr_items)
+
+    return fused
+
+
 def build_review_queue(
     model_data: Dict[str, dict],
     *,
     row_errors: Optional[Dict[str, dict]] = None,
     shadow_report: Optional[ASRVerifierReport] = None,
+    verification_regions: Sequence[VerificationRegion] = (),
     gap_scan_rows: Optional[Sequence[Any]] = None,
     dismissed_ids: Optional[set] = None,
     error_revision: str = "",
 ) -> List[ReviewQueueItem]:
     """Assemble and prioritize all review items across translation, Shadow verifier, and gap scan."""
-    items: List[ReviewQueueItem] = []
+    items = list(_verification_region_items(verification_regions, model_data or {}))
     dismissed = set(dismissed_ids or ())
     errors_map = dict(row_errors or {})
     rows_by_id: Dict[str, int] = {}
     rows_by_span_text: Dict[Tuple[int, int, str], int] = {}
+    ignored_segment_ids: set[str] = set()
+    ignored_span_texts: set[Tuple[int, int, str]] = set()
+    ignored_intervals: List[Tuple[int, int]] = []
+    rep_noted_rows: set[int] = set()
     accepted_gap_ids = set()
     total_rows = len(model_data or {})
     empty_count = sum(
@@ -326,6 +673,13 @@ def build_review_queue(
         end_ms = int(seg.get("end_time", start_ms))
         orig = (seg.get("original_subtitle") or "").strip()
         sid = str(seg.get("segment_id") or "")
+        if ignored:
+            if sid:
+                ignored_segment_ids.add(sid)
+            if orig:
+                ignored_span_texts.add((start_ms, end_ms, orig))
+            if end_ms > start_ms:
+                ignored_intervals.append((start_ms, end_ms))
         if shadow_report is not None:
             # Duplicate keys do not identify a unique row for editing.
             editable_idx = -1 if ignored else row_idx
@@ -341,6 +695,8 @@ def build_review_queue(
         trans = (seg.get("translated_subtitle") or "").strip()
         corr = (seg.get("corrected_text") or "").strip()
         note = (seg.get("translation_note") or "").strip()
+        if note and _REPETITION_NOTE_HINT_RE.search(note):
+            rep_noted_rows.add(row_idx)
         row_err = errors_map.get(key)
 
         if row_err:
@@ -512,13 +868,27 @@ def build_review_queue(
 
     # 3. Shadow ASRVerifier evidence (strictly read-only diagnostic records)
     if shadow_report is not None:
-        for idx, ev in enumerate(getattr(shadow_report, "evidence", ()) or ()):
+        evidence = getattr(shadow_report, "evidence", ()) or ()
+        long_gaps, stretched_rows = _review_timing_signals(model_data or {}, evidence)
+        for idx, ev in enumerate(evidence):
             row_idx = -1
             row_dict = None
-            if ev.error_category == CATEGORY_MISSING:
+            if idx in stretched_rows:
+                row_idx = stretched_rows[idx]
+                row_dict = model_data[str(row_idx + 1)]
+            elif ev.error_category == CATEGORY_MISSING:
                 if ev.gap_id in accepted_gap_ids or ev.linked_gap_id in accepted_gap_ids or any(
                     min(ev.end_ms, ge) - max(ev.start_ms, gs) >= 300
                     for gs, ge in scanned_gap_spans
+                ):
+                    continue
+                if (
+                    not ev.secondary_text
+                    and "secondary_not_run" in (ev.reason_codes or ())
+                    and any(
+                        min(ev.end_ms, ig_e + 400) > max(ev.start_ms, ig_s - 400)
+                        for ig_s, ig_e in ignored_intervals
+                    )
                 ):
                     continue
             elif ev.segment_id:
@@ -541,10 +911,29 @@ def build_review_queue(
                 and not _same_subtitle_text(row_dict.get("original_subtitle", ""), ev.primary_text)
             ):
                 continue
+            if row_idx < 0 and ev.error_category != CATEGORY_MISSING:
+                if ev.segment_id and ev.segment_id in ignored_segment_ids:
+                    continue
+                if ev.primary_text and (int(ev.start_ms), int(ev.end_ms), ev.primary_text.strip()) in ignored_span_texts:
+                    continue
             official_txt = (row_dict.get("original_subtitle") if row_dict else ev.primary_text) or ""
             translated_txt = (row_dict.get("translated_subtitle") if row_dict else "") or ""
 
             priority, title, plain = humanize_verifier_evidence(ev, translated_text=translated_txt)
+            if row_idx < 0 and ev.error_category == CATEGORY_ALIGNMENT and priority == PRIORITY_LOW:
+                continue
+            start_ms, end_ms = int(ev.start_ms), int(ev.end_ms)
+            if idx in stretched_rows:
+                start_ms, end_ms = int(row_dict["start_time"]), int(row_dict["end_time"])
+                priority, title = PRIORITY_HIGH, "字幕停留过长，短词时间戳异常"
+                plain = (f"整行停留 {(end_ms - start_ms) / 1000:.1f} 秒，其中「{ev.primary_text}」"
+                         f"占 {(ev.end_ms - ev.start_ms) / 1000:.1f} 秒。请试听整行，核对最后一个词的结束位置。")
+            elif (row_idx in long_gaps and ev.error_category == CATEGORY_RECOGNITION
+                  and priority == PRIORITY_MEDIUM
+                  and {"low_mean_word_probability", "low_word_prob"}.intersection(ev.reason_codes)):
+                priority, title = PRIORITY_HIGH, "长空档后的字幕识别置信度偏低"
+                plain = (f"上一条字幕结束后相隔 {long_gaps[row_idx] / 1000:.1f} 秒，"
+                         "这一行的词置信度也偏低。请试听原声，对照前后对白确认原文。")
             if row_idx < 0 and ev.error_category != CATEGORY_MISSING:
                 plain = "可试听这个时段并对照当前字幕，确认原始识别问题是否仍存在。"
             row_prefix = f"第 {row_idx + 1} 行 · " if row_idx >= 0 else ""
@@ -561,8 +950,8 @@ def build_review_queue(
                     priority=priority,
                     title=f"{row_prefix}{title}",
                     plain_reason=plain,
-                    start_ms=int(ev.start_ms),
-                    end_ms=int(ev.end_ms),
+                    start_ms=start_ms,
+                    end_ms=end_ms,
                     row_index=row_idx,
                     segment_id=str(ev.segment_id or (row_dict.get("segment_id") if row_dict else "") or ""),
                     gap_id=str(ev.gap_id or ev.linked_gap_id or ""),
@@ -586,11 +975,18 @@ def build_review_queue(
         for it in items
         if it.row_index >= 0 and it.category in (CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT)
     }
+    flagged_lang_rows = {
+        it.row_index
+        for it in items
+        if it.row_index >= 0
+        and it.source == "verifier"
+        and getattr(it.raw_ref, "suspect_type", "") == "language"
+    }
     for key, seg in (model_data or {}).items():
         if not key.isdigit():
             continue
         row_idx = int(key) - 1
-        if row_idx in flagged_row_indices or seg.get("review_status") == "ignored":
+        if seg.get("review_status") == "ignored":
             continue
         orig = (seg.get("original_subtitle") or "").strip()
         if not orig:
@@ -601,9 +997,49 @@ def build_review_queue(
         dur_ms = max(0, end_ms - start_ms)
         dur_s = dur_ms / 1000.0
         n_chars = effective_char_count(orig)
+        translated_chars = effective_char_count(trans)
+        unreadable_flash = (0 < dur_ms < 300 and translated_chars >= 5 and translated_chars > 20 * dur_s)
         sid = str(seg.get("segment_id") or "")
 
-        if WHISPER_OUTRO_RE.search(orig) or _INLINE_REPEAT_RE.search(orig) or looks_looping(orig):
+        # Hard red-line: any non-Japanese foreign script or mixed Latin gibberish on a Japanese row
+        if row_idx not in flagged_lang_rows and (
+            _STRICT_FOREIGN_SCRIPT_RE.search(orig)
+            or (_JA_SCRIPT_CHECK_RE.search(orig) and _MIXED_LATIN_GIBBERISH_RE.search(orig))
+            or re.fullmatch(r"\d+[a-z]{2,}", orig)
+        ):
+            iid = f"heur-lang:{sid or key}"
+            items.append(
+                ReviewQueueItem(
+                    item_id=iid,
+                    source="heuristic",
+                    category=CATEGORY_RECOGNITION,
+                    priority=PRIORITY_HIGH,
+                    title=f"第 {row_idx + 1} 行 · 疑似混入异语种 / 乱码字符",
+                    plain_reason="原文混入韩文/希伯来文/西里尔文或异常拉丁乱码字符，极可能是识别误识。请试听或点击「重听选中行」。",
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    row_index=row_idx,
+                    segment_id=sid,
+                    official_text=orig,
+                    translated_text=trans,
+                    is_dismissed=iid in dismissed,
+                    meta_badges=["异语种/乱码"],
+                )
+            )
+            flagged_row_indices.add(row_idx)
+            if not unreadable_flash:
+                continue
+
+        if row_idx in flagged_row_indices and not unreadable_flash:
+            continue
+
+        is_known_outro = bool(WHISPER_OUTRO_RE.search(orig)) or (
+            dur_ms >= 7000 and bool(_OVERLONG_GREETING_RE.match(orig))
+        )
+        is_inline_loop = row_idx not in rep_noted_rows and (
+            bool(_INLINE_REPEAT_RE.search(orig)) or looks_looping(orig)
+        )
+        if row_idx not in flagged_row_indices and (is_known_outro or is_inline_loop):
             iid = f"heur-halluc:{sid or key}"
             items.append(
                 ReviewQueueItem(
@@ -623,7 +1059,9 @@ def build_review_queue(
                     meta_badges=["疑似幻觉"],
                 )
             )
-        elif 0 < dur_ms < 300 or (0 < dur_ms <= SHORT_CUE_MAX_MS and n_chars >= SHORT_CUE_MIN_CHARS):
+            if not unreadable_flash:
+                continue
+        if 0 < dur_ms < 300 or (0 < dur_ms <= SHORT_CUE_MAX_MS and n_chars >= SHORT_CUE_MIN_CHARS):
             iid = f"heur-dense:{sid or key}"
             flash = dur_ms < 300
             items.append(
@@ -631,10 +1069,11 @@ def build_review_queue(
                     item_id=iid,
                     source="heuristic",
                     category=CATEGORY_ALIGNMENT if flash else CATEGORY_RECOGNITION,
-                    priority=PRIORITY_HIGH if n_chars >= SHORT_CUE_MIN_CHARS else PRIORITY_MEDIUM,
+                    priority=PRIORITY_HIGH if unreadable_flash or n_chars >= SHORT_CUE_MIN_CHARS else PRIORITY_MEDIUM,
                     title=(f"第 {row_idx + 1} 行 · 字幕仅显示 {dur_ms} 毫秒" if flash else
                            f"第 {row_idx + 1} 行 · 时长极短字数过多 ({dur_s:.1f}s/{n_chars}字)"),
-                    plain_reason=("请预览字幕是否一闪而过，并结合相邻对白核对起止时间。" if flash else
+                    plain_reason=(f"译文 {translated_chars} 字仅显示 {dur_ms} 毫秒，请结合相邻对白核对时间。" if unreadable_flash else
+                                  "请预览字幕是否一闪而过，并结合相邻对白核对起止时间。" if flash else
                                   f"仅 {dur_s:.1f} 秒却出现 {n_chars} 个字，请试听核对文字和时间轴。"),
                     start_ms=start_ms,
                     end_ms=end_ms,
@@ -646,7 +1085,7 @@ def build_review_queue(
                     meta_badges=["音文反差"],
                 )
             )
-        elif dur_ms >= 10_000 or (dur_ms >= LONG_CUE_MIN_MS and 0 < n_chars <= LONG_CUE_MAX_CHARS):
+        elif dur_ms >= OVERLONG_DISPLAY_MS or (dur_ms >= LONG_CUE_MIN_MS and 0 < n_chars <= LONG_CUE_MAX_CHARS):
             iid = f"heur-sparse:{sid or key}"
             sparse = 0 < n_chars <= LONG_CUE_MAX_CHARS
             items.append(
@@ -667,6 +1106,8 @@ def build_review_queue(
                     meta_badges=["音文反差"],
                 )
             )
+
+    items = _fuse_row_review_items(items, model_data or {}, verification_regions)
 
     audio_hash = getattr(shadow_report, "audio_hash", "")
     for item in items:

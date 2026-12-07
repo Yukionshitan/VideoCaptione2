@@ -62,6 +62,7 @@ class WhisperAPISettingWidget(QWidget):
             self.tr("输入 Whisper API Key"),
             "sk-",
             self.setting_group,
+            password=True,
         )
 
         # Model

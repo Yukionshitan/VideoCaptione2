@@ -8,6 +8,18 @@ import wave
 from pathlib import Path
 
 
+def result_with_readings(index, text, language, whisper, converter):
+    def reading(value):
+        chunks = converter.convert(unicodedata.normalize("NFKC", value))
+        return "".join(part["hira"] for part in chunks)
+
+    result = dict(index=index, text=text, language=language,
+                  qwen_kana=reading(text), whisper_kana=reading(whisper))
+    for key, source, other in (("qwen_terms", text, whisper), ("whisper_terms", whisper, text)):
+        result[key] = [reading(term) for term in re.findall(r"[㐀-鿿々]{2,}", source) if term not in other]
+    return result
+
+
 def decode(model, manifest, output):
     data_root = os.environ.get("VIDEOCAPTIONER_DATA_ROOT")
     default_deps = Path(__file__).resolve().parents[3] / "AppData" / "gap-review-runtime"
@@ -25,9 +37,6 @@ def decode(model, manifest, output):
     from pykakasi import kakasi
 
     converter = kakasi()
-    def reading(text):
-        chunks = converter.convert(unicodedata.normalize("NFKC", text))
-        return "".join(part["hira"] for part in chunks)
 
     recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
         conv_frontend=str(model / "conv_frontend.onnx"),
@@ -48,11 +57,7 @@ def decode(model, manifest, output):
             tagged = re.fullmatch(r"language\s+(.+?)<asr_text>(.*)", text, flags=re.DOTALL | re.I)
             if tagged:
                 lang, text = tagged.group(1), tagged.group(2).strip()
-            result = dict(index=entry["index"], text=text, language=lang,
-                          qwen_kana=reading(text), whisper_kana=reading(entry["whisper"]))
-            whisper = entry["whisper"]
-            for key, source, other in (("qwen_terms", text, whisper), ("whisper_terms", whisper, text)):
-                result[key] = [reading(term) for term in re.findall(r"[㐀-鿿々]{2,}", source) if term not in other]
+            result = result_with_readings(entry["index"], text, lang, entry["whisper"], converter)
             results.write(json.dumps(result, ensure_ascii=False) + "\n")
             results.flush()
 

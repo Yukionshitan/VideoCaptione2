@@ -59,6 +59,7 @@ class SubtitleThread(CancellableThread):
         self.state_snapshot = None
         self.saved_state_snapshot = None
         self.untranslated_rows: list[str] = []
+        self.skipped_items: list = []
         self._switching_language = False
         self.project_media_path = task.video_path
         self._stage_count = 1
@@ -91,23 +92,12 @@ class SubtitleThread(CancellableThread):
 
     def _setup_api_config(self) -> SubtitleConfig:
         """校验并准备 LLM API 配置，避免每次任务都发送额外探测请求。"""
-        public_base_url = "https://ddg.bkfeng.top/v1"
         requested = self.task.subtitle_config
         base_url, api_key = normalize_llm_credentials(requested.base_url, requested.api_key)
         llm_model = (requested.llm_model or "").strip()
         if not llm_model:
             raise ValueError(self.tr("未配置 LLM 模型名称，请在设置中选择或填写模型"))
-        config = replace(requested, base_url=base_url, api_key=api_key, llm_model=llm_model)
-        if base_url.rstrip("/") == public_base_url:
-            if not self.service_manager.increment_usage("llm", self.MAX_DAILY_LLM_CALLS):
-                raise Exception(
-                    self.tr(
-                        f"公益LLM服务已达到每日使用限制 {self.MAX_DAILY_LLM_CALLS} 次，建议使用自己的API"
-                    )
-                )
-            config.thread_num = 5
-            config.batch_size = 10
-        return config
+        return replace(requested, base_url=base_url, api_key=api_key, llm_model=llm_model)
 
     def _set_stage_count(self, count: int) -> None:
         self._stage_count = max(1, int(count))
@@ -158,8 +148,9 @@ class SubtitleThread(CancellableThread):
             )
             self.saved_state_snapshot = result.saved_state_snapshot
             self.untranslated_rows = list(result.untranslated_rows)
-            if result.skipped_items:
-                self.skipped_summary.emit(result.skipped_items)
+            self.skipped_items = list(result.skipped_items or ())
+            if self.skipped_items:
+                self.skipped_summary.emit(self.skipped_items)
             self.finished.emit(result.video_path, result.output_path)
         except Exception as e:
             check_cancelled()

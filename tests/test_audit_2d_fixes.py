@@ -357,12 +357,24 @@ class RateLimitFrozenFailureAndCastCacheTests(unittest.TestCase):
             runner.invoke(lambda: (_ for _ in ()).throw(Fake429("daily quota")))
         self.assertLess(time.monotonic() - t0, 1.0)
         self.assertIn("86400", str(ctx.exception))
-        # Shared bucket must NOT be locked for 86400s
+        # Shared bucket must NOT lock cooldown_until (sleep) for 86400s
         self.assertLessEqual(bucket.cooldown_until, time.monotonic() + 1.0)
+        self.assertGreater(bucket.blocked_until, time.monotonic() + 1000.0)
 
-        # A new request on the same bucket proceeds immediately
+        # A second runner on the SAME bucket fails fast without sleeping OR hitting the server
+        t1 = time.monotonic()
         runner2 = LLMRequestRunner(bucket, stop, logger, stage="translate", cancel_message="cancelled")
-        self.assertEqual(runner2.invoke(lambda: "ok"), "ok")
+        sent = []
+        with self.assertRaises(BatchTransportError) as ctx2:
+            runner2.invoke(lambda: sent.append(1) or "ok")
+        self.assertLess(time.monotonic() - t1, 1.0)
+        self.assertFalse(ctx2.exception.retryable)
+        self.assertEqual(sent, [])
+
+        # An isolated bucket (different key) still proceeds immediately
+        other_bucket = RateLimitRegistry.get_bucket("https://api.example.invalid/v1", "k2", max_concurrency=2)
+        runner3 = LLMRequestRunner(other_bucket, stop, logger, stage="translate", cancel_message="cancelled")
+        self.assertEqual(runner3.invoke(lambda: "ok"), "ok")
 
     def test_trn02_total_failure_guard_triggers_even_when_frozen_rows_exist(self):
         runner = SubtitlePipelineRunner()

@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from urllib.parse import urlparse
 
-from PyQt5.QtCore import QSize, QStandardPaths, Qt, pyqtSignal
+from PyQt5.QtCore import QThread, QSize, QStandardPaths, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -42,7 +42,6 @@ from qfluentwidgets import (
 
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
-from app.components.DonateDialog import DonateDialog
 from app.components.LanguageSettingDialog import LanguageSettingDialog
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
@@ -52,6 +51,7 @@ from app.components.page_style import (
     RADIUS_MD,
     RADIUS_SM,
     SurfaceCard,
+    TaskErrorBar,
     VerticalSeparator,
     _connect_theme_listener,
     apply_page_font,
@@ -68,6 +68,7 @@ from app.core.entities import (
     TranslatorServiceEnum,
 )
 from app.core.utils.faster_whisper_runtime import PRESETS as FASTER_WHISPER_PRESETS
+from app.core.subtitle_processor.translation_state import atomic_write_json
 from app.thread.video_download_thread import VideoDownloadThread
 from app.view.log_window import LogWindow
 
@@ -97,6 +98,7 @@ def _load_last_session(path: Path | None = None) -> dict | None:
             "work_output_path": str(data.get("work_output_path") or "").strip(),
             "publish_output_path": str(data.get("publish_output_path") or "").strip(),
             "target_language": str(data.get("target_language") or "").strip(),
+            "review_position": data["review_position"] if isinstance(data.get("review_position"), dict) else {},
             "name": str(data.get("name") or Path(subtitle_path).name),
             "timestamp": str(data.get("timestamp") or ""),
         }
@@ -111,6 +113,7 @@ def _save_last_session(
     target_language: str = "",
     work_output_path: str = "",
     publish_output_path: str = "",
+    review_position: dict | None = None,
     path: Path | None = None,
 ) -> None:
     target = str(subtitle_path or "").strip()
@@ -125,10 +128,11 @@ def _save_last_session(
             "work_output_path": str(work_output_path or "").strip(),
             "publish_output_path": str(publish_output_path or "").strip(),
             "target_language": str(target_language or "").strip(),
+            "review_position": review_position or {},
             "name": Path(target).name,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
         }
-        store_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(store_path, payload, keep_backup=False)
     except OSError:
         pass
 
@@ -194,7 +198,6 @@ def _current_llm_model_label(service: LLMServiceEnum) -> str:
         LLMServiceEnum.LM_STUDIO: cfg.lm_studio_model.value,
         LLMServiceEnum.GEMINI: cfg.gemini_model.value,
         LLMServiceEnum.CHATGLM: cfg.chatglm_model.value,
-        LLMServiceEnum.PUBLIC: cfg.public_model.value,
     }
     return str(mapping.get(service, "")).strip()
 
@@ -382,10 +385,12 @@ class TaskCreationInterface(QWidget):
         super().__init__(parent)
         self.task = None
         self.log_window = None
+        self.host_busy_reason = None
         self._recent_entries: list[dict] = []
         self._last_session: dict | None = None
         self._downloaded_subtitles: dict[str, str] = {}
         self._download_threads: set = set()
+        self._cancelled_downloads: set = set()
 
         self.setObjectName("TaskCreationInterface")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -526,10 +531,10 @@ class TaskCreationInterface(QWidget):
 
         hero_text = QVBoxLayout()
         hero_text.setSpacing(5)
-        self.hero_title = TitleLabel(self.tr("添加视频或音频"), self.drop_card)
+        self.hero_title = TitleLabel(self.tr("添加视频、音频或字幕"), self.drop_card)
         setFont(self.hero_title, 20, QFont.DemiBold)
         self.hero_description = CaptionLabel(
-            self.tr("拖拽本地媒体文件到此处，点击浏览，或直接粘贴在线视频链接"),
+            self.tr("拖拽本地文件到此处，或粘贴在线视频链接"),
             self.drop_card,
         )
         self.formats_caption = CaptionLabel("MP4 · MKV · MOV · AVI · MP3 · WAV · FLAC", self.drop_card)
@@ -546,7 +551,7 @@ class TaskCreationInterface(QWidget):
         self.search_layout.setContentsMargins(0, 4, 0, 0)
         self.search_layout.setSpacing(10)
         self.search_input = LineEdit(self.drop_card)
-        self.search_input.setPlaceholderText(self.tr("选择媒体文件，或输入视频链接"))
+        self.search_input.setPlaceholderText(self.tr("选择媒体或字幕文件，或输入视频链接"))
         self.search_input.setFixedHeight(38)
         self.search_input.setClearButtonEnabled(True)
         self.start_button = PrimaryPushButton(
@@ -556,6 +561,15 @@ class TaskCreationInterface(QWidget):
         self.start_button.setMinimumWidth(116)
         self.search_layout.addWidget(self.search_input, 1)
         self.search_layout.addWidget(self.start_button)
+        self.open_subtitle_button = PushButton(FluentIcon.DOCUMENT, self.tr("打开已有字幕"), self.drop_card)
+        self.open_subtitle_button.setFixedHeight(38)
+        self.open_subtitle_button.clicked.connect(self._open_existing_subtitle)
+        self.search_layout.addWidget(self.open_subtitle_button)
+        self.cancel_download_button = PushButton(FluentIcon.CLOSE, self.tr("取消下载"), self.drop_card)
+        self.cancel_download_button.setFixedHeight(38)
+        self.cancel_download_button.clicked.connect(self.cancel_downloads)
+        self.cancel_download_button.hide()
+        self.search_layout.addWidget(self.cancel_download_button)
         card_layout.addLayout(self.search_layout)
 
         # Inline download progress (hidden when idle)
@@ -571,6 +585,8 @@ class TaskCreationInterface(QWidget):
         self.status_layout.addWidget(self.status_label, 0, Qt.AlignCenter)
         self.status_layout.addWidget(self.progress_bar, 0, Qt.AlignCenter)
         card_layout.addLayout(self.status_layout)
+        self.download_error = TaskErrorBar(self.drop_card)
+        card_layout.addWidget(self.download_error)
 
         self.center_layout.addWidget(self.drop_card)
 
@@ -685,19 +701,14 @@ class TaskCreationInterface(QWidget):
         self.log_button.setFixedHeight(26)
         setFont(self.log_button, 12)
 
-        self.donate_button = HyperlinkButton(url="", text=self.tr("捐助"), parent=bottom_container)
-        self.donate_button.setFixedHeight(26)
-        setFont(self.donate_button, 12)
-
         self.info_label = CaptionLabel(
-            self.tr(f"© VideoCaptioner {VERSION} · By Weifeng"), bottom_container
+            f"VideoCaptioner {VERSION}", bottom_container
         )
         self.info_label.setAlignment(Qt.AlignCenter)
 
         bottom_layout.addStretch(1)
         bottom_layout.addWidget(self.info_label)
         bottom_layout.addWidget(self.log_button)
-        bottom_layout.addWidget(self.donate_button)
         bottom_layout.addStretch(1)
 
         self.main_layout.addWidget(bottom_container)
@@ -719,7 +730,6 @@ class TaskCreationInterface(QWidget):
         self.start_button.clicked.connect(self.on_start_clicked)
         self.search_input.textChanged.connect(self.on_search_input_changed)
         self.log_button.clicked.connect(self.show_log_window)
-        self.donate_button.clicked.connect(self.show_donate_dialog)
 
         self._cfg_listeners = [
             cfg.transcribe_model,
@@ -742,6 +752,9 @@ class TaskCreationInterface(QWidget):
             item.valueChanged.connect(self._refresh_preset_bar)
 
     def closeEvent(self, event):
+        self.cancel_downloads()
+        if self.log_window is not None:
+            self.log_window.close()
         for item in getattr(self, "_cfg_listeners", ()):
             try:
                 item.valueChanged.disconnect(self._refresh_preset_bar)
@@ -788,7 +801,7 @@ class TaskCreationInterface(QWidget):
         short_model = llm_model.split("/")[-1] if llm_model else ""
         if len(short_model) > 18:
             short_model = short_model[:16] + "…"
-        llm_label = f"{llm_service.value} · {short_model}" if short_model and llm_service != LLMServiceEnum.PUBLIC else llm_service.value
+        llm_label = f"{llm_service.value} · {short_model}" if short_model else llm_service.value
         self.llm_service_button.setText(llm_label)
 
         llm_menu = RoundMenu(parent=self)
@@ -934,15 +947,6 @@ class TaskCreationInterface(QWidget):
 
     def setup_values(self):
         self.search_input.setText("")
-        current_service = cfg.llm_service.value
-        if current_service == LLMServiceEnum.PUBLIC:
-            InfoBar.warning(
-                self.tr("警告"),
-                self.tr("为确保字幕修正的准确性，建议到设置中配置自己的API"),
-                duration=6000,
-                parent=self,
-                position=InfoBarPosition.BOTTOM_RIGHT,
-            )
 
     @staticmethod
     def _classify_local_file(file_path: str) -> str:
@@ -962,9 +966,11 @@ class TaskCreationInterface(QWidget):
         return self._downloaded_subtitles.pop(key, None)
 
     def _browse_media_file(self):
-        desktop_path = QStandardPaths.writableLocation(
-            QStandardPaths.DesktopLocation
-        )
+        if self.is_downloading:
+            return
+        desktop_path = cfg.last_media_directory.value
+        if not desktop_path or not Path(desktop_path).is_dir():
+            desktop_path = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
         file_dialog = QFileDialog()
         video_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedVideoFormats)
         audio_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedAudioFormats)
@@ -979,9 +985,25 @@ class TaskCreationInterface(QWidget):
             self, self.tr("选择媒体或字幕文件"), desktop_path, filter_str
         )
         if file_path:
+            cfg.set(cfg.last_media_directory, str(Path(file_path).parent))
             self.search_input.setText(file_path)
 
+    def _open_existing_subtitle(self):
+        if self.is_downloading:
+            return
+        formats = " ".join(f"*.{fmt.value}" for fmt in SupportedSubtitleFormats)
+        path, _ = QFileDialog.getOpenFileName(
+            self, self.tr("打开已有字幕"), cfg.last_media_directory.value,
+            f"{self.tr('字幕文件')} ({formats})",
+        )
+        if path:
+            cfg.set(cfg.last_media_directory, str(Path(path).parent))
+            self.search_input.setText(path)
+            self._process_file(path)
+
     def on_start_clicked(self):
+        if self.is_downloading:
+            return
         if not self.search_input.text().strip():
             self._browse_media_file()
             return
@@ -1071,7 +1093,41 @@ class TaskCreationInterface(QWidget):
         self.record_recent_task(file_path)
         self.finished.emit(file_path)
 
+    @property
+    def is_downloading(self):
+        return bool(self._download_threads)
+
+    def _update_download_ui(self):
+        running = self.is_downloading
+        self.start_button.setEnabled(not running)
+        self.open_subtitle_button.setVisible(not running)
+        self.search_input.setEnabled(not running)
+        self.cancel_download_button.setVisible(running)
+        self.cancel_download_button.setEnabled(bool(self._download_threads - self._cancelled_downloads))
+        self.progress_bar.setVisible(running)
+        self.status_label.setVisible(running)
+
+    def cancel_downloads(self):
+        for thread in self._download_threads - self._cancelled_downloads:
+            self._cancelled_downloads.add(thread)
+            thread.stop()
+        if self.is_downloading:
+            self.status_label.setText(self.tr("正在取消下载"))
+            self._update_download_ui()
+
+    def _complete_download(self, thread, callback=None, *values):
+        if thread not in self._download_threads:
+            return
+        cancelled = thread in self._cancelled_downloads
+        self._cancelled_downloads.discard(thread)
+        self._download_threads.discard(thread)
+        self._update_download_ui()
+        if callback is not None and not cancelled:
+            callback(*values)
+
     def _process_url(self, url):
+        if any(thread.url == url for thread in self._download_threads):
+            return
         self.record_recent_task(url)
         cookiefile_path = APPDATA_PATH / "cookies.txt"
         if not cookiefile_path.exists():
@@ -1085,12 +1141,20 @@ class TaskCreationInterface(QWidget):
         thread = VideoDownloadThread(url, cfg.work_dir.value)
         self.video_download_thread = thread
         self._download_threads.add(thread)
-        thread.download_finished.connect(self.on_video_download_finished)
-        thread.progress.connect(self.on_create_task_progress)
-        thread.error.connect(self.on_create_task_error)
-        thread.finished.connect(lambda _v=None, t=thread: self._download_threads.discard(t))
-        thread.error.connect(lambda _e=None, t=thread: self._download_threads.discard(t))
-        thread.start()
+        thread.download_finished.connect(lambda *paths: self._complete_download(thread, self.on_video_download_finished, *paths))
+        thread.progress.connect(lambda value, status: self.on_create_task_progress(value, status)
+                                if thread in self._download_threads and thread not in self._cancelled_downloads else None)
+        thread.error.connect(lambda error: self._complete_download(thread, self.on_create_task_error, error))
+        thread.cancelled.connect(lambda: self._complete_download(thread))
+        QThread.finished.__get__(thread).connect(lambda: self._complete_download(thread))
+        self.download_error.clear()
+        self.on_create_task_progress(0, self.tr("正在准备下载"))
+        self._update_download_ui()
+        try:
+            thread.start()
+        except Exception as error:
+            self._complete_download(thread, self.on_create_task_error, str(error))
+            return
 
         InfoBar.info(
             self.tr("开始下载"), self.tr("开始下载视频..."), duration=3000, parent=self
@@ -1123,7 +1187,7 @@ class TaskCreationInterface(QWidget):
         self.status_label.setText(status)
 
     def on_create_task_error(self, error):
-        InfoBar.error(self.tr("错误"), self.tr(error), duration=5000, parent=self)
+        self.download_error.show_error(error)
 
     def set_task(self, task):
         self.task = task
@@ -1134,7 +1198,15 @@ class TaskCreationInterface(QWidget):
             self.search_input.setText(self.task.file_path)
 
     def process(self):
+        if self.is_downloading:
+            return
         search_input = self.search_input.text().strip()
+        if self.host_busy_reason:
+            path = search_input if os.path.isfile(search_input) else None
+            reason = self.host_busy_reason(media_path=path)
+            if reason:
+                InfoBar.warning(self.tr("任务处理中"), reason, duration=3500, parent=self)
+                return
         if os.path.isfile(search_input):
             kind = self._classify_local_file(search_input)
             if kind == "subtitle":
@@ -1180,16 +1252,11 @@ class TaskCreationInterface(QWidget):
     def show_log_window(self):
         """显示日志窗口"""
         if self.log_window is None:
-            self.log_window = LogWindow()
+            self.log_window = LogWindow(self)
         if self.log_window.isHidden():
             self.log_window.show()
         else:
             self.log_window.activateWindow()
-
-    def show_donate_dialog(self):
-        """显示捐助窗口"""
-        donate_dialog = DonateDialog(self)
-        donate_dialog.exec_()
 
 
 if __name__ == "__main__":

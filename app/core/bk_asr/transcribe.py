@@ -3,7 +3,6 @@ from typing import Optional
 from app.core.bk_asr.bcut import BcutASR
 from app.core.bk_asr.faster_whisper import FasterWhisperASR
 from app.core.bk_asr.jianying import JianYingASR
-from app.core.bk_asr.kuaishou import KuaiShouASR
 from app.core.bk_asr.whisper_api import WhisperAPI
 from app.core.bk_asr.whisper_cpp import WhisperCppASR
 from app.core.bk_asr.asr_data import ASRData
@@ -14,7 +13,7 @@ from app.core.bk_asr.segmentation_router import (
 from app.core.entities import TranscribeConfig, TranscribeModelEnum
 
 
-def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_name="") -> ASRData:
+def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_name="", *, prepared_dialogue=False) -> ASRData:
     """
     使用指定的转录配置对音频文件进行转录
 
@@ -32,7 +31,6 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_
     # 获取ASR模型类
     ASR_MODELS = {
         TranscribeModelEnum.JIANYING: JianYingASR,
-        # TranscribeModelEnum.KUAISHOU: KuaiShouASR,
         TranscribeModelEnum.BIJIAN: BcutASR,
         TranscribeModelEnum.WHISPER_CPP: WhisperCppASR,
         TranscribeModelEnum.WHISPER_API: WhisperAPI,
@@ -78,13 +76,10 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_
                 "vad_filter": config.faster_whisper_vad_filter,
                 "vad_threshold": config.faster_whisper_vad_threshold,
                 "vad_method": config.faster_whisper_vad_method,
-                "ff_mdx_kim2": config.faster_whisper_ff_mdx_kim2,
+                "ff_mdx_kim2": config.faster_whisper_ff_mdx_kim2 and not prepared_dialogue,
                 "ff_speechnorm": config.faster_whisper_ff_speechnorm,
                 "one_word": config.faster_whisper_one_word,
                 "prompt": config.faster_whisper_prompt,
-                "batched": config.faster_whisper_batched,
-                "batch_size": config.faster_whisper_batch_size,
-                "auto_reduce_batch": config.faster_whisper_auto_reduce_batch,
                 "hallucination_filter": config.hallucination_filter,
                 "source_name": source_name,
                 "split_after_transcription": getattr(config, "split_after_transcription", False),
@@ -93,6 +88,8 @@ def transcribe(audio_path: str, config: TranscribeConfig, callback=None, source_
                 ),
             }
         )
+        if prepared_dialogue:
+            asr_args["prepared_dialogue"] = True
 
     # 创建ASR实例并运行
     asr = asr_class(audio_path, **asr_args)

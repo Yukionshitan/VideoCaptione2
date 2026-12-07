@@ -251,7 +251,7 @@ class MultiPassRetranscribeThread(CancellableThread):
             if self.auto_chinese_gloss and mp_results and self.subtitle_config is not None:
                 reqs = []
                 for idx, item in enumerate(mp_results):
-                    cand_texts = [c.text for c in item.candidates if c.text and not c.is_looping][:5]
+                    cand_texts = item.texts_for_context()
                     if not cand_texts:
                         continue
                     before, after, cur_tr = self._context_for_rows(

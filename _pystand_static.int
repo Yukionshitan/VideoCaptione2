@@ -1,9 +1,4 @@
-"""
-Copyright (c) 2024 [VideoCaptioner]
-All rights reserved.
-
-Author: Weifeng
-"""
+"""VideoCaptioner launcher."""
 
 import os
 import sys

@@ -12,8 +12,15 @@ Non-responsibilities:
 
 from __future__ import annotations
 
+from collections import deque
+from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
+import json
+import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from app.common.config import cfg
 from app.core.bk_asr.asr_data import (
     ASRData,
     ASRDataSeg,
@@ -22,6 +29,7 @@ from app.core.bk_asr.asr_data import (
 )
 from app.core.bk_asr.gap_review import sync_gap_records
 from app.core.subtitle_processor.segment_identity import new_segment_id
+from app.core.subtitle_processor.subtitle_cleaner import is_nonverbal
 from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
 
 
@@ -30,6 +38,114 @@ class SubtitleEditService:
 
     def __init__(self, workspace: SubtitleWorkspace):
         self.workspace = workspace
+        self._undo = deque(maxlen=25)
+        self._recording = False
+        self.workspace.project_about_to_change.connect(self._undo.clear)
+
+    def _row_signature(self) -> bytes:
+        rows = {
+            key: {field: value for field, value in row.items()
+                  if field not in ("row_version", "row_content_hash")}
+            for key, row in self.model._data.items()
+        }
+        return hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()).digest()
+
+    @contextmanager
+    def record_edit(self, *, structural=False):
+        if self._recording or self.model is None or self.workspace.is_processing:
+            yield
+            return
+        self._recording = True
+        before = self._row_signature()
+        saved = {
+            "generation": self.workspace.project_generation,
+            "rows": zlib.compress(json.dumps(self.model._data, ensure_ascii=False).encode(), level=1),
+            "errors": deepcopy(self.model._row_errors),
+        }
+        if structural:
+            saved["processing"] = deepcopy(self.workspace.snapshot_processing_rows())
+            saved["gaps"] = deepcopy(self.workspace.gap_records)
+            saved["scan"] = deepcopy(self.workspace.gap_scan_rows)
+        try:
+            yield
+        finally:
+            self._recording = False
+            after = self._row_signature()
+            if before != after:
+                saved["after"] = after
+                if structural:
+                    saved["gap_after"] = deepcopy(self.workspace.gap_records)
+                    saved["scan_after"] = deepcopy(self.workspace.gap_scan_rows)
+                self._undo.append(saved)
+
+    def undo_last_edit(self) -> bool:
+        if self.workspace.is_processing or not self._undo:
+            return False
+        saved = self._undo[-1]
+        structural = "gaps" in saved
+        if (saved["generation"] != self.workspace.project_generation or saved["after"] != self._row_signature()
+                or (structural and (saved["gap_after"] != self.workspace.gap_records
+                                    or saved["scan_after"] != self.workspace.gap_scan_rows))):
+            self._undo.clear()
+            return False
+        self._undo.pop()
+        rows = json.loads(zlib.decompress(saved["rows"]))
+        previous = {row.get("segment_id"): row for row in self.model._data.values()}
+        self.model.replace_review_rows(rows, saved["errors"])
+        for row in rows.values():
+            sid = row.get("segment_id")
+            if sid and row != previous.get(sid):
+                old_version = (previous.get(sid) or {}).get("row_version", 0)
+                row["row_version"] = max(int(row.get("row_version") or 0), int(old_version or 0))
+                self.workspace.bump_source_revision(sid, row=row, emit_signal=False)
+                self.workspace.bump_translation_revision(sid, row=row, emit_signal=False)
+        if structural:
+            if saved["processing"] is not None:
+                self.workspace.processing_rows_restored.emit(saved["processing"])
+            self.workspace.set_gap_review_state(saved["gaps"], scan_rows=saved["scan"])
+        self.workspace.dirty = True
+        self.workspace.source_revisions_changed.emit()
+        self.workspace.revisions_changed.emit()
+        return True
+
+    def _replace_structural_rows(self, rows, mapping):
+        errors = {mapping[key]: {**error, "row_key": mapping[key]}
+                  for key, error in self.model._row_errors.items() if key in mapping}
+        self.workspace.structural_edit_occurred.emit()
+        self.model.replace_review_rows(rows, errors)
+        self.workspace.processing_rows_remapped.emit(mapping)
+        self.workspace.dirty = True
+
+    def shift_rows(self, rows, offset_ms: int) -> int:
+        if self.workspace.is_processing or self.model is None or not offset_ms:
+            return 0
+        selected = [(row, self.model._data.get(str(row + 1))) for row in sorted(set(rows))]
+        updates = [(row, item["start_time"] + offset_ms, item["end_time"] + offset_ms)
+                   for row, item in selected if item is not None]
+        if any(start < 0 for _, start, _ in updates):
+            raise ValueError("平移后存在早于视频起点的字幕，请缩小提前量")
+        with self.record_edit(structural=True):
+            changed = self.model.set_row_timings(updates)
+            if changed:
+                self.workspace.dirty = True
+                self._sync_gap_records_if_present()
+        return changed
+
+    def replace_subtitle_text(self, pattern, replacement, columns) -> int:
+        if self.workspace.is_processing or self.model is None:
+            return 0
+        keys = {2: "original_subtitle", 3: "translated_subtitle"}
+        count = 0
+        with self.record_edit():
+            for row, item in enumerate(self.model._data.values()):
+                for column in columns:
+                    original = item.get(keys[column]) or ""
+                    replaced = pattern.sub(lambda _match: replacement, original)
+                    if replaced != original and self.model.setData(self.model.index(row, column), replaced):
+                        count += 1
+        if count:
+            self.workspace.dirty = True
+        return count
 
     @property
     def model(self):
@@ -62,11 +178,9 @@ class SubtitleEditService:
         }
         data_list.insert(row + 1, new_item)
         new_data = {str(i): item for i, item in enumerate(data_list, 1)}
-        self.workspace.structural_edit_occurred.emit()
-        self.model.beginResetModel()
-        self.model._data = new_data
-        self.model.endResetModel()
-        self.workspace.dirty = True
+        mapping = {str(i + 1): str(i + 1 if i <= row else i + 2) for i in range(len(data_list) - 1)}
+        with self.record_edit(structural=True):
+            self._replace_structural_rows(new_data, mapping)
         return row + 1
 
     def insert_timed_row(self, row_dict: dict) -> Tuple[int, Dict[str, str]]:
@@ -113,14 +227,12 @@ class SubtitleEditService:
         selected = {int(r) for r in rows if 0 <= int(r) < self.model.rowCount()}
         if not selected:
             return 0
-        data_list = [item for i, item in enumerate(self.model._data.values()) if i not in selected]
-        new_data = {str(i): item for i, item in enumerate(data_list, 1)}
-        self.workspace.structural_edit_occurred.emit()
-        self.model.beginResetModel()
-        self.model._data = new_data
-        self.model.endResetModel()
-        self.workspace.dirty = True
-        self._sync_gap_records_if_present()
+        remaining = [(key, item) for i, (key, item) in enumerate(self.model._data.items()) if i not in selected]
+        new_data = {str(i): item for i, (_, item) in enumerate(remaining, 1)}
+        mapping = {key: str(i) for i, (key, _) in enumerate(remaining, 1)}
+        with self.record_edit(structural=True):
+            self._replace_structural_rows(new_data, mapping)
+            self._sync_gap_records_if_present()
         return len(selected)
 
     def merge_rows(self, rows: Sequence[int]) -> Optional[int]:
@@ -166,17 +278,19 @@ class SubtitleEditService:
         selected = set(sorted_rows)
         new_data: Dict[str, dict] = {}
         merged_idx = -1
+        mapping = {}
         for i, item in enumerate(data_list):
             if i == sorted_rows[0]:
                 merged_idx = len(new_data)
                 new_data[str(merged_idx + 1)] = merged_item
             elif i not in selected:
-                new_data[str(len(new_data) + 1)] = item
+                key = str(len(new_data) + 1)
+                mapping[str(i + 1)] = key
+                new_data[key] = item
 
-        self.workspace.structural_edit_occurred.emit()
-        self.workspace.dirty = True
-        self.model.update_all(new_data)
-        self._sync_gap_records_if_present()
+        with self.record_edit(structural=True):
+            self._replace_structural_rows(new_data, mapping)
+            self._sync_gap_records_if_present()
         return merged_idx
 
     def update_original(self, row: int, text: str) -> bool:
@@ -283,6 +397,14 @@ class SubtitleEditService:
             first_row = data_list[source_rows[0]]
             new_text = str(merged.get("text") or "").strip()
             new_translation = str(merged.get("translated_text") or "").strip()
+            choice_meta = merged.get("relisten_choice") if isinstance(merged.get("relisten_choice"), dict) else {}
+            auto_ignore_nonverbal = (
+                bool(cfg.skip_nonverbal_translation.value)
+                and is_nonverbal(new_text)
+                and choice_meta.get("explicit") is False
+            )
+            if auto_ignore_nonverbal:
+                new_translation = ""
             merged_item = {
                 "start_time": int(merged.get("start_ms", first_row["start_time"])),
                 "end_time": int(merged.get("end_ms", max(data_list[r]["end_time"] for r in source_rows))),
@@ -290,11 +412,13 @@ class SubtitleEditService:
                 "translated_subtitle": new_translation,
                 "segment_id": new_segment_id(),
                 "edit_origin": "user_edited",
-                "review_status": "frozen" if new_translation else "pending",
+                "review_status": "ignored" if auto_ignore_nonverbal else ("frozen" if new_translation else "pending"),
             }
             if merged.get("relisten_choice"):
                 merged_item["relisten_choice"] = dict(merged["relisten_choice"])
-            if new_translation:
+            if auto_ignore_nonverbal:
+                merged_item["translation_note"] = ""
+            elif new_translation:
                 merged_item["translation_basis"] = "source"
                 merged_item["basis_text"] = new_text
                 merged_item["basis_text_hash"] = compute_basis_text_hash(new_text)
@@ -339,7 +463,19 @@ class SubtitleEditService:
             if row in merged_members or not (0 <= row < self.model.rowCount()):
                 continue
             new_translation = str(item.get("translated_text") or "").strip()
-            if new_translation:
+            choice_meta = item.get("relisten_choice") if isinstance(item.get("relisten_choice"), dict) else {}
+            auto_ignore_nonverbal = (
+                bool(cfg.skip_nonverbal_translation.value)
+                and is_nonverbal(new_text)
+                and choice_meta.get("explicit") is False
+            )
+            if auto_ignore_nonverbal:
+                self.model.setData(self.model.index(row, 2), new_text)
+                row_entry = self.model._data[str(row + 1)]
+                row_entry["translated_subtitle"] = ""
+                row_entry["translation_note"] = ""
+                row_entry["review_status"] = "ignored"
+            elif new_translation:
                 self.model.set_row_source_and_translation(
                     row,
                     new_text,

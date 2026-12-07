@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtGui import QDropEvent
-from PyQt5.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QMessageBox, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget, CheckBox, SubtitleLabel
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
@@ -23,7 +23,7 @@ from qfluentwidgets import (
 
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
-from app.components.page_style import CONTROL_HEIGHT, PageHeader, TaskProgressWidget, apply_page_font
+from app.components.page_style import CONTROL_HEIGHT, PageHeader, TaskErrorBar, TaskProgressWidget, apply_page_font
 from app.core.entities import (
     SupportedSubtitleFormats,
     SupportedVideoFormats,
@@ -33,7 +33,7 @@ from app.core.entities import (
     VIDEO_CODECS,
 )
 from app.core.task_factory import TaskFactory
-from app.core.utils.video_utils import is_audio_only_media
+from app.core.utils.video_utils import available_video_output, is_audio_only_media
 from app.thread.video_synthesis_thread import VideoSynthesisThread
 
 
@@ -46,11 +46,13 @@ class VideoSynthesisInterface(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setAcceptDrops(True)  # 启用拖放功能
         self.is_processing = False
+        self.host_busy_reason = None
+        self._cancelling = False
+        self.task = None
         self.setup_ui()
         self.setup_style()
         self.set_value()
         self.setup_signals()
-        self.task = None
         apply_page_font(self)
 
         self.installEventFilter(ToolTipFilter(self, 100, ToolTipPosition.BOTTOM))
@@ -70,6 +72,10 @@ class VideoSynthesisInterface(QWidget):
         self.synthesize_button.setFixedHeight(36)
         self.open_folder_button.setFixedHeight(36)
         top_layout.addWidget(self.synthesize_button)
+        self.cancel_button = PushButton(self.tr("取消合成"), self, icon=FIF.CLOSE)
+        self.cancel_button.setFixedHeight(36)
+        self.cancel_button.hide()
+        top_layout.addWidget(self.cancel_button)
         self.main_layout.addWidget(self.page_header)
 
         self.config_card = CardWidget(self)
@@ -85,7 +91,7 @@ class VideoSynthesisInterface(QWidget):
         self.subtitle_label.setFixedWidth(64)
         self.subtitle_input = LineEdit(self)
         self.subtitle_input.setPlaceholderText(self.tr("选择或者拖拽字幕文件"))
-        self.subtitle_input.setAcceptDrops(True)  # 启用拖放
+        self.subtitle_input.setAcceptDrops(False)
         self.subtitle_input.setClearButtonEnabled(True)
         self.subtitle_button = PushButton(self.tr("浏览"))
         self.subtitle_layout.addWidget(self.subtitle_label)
@@ -100,7 +106,7 @@ class VideoSynthesisInterface(QWidget):
         self.video_label.setFixedWidth(64)
         self.video_input = LineEdit(self)
         self.video_input.setPlaceholderText(self.tr("选择或者拖拽视频文件"))
-        self.video_input.setAcceptDrops(True)  # 启用拖放
+        self.video_input.setAcceptDrops(False)
         self.video_input.setClearButtonEnabled(True)
         self.video_button = PushButton(self.tr("浏览"))
         self.video_layout.addWidget(self.video_label)
@@ -110,7 +116,15 @@ class VideoSynthesisInterface(QWidget):
 
         self.main_layout.addWidget(self.config_card)
         self._setup_export_options()
+        self.output_preview = CaptionLabel("", self)
+        self.output_preview.setTextFormat(Qt.PlainText)
+        self.output_preview.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.output_preview.setWordWrap(True)
+        self.output_preview.hide()
+        self.main_layout.addWidget(self.output_preview)
         self.main_layout.addStretch(1)
+        self.task_error = TaskErrorBar(self)
+        self.main_layout.addWidget(self.task_error)
 
         # 底部进度条和状态信息
         self.task_progress = TaskProgressWidget(self)
@@ -198,6 +212,11 @@ class VideoSynthesisInterface(QWidget):
         self.codec_combo.currentIndexChanged.connect(self.on_video_codec_changed)
         self.encoder_combo.currentIndexChanged.connect(self.on_video_encoder_changed)
         self.need_video_checkbox.toggled.connect(self.on_need_video_changed)
+        self.cancel_button.clicked.connect(self.cancel_synthesis)
+        self.video_input.textChanged.connect(self.update_output_preview)
+        self.subtitle_input.textChanged.connect(self.update_output_preview)
+        self.codec_combo.currentIndexChanged.connect(self.update_output_preview)
+        self.subtitle_mode_combo.currentIndexChanged.connect(self.update_output_preview)
 
         # 合成和文件夹相关信号
         self.synthesize_button.clicked.connect(
@@ -305,6 +324,46 @@ class VideoSynthesisInterface(QWidget):
         if file_path:
             self.video_input.setText(file_path)
 
+    def update_output_preview(self, *_):
+        video_path = self.video_input.text().strip()
+        subtitle_path = self.subtitle_input.text().strip()
+        soft = self.subtitle_mode_combo.currentIndex() == 1
+        config = SynthesisConfig(soft_subtitle=soft, video_codec=self.codec_combo.currentData())
+        try:
+            path = subtitle_path if soft else TaskFactory.synthesis_output_path(video_path, config)
+            if path and not soft:
+                path = str(available_video_output(Path(path)))
+        except (OSError, ValueError):
+            path = None
+        self._show_output_path(path)
+
+    def _show_output_path(self, path):
+        self.output_preview.setText(self.tr("输出位置  {0}").format(path) if path else "")
+        self.output_preview.setVisible(bool(path))
+
+    def _choose_conflicting_output(self, task):
+        if not task.output_path:
+            return True
+        path = Path(task.output_path)
+        if not path.exists():
+            return True
+        alternate = available_video_output(path)
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle(self.tr("已有同名成片"))
+        prompt.setText(self.tr("目标文件已存在\n{0}").format(path))
+        prompt.setInformativeText(self.tr("可保留旧成片，另存为 {0}。").format(alternate.name))
+        save_new = prompt.addButton(self.tr("另存新版本"), QMessageBox.AcceptRole)
+        replace = prompt.addButton(self.tr("覆盖旧成片"), QMessageBox.DestructiveRole)
+        cancel = prompt.addButton(self.tr("取消"), QMessageBox.RejectRole)
+        prompt.setDefaultButton(save_new)
+        prompt.setEscapeButton(cancel)
+        prompt.exec_()
+        if prompt.clickedButton() is replace:
+            task.overwrite_output = True
+        elif prompt.clickedButton() is not save_new:
+            return False
+        return True
+
     def create_task(self):
         subtitle_file = self.subtitle_input.text().strip()
         video_file = self.video_input.text().strip()
@@ -343,6 +402,8 @@ class VideoSynthesisInterface(QWidget):
         self.task = task
         self.update_info()
         self.task_progress.reset()
+        self.task_error.clear()
+        self._show_output_path(str(available_video_output(Path(task.output_path))) if task.output_path else task.subtitle_path)
         return True
 
     def update_info(self):
@@ -365,6 +426,19 @@ class VideoSynthesisInterface(QWidget):
                 self.task = self.create_task()
             if not self.task:
                 return
+            if self.host_busy_reason:
+                reason = self.host_busy_reason(media_path=self.task.video_path)
+                if reason:
+                    InfoBar.warning(self.tr("任务处理中"), reason, duration=3500, parent=self)
+                    return
+            if need_create_task and not self._choose_conflicting_output(self.task):
+                return
+            output = self.task.output_path
+            if output and not self.task.overwrite_output:
+                output = str(available_video_output(Path(output)))
+            self._show_output_path(output or self.task.subtitle_path)
+            self._cancelling = False
+            self.task_error.clear()
             self.set_processing(True)
             self.task_progress.begin(
                 self.tr("准备合成") if self.task.synthesis_config.should_render_video else self.tr("检查字幕")
@@ -377,15 +451,31 @@ class VideoSynthesisInterface(QWidget):
                 self.on_video_synthesis_progress
             )
             self.video_synthesis_thread.error.connect(self.on_video_synthesis_error)
+            self.video_synthesis_thread.cancelled.connect(self.on_video_synthesis_cancelled)
             self.video_synthesis_thread.start()
         except Exception as error:
             self.on_video_synthesis_error(str(error))
 
     def set_processing(self, processing):
         self.is_processing = processing
+        self.synthesize_button.setVisible(not processing)
         self.synthesize_button.setEnabled(not processing)
+        self.cancel_button.setVisible(processing)
+        self.cancel_button.setEnabled(processing)
         self.config_card.setEnabled(not processing)
         self.options_card.setEnabled(not processing)
+
+    def cancel_synthesis(self):
+        if self.is_processing and not self._cancelling:
+            self._cancelling = True
+            self.cancel_button.setEnabled(False)
+            self.status_label.setText(self.tr("正在取消合成"))
+            self.video_synthesis_thread.stop()
+
+    def on_video_synthesis_cancelled(self):
+        self._cancelling = False
+        self.set_processing(False)
+        self.task_progress.reset(self.tr("已取消合成"))
 
     def process(self):
         self.start_video_synthesis(need_create_task=False)
@@ -411,6 +501,7 @@ class VideoSynthesisInterface(QWidget):
             )
             return
         self.task_progress.finish(self.tr("合成完成"))
+        self._show_output_path(task.output_path)
         self.finished.emit()
         self.open_video_folder()
         InfoBar.success(
@@ -422,20 +513,14 @@ class VideoSynthesisInterface(QWidget):
         )
 
     def on_video_synthesis_progress(self, progress, message):
-        if self.is_processing:
+        if self.is_processing and not self._cancelling:
             self.task_progress.update_progress(progress, message)
 
     def on_video_synthesis_error(self, error):
         self.set_processing(False)
         self.task_progress.fail(self.tr("合成失败"))
         self.status_label.setToolTip(str(error))
-        InfoBar.error(
-            self.tr("错误"),
-            str(error),
-            duration=3000,
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
+        self.task_error.show_error(error)
 
     def open_video_folder(self):
         result_path = (self.task.output_path or self.task.subtitle_path) if self.task else None
@@ -467,54 +552,31 @@ class VideoSynthesisInterface(QWidget):
         event.accept() if event.mimeData().hasUrls() else event.ignore()
 
     def dropEvent(self, event: QDropEvent):
-        """拖拽放下事件处理"""
         if self.is_processing:
             event.ignore()
             return
-        files = [u.toLocalFile() for u in event.mimeData().urls()]
-        for file_path in files:
-            if not os.path.isfile(file_path):
+        selected = {}
+        subtitle_formats = {("." + fmt.value) for fmt in SupportedSubtitleFormats}
+        video_formats = {("." + fmt.value) for fmt in SupportedVideoFormats}
+        for url in event.mimeData().urls():
+            path = Path(url.toLocalFile())
+            if not path.is_file():
                 continue
-
-            file_ext = os.path.splitext(file_path)[1][1:].lower()
-
-            # 检查文件格式是否支持
-            if file_ext in {fmt.value for fmt in SupportedSubtitleFormats}:
-                self.subtitle_input.setText(file_path)
-                InfoBar.success(
-                    self.tr("导入成功"),
-                    self.tr("字幕文件已放入输入框"),
-                    duration=2000,
-                    parent=self,
-                )
-                break
-            elif file_ext in {fmt.value for fmt in SupportedVideoFormats}:
-                self.video_input.setText(file_path)
-                InfoBar.success(
-                    self.tr("导入成功"),
-                    self.tr("视频文件已输入框"),
-                    duration=2000,
-                    parent=self,
-                )
-                break
-            else:
-                InfoBar.error(
-                    self.tr(f"格式错误") + file_ext,
-                    self.tr("请拖入视频或者字幕文件"),
-                    duration=3000,
-                    parent=self,
-                )
-
-
-if __name__ == "__main__":
-    QApplication.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-    )
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
-
-    app = QApplication(sys.argv)
-    window = VideoSynthesisInterface()
-    window.resize(600, 400)  # 设置窗口大小
-    window.show()
-    sys.exit(app.exec_())
+            suffix = path.suffix.lower()
+            if suffix in subtitle_formats:
+                selected.setdefault("subtitle", str(path))
+            elif suffix in video_formats:
+                selected.setdefault("video", str(path))
+        if "subtitle" in selected:
+            self.subtitle_input.setText(selected["subtitle"])
+        if "video" in selected:
+            self.video_input.setText(selected["video"])
+        if selected:
+            event.acceptProposedAction()
+            description = self.tr("已添加视频和字幕") if len(selected) == 2 else (
+                self.tr("已添加视频文件") if "video" in selected else self.tr("已添加字幕文件")
+            )
+            InfoBar.success(self.tr("导入成功"), description, duration=1500, parent=self)
+        else:
+            event.ignore()
+            InfoBar.warning(self.tr("未导入文件"), self.tr("请拖入视频或字幕文件"), duration=2500, parent=self)

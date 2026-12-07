@@ -293,16 +293,6 @@ class SettingInterface(ScrollArea):
             parent=self.llmGroup,
         )
 
-        self.openaiOfficialApiCard = HyperlinkCard(
-            "https://api.videocaptioner.cn/register?aff=UrLB",
-            self.tr("访问"),
-            FIF.DEVELOPER_TOOLS,
-            self.tr("VideoCaptioner 官方API"),
-            self.tr("集成多种大语言模型，支持高并发字幕优化、翻译"),
-            self.llmGroup,
-        )
-        self.openaiOfficialApiCard.setVisible(False)
-
         service_configs = {
             LLMServiceEnum.OPENAI: {
                 "prefix": "openai",
@@ -322,7 +312,7 @@ class SettingInterface(ScrollArea):
                 "api_base_cfg": cfg.silicon_cloud_api_base,
                 "model_cfg": cfg.silicon_cloud_model,
                 "default_base": "https://api.siliconflow.cn/v1",
-                "default_models": ["deepseek-ai/DeepSeek-V3"],
+                "default_models": [cfg.silicon_cloud_model.defaultValue],
             },
             LLMServiceEnum.DEEPSEEK: {
                 "prefix": "deepseek",
@@ -338,7 +328,7 @@ class SettingInterface(ScrollArea):
                 "api_base_cfg": cfg.ollama_api_base,
                 "model_cfg": cfg.ollama_model,
                 "default_base": "http://localhost:11434/v1",
-                "default_models": ["qwen2.5:7b"],
+                "default_models": [cfg.ollama_model.defaultValue],
             },
             LLMServiceEnum.LM_STUDIO: {
                 "prefix": "LM Studio",
@@ -354,7 +344,7 @@ class SettingInterface(ScrollArea):
                 "api_base_cfg": cfg.gemini_api_base,
                 "model_cfg": cfg.gemini_model,
                 "default_base": "https://generativelanguage.googleapis.com/v1beta/openai/",
-                "default_models": ["gemini-2.0-flash-exp"],
+                "default_models": [cfg.gemini_model.defaultValue],
             },
             LLMServiceEnum.CHATGLM: {
                 "prefix": "chatglm",
@@ -364,28 +354,12 @@ class SettingInterface(ScrollArea):
                 "default_base": "https://open.bigmodel.cn/api/paas/v4",
                 "default_models": ["glm-4-flash"],
             },
-            LLMServiceEnum.PUBLIC: {
-                "prefix": "public",
-                "api_key_cfg": cfg.public_api_key,
-                "api_base_cfg": cfg.public_api_base,
-                "model_cfg": cfg.public_model,
-                "default_base": "https://api.public-model.com/v1",
-                "default_models": ["public-model"],
-            },
         }
 
         self.llm_service_configs = {}
 
         for service, config in service_configs.items():
             prefix = config["prefix"]
-            if service == LLMServiceEnum.PUBLIC:
-                self.llm_service_configs[service] = {
-                    "cards": [],
-                    "api_base": None,
-                    "api_key": None,
-                    "model": None,
-                }
-                continue
 
             api_key_card = LineEditSettingCard(
                 config["api_key_cfg"],
@@ -394,6 +368,7 @@ class SettingInterface(ScrollArea):
                 self.tr(f"输入您的 {service.value} API Key"),
                 "sk-" if service != LLMServiceEnum.OLLAMA else "",
                 self.llmGroup,
+                password=True,
             )
             setattr(self, f"{prefix}_api_key_card", api_key_card)
 
@@ -467,8 +442,8 @@ class SettingInterface(ScrollArea):
             cfg.deeplx_endpoint,
             FIF.LINK,
             self.tr("DeepLx 后端"),
-            self.tr("输入 DeepLx 的后端地址(开启deeplx翻译时必填)"),
-            "https://api.deeplx.org/translate",
+            self.tr("输入自建 DeepLx 的后端地址(开启 DeepLx 翻译时必填)"),
+            "http://127.0.0.1:1188/translate",
             self.translateAdvancedCard,
         )
 
@@ -547,7 +522,6 @@ class SettingInterface(ScrollArea):
         self.transcribeGroup.addSettingCard(self.asrReviewModeCard)
 
         self.llmGroup.addSettingCard(self.llmServiceCard)
-        self.llmGroup.addSettingCard(self.openaiOfficialApiCard)
         for config in self.llm_service_configs.values():
             for card in config["cards"]:
                 self.llmGroup.addSettingCard(card)
@@ -705,26 +679,21 @@ class SettingInterface(ScrollArea):
         if not service_config:
             return
 
-        if current_service == LLMServiceEnum.PUBLIC:
-            api_base = cfg.public_api_base.value
-            api_key = cfg.public_api_key.value
-            model = cfg.public_model.value
-        else:
-            api_base = (
-                service_config["api_base"].lineEdit.text()
-                if service_config["api_base"]
-                else ""
-            )
-            api_key = (
-                service_config["api_key"].lineEdit.text()
-                if service_config["api_key"]
-                else ""
-            )
-            model = (
-                service_config["model"].comboBox.currentText()
-                if service_config["model"]
-                else ""
-            )
+        api_base = (
+            service_config["api_base"].lineEdit.text()
+            if service_config["api_base"]
+            else ""
+        )
+        api_key = (
+            service_config["api_key"].lineEdit.text()
+            if service_config["api_key"]
+            else ""
+        )
+        model = (
+            service_config["model"].comboBox.currentText()
+            if service_config["model"]
+            else ""
+        )
 
         api_base = (api_base or "").strip()
         if not api_base.startswith(("http://", "https://")):
@@ -787,8 +756,6 @@ class SettingInterface(ScrollArea):
             for card in config["cards"]:
                 card.setVisible(False)
 
-        self.openaiOfficialApiCard.setVisible(False)
-
         if current_service in self.llm_service_configs:
             for card in self.llm_service_configs[current_service]["cards"]:
                 card.setVisible(True)
@@ -803,9 +770,6 @@ class SettingInterface(ScrollArea):
             ):
                 if not service_config["api_key"].lineEdit.text():
                     service_config["api_key"].lineEdit.setText("lm-studio")
-
-            if current_service == LLMServiceEnum.OPENAI:
-                self.openaiOfficialApiCard.setVisible(True)
 
         self.llmGroup.adjustSize()
         self.expandLayout.update()

@@ -194,8 +194,6 @@ def _build_engine(
         vad_filter=True,
         vad_threshold=0.40,
         vad_method="silero_v4",
-        batched=True,
-        batch_size=4,
         source_name=wav_path.name,
         audit_dir=audit_dir,
         segmentation_backend=segmentation_backend,

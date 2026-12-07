@@ -45,6 +45,7 @@ from app.components.page_style import (
     CONTROL_HEIGHT,
     DesignTokens,
     PageHeader,
+    TaskErrorBar,
     RADIUS_MD,
     RADIUS_SM,
     _connect_theme_listener,
@@ -77,6 +78,7 @@ class VideoInfoCard(CardWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.host_busy_reason = None
         self.task = None
         self.video_info = None
         self.transcription_interface = parent
@@ -128,7 +130,8 @@ class VideoInfoCard(CardWidget):
             self.tr("支持 MP4 · MKV · MOV · MP3 · WAV · FLAC，点击选择或直接拖入"), self
         )
         self.empty_hint_label.setFont(mono_font(11))
-        self.details_layout.addWidget(self.empty_hint_label)
+        self.empty_hint_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.details_layout.addWidget(self.empty_hint_label, 1)
 
         self.resolution_info = self._create_meta_chip(self.tr("画质"))
         self.file_size_info = self._create_meta_chip(self.tr("文件大小"))
@@ -194,6 +197,8 @@ class VideoInfoCard(CardWidget):
         progress_layout.addWidget(self.progress_elapsed)
         self.info_layout.addWidget(self.progress_widget)
         self.progress_widget.hide()
+        self.task_error = TaskErrorBar(self)
+        self.info_layout.addWidget(self.task_error)
 
     def setup_button_layout(self):
         self.button_layout = QHBoxLayout()
@@ -218,6 +223,10 @@ class VideoInfoCard(CardWidget):
         self.button_layout.addWidget(self.open_file_button)
         self.button_layout.addWidget(self.open_folder_button)
         self.button_layout.addWidget(self.start_button)
+        self.cancel_button = PushButton(FluentIcon.CLOSE, self.tr("取消转录"), self)
+        self.cancel_button.setFixedHeight(34)
+        self.cancel_button.hide()
+        self.button_layout.addWidget(self.cancel_button)
         self.layout.addLayout(self.button_layout)
 
     def _apply_theme_style(self):
@@ -248,7 +257,7 @@ class VideoInfoCard(CardWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             child = self.childAt(event.pos())
-            if child not in (self.open_file_button, self.open_folder_button, self.start_button):
+            if child not in (self.open_file_button, self.open_folder_button, self.start_button, self.cancel_button):
                 if not (self.transcription_interface and getattr(self.transcription_interface, "is_processing", False)):
                     if self.video_info is None or child is self.video_thumbnail:
                         self.select_file_requested.emit()
@@ -294,6 +303,7 @@ class VideoInfoCard(CardWidget):
 
     def setup_signals(self):
         self.start_button.clicked.connect(self.on_start_button_clicked)
+        self.cancel_button.clicked.connect(self.cancel_transcription)
         self.open_folder_button.clicked.connect(self.on_open_folder_clicked)
         self.open_file_button.clicked.connect(self.select_file_requested.emit)
 
@@ -343,8 +353,18 @@ class VideoInfoCard(CardWidget):
         """开始转录过程"""
         if self.transcription_interface.is_processing:
             return
+        if self.host_busy_reason:
+            path = getattr(self.video_info, "file_path", None) if need_create_task else getattr(self.task, "file_path", None)
+            reason = self.host_busy_reason(media_path=path)
+            if reason:
+                InfoBar.warning(self.tr("任务处理中"), reason, duration=3500, parent=self)
+                return
         self.transcription_interface.is_processing = True
         self.processing_changed.emit(True)
+        self.task_error.clear()
+        self._cancelling = False
+        self.cancel_button.show()
+        self.cancel_button.setEnabled(True)
         self._progress_started_at = time.monotonic()
         self._update_progress_elapsed()
         self.progress_timer.start()
@@ -352,6 +372,7 @@ class VideoInfoCard(CardWidget):
         self.on_transcript_progress(0, self.tr("准备转录"))
         self.start_button.setText(self.tr("转录中"))
         self.start_button.setEnabled(False)
+        self.start_button.hide()
 
         try:
             if need_create_task:
@@ -381,12 +402,15 @@ class VideoInfoCard(CardWidget):
             self.transcript_thread.finished.connect(self.on_transcript_finished)
             self.transcript_thread.progress.connect(self.on_transcript_progress)
             self.transcript_thread.error.connect(self.on_transcript_error)
+            self.transcript_thread.cancelled.connect(self.on_transcript_cancelled)
             self.transcript_thread.start()
         except Exception as error:
             self.on_transcript_error(str(error))
 
     def on_transcript_progress(self, value, message):
         """更新转录进度"""
+        if getattr(self, "_cancelling", False):
+            return
         value = max(0, min(int(value), 100))
         prefix = re.match(r"^\s*(\d{1,3})(?:\.\d+)?\s*%\s*", message)
         status = message[prefix.end():] if prefix else message
@@ -429,31 +453,42 @@ class VideoInfoCard(CardWidget):
         self._progress_started_at = None
         self._set_progress_busy(False)
 
-    def on_transcript_error(self, error):
-        """处理转录错误"""
+    def _finish_transcription(self, label):
+        self._cancelling = False
         self._stop_progress_tracking()
         self.transcription_interface.is_processing = False
         self.processing_changed.emit(False)
+        self.start_button.setEnabled(True)
+        self.start_button.setText(label)
+        self.start_button.show()
+        self.cancel_button.hide()
+
+    def cancel_transcription(self):
+        if self.transcription_interface.is_processing and not self._cancelling:
+            self._cancelling = True
+            self.cancel_button.setEnabled(False)
+            self.progress_status.setText(self.tr("正在取消转录"))
+            self.transcript_thread.stop()
+
+    def on_transcript_cancelled(self):
+        self._finish_transcription(self.tr("重新转录"))
+        self.progress_ring.setValue(0)
+        self.progress_label.setText("")
+        self.progress_status.setText(self.tr("已取消转录"))
+        self.progress_status.setToolTip("")
+
+    def on_transcript_error(self, error):
+        self._finish_transcription(self.tr("重新转录"))
+        self._set_progress_busy(False)
         self.progress_ring.error()
         self.progress_status.setText(self.tr("转录失败"))
         self.progress_status.setToolTip(error)
-        self.start_button.setText(self.tr("重新转录"))
-        self.start_button.setEnabled(True)
-        InfoBar.error(
-            self.tr("转录失败"),
-            self.tr(error),
-            duration=3000,
-            parent=self.parent().parent() if self.parent() and self.parent().parent() else self,
-        )
+        self.task_error.show_error(error)
+        self.setFixedHeight(self.ACTIVE_HEIGHT + self.task_error.sizeHint().height() + 5)
 
     def on_transcript_finished(self, task):
-        """转录完成处理"""
-        self._stop_progress_tracking()
+        self._finish_transcription(self.tr("转录完成"))
         self.on_transcript_progress(100, self.tr("转录完成"))
-        self.transcription_interface.is_processing = False
-        self.processing_changed.emit(False)
-        self.start_button.setEnabled(True)
-        self.start_button.setText(self.tr("转录完成"))
         self.finished.emit(task)
 
     def reset_ui(self):
@@ -468,6 +503,7 @@ class VideoInfoCard(CardWidget):
         self.progress_label.setText("0%")
         self.progress_status.clear()
         self.progress_status.setToolTip("")
+        self.task_error.clear()
         self.progress_widget.hide()
         self.setFixedHeight(self.IDLE_HEIGHT)
 
@@ -480,7 +516,6 @@ class VideoInfoCard(CardWidget):
         super().resizeEvent(event)
         narrow = self.width() < 760
         self.video_thumbnail.setVisible(not narrow)
-        self.open_folder_button.setVisible(not narrow)
 
     def stop(self):
         self._stop_progress_tracking()
@@ -632,7 +667,9 @@ class TranscriptionInterface(QWidget):
         """文件选择处理"""
         if self.is_processing:
             return
-        desktop_path = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+        desktop_path = cfg.last_media_directory.value
+        if not desktop_path or not Path(desktop_path).is_dir():
+            desktop_path = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
         file_dialog = QFileDialog()
 
         video_formats = " ".join(f"*.{fmt.value}" for fmt in SupportedVideoFormats)
@@ -643,6 +680,7 @@ class TranscriptionInterface(QWidget):
             self, self.tr("选择媒体文件"), desktop_path, filter_str
         )
         if file_path:
+            cfg.set(cfg.last_media_directory, str(Path(file_path).parent))
             self.update_info(file_path)
 
     def update_info(self, file_path):

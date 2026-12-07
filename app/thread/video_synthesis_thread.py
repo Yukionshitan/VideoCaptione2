@@ -48,14 +48,17 @@ class VideoSynthesisThread(CancellableThread):
             logger.info(f"开始合成视频: {video_file}")
             self.progress.emit(5, self.tr("正在合成"))
 
-            add_subtitles(
+            rendered = add_subtitles(
                 video_file,
                 subtitle_file,
                 output_path,
                 vcodec=config.ffmpeg_encoder,
                 progress_callback=self.progress_callback,
                 video_bitrate_mbps=config.video_bitrate_mbps,
+                overwrite=self.task.overwrite_output,
             )
+            if isinstance(rendered, (str, Path)):
+                self.task.output_path = output_path = str(rendered)
 
             check_cancelled()
             if not Path(output_path).is_file() or Path(output_path).stat().st_size == 0:

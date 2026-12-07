@@ -12,9 +12,14 @@ def main():
     candidate = ROOT / "resource/bin/Faster-Whisper-XXL-r245.4"
     executable = candidate / "faster-whisper-xxl.exe"
     report = ROOT / "benchmarks/matrix-15min/summary.json"
-    data = json.loads(report.read_text(encoding="utf-8"))
-    baseline = next(c for c in data["cases"] if c["case"] == "baseline-large-v1-b4-vad0.40")
-    result = next(c for c in data["cases"] if c["case"] == "candidate-large-v1-b4-vad0.40")
+    cases = {case["case"]: case for case in json.loads(report.read_text(encoding="utf-8"))["cases"]}
+    for mode in ("sequential", "b4"):
+        baseline = cases.get(f"baseline-large-v1-{mode}-vad0.40")
+        result = cases.get(f"candidate-large-v1-{mode}-vad0.40")
+        if baseline and result:
+            break
+    else:
+        raise RuntimeError("Matching large-v1 baseline and candidate runs are required")
     if result["successful_runs"] < 3 or result["statuses"] != ["success"]:
         raise RuntimeError("Three successful candidate GPU baseline runs are required")
     if result.get("max_invalid_timestamps", 0) > baseline.get("max_invalid_timestamps", 0):

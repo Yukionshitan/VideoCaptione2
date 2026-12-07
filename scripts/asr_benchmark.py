@@ -1,4 +1,4 @@
-"""Reproducible local XXL matrix/VAD/stability tests; never changes app settings."""
+"""Reproducible sequential XXL model, VAD, and stability benchmarks."""
 
 import argparse
 import csv
@@ -14,6 +14,7 @@ import unicodedata
 import wave
 from collections import defaultdict
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,22 +116,16 @@ def subtitle_stats(data):
 
 def cases(args):
     if args.suite in ("matrix", "smoke"):
-        yield ("baseline", args.baseline_program, "large-v1", 4, 0.4)
-        if args.suite == "smoke":
-            yield ("candidate", args.program, "large-v1", 4, 0.4)
-            return
-        for model in args.models:
-            sizes = [4, 8] if model == "large-v1" else [4, 8, 16, 32]
-            if model == "large-v3":
-                sizes = [None, *sizes]
-            for size in sizes:
-                yield ("candidate", args.program, model, size, 0.4)
+        yield ("baseline", args.baseline_program, "large-v1", 0.4)
+        models = ["large-v1"] if args.suite == "smoke" else args.models
+        for model in models:
+            yield ("candidate", args.program, model, 0.4)
     elif args.suite == "vad":
-        yield ("baseline", args.baseline_program, args.model, args.batch_size, 0.4)
+        yield ("baseline", args.baseline_program, args.model, 0.4)
         for threshold in (0.4, 0.35, 0.3, 0.45, 0.5):
-            yield ("candidate", args.program, args.model, args.batch_size, threshold)
+            yield ("candidate", args.program, args.model, threshold)
     else:
-        yield ("candidate", args.program, args.model, args.batch_size, 0.4)
+        yield ("candidate", args.program, args.model, 0.4)
 
 
 def summarize(rows, output):
@@ -141,7 +136,7 @@ def summarize(rows, output):
     for name, records in groups.items():
         good = [r for r in records if r["status"] == "success"]
         first = records[0]
-        summary = {k: first[k] for k in ("case", "engine", "model", "batch_size", "vad_threshold")}
+        summary = {k: first[k] for k in ("case", "engine", "model", "vad_threshold")}
         summary.update({"successful_runs": len(good), "total_runs": len(records),
                         "statuses": sorted({r["status"] for r in records})})
         if good:
@@ -186,16 +181,11 @@ def main():
     parser.add_argument("--suite", choices=["matrix", "smoke", "vad", "stability"], default="matrix")
     parser.add_argument("--models", nargs="+", default=["large-v1", "large-v3-turbo", "large-v3"])
     parser.add_argument("--model", default="large-v1")
-    parser.add_argument("--batch-size", type=int, choices=[1, 2, 4, 8, 16, 32], default=4)
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--sequential-runs", type=int, default=None,
-                        help="Optional repetition limit for the slow non-batched reference")
     parser.add_argument("--reference", type=Path, help="Manually checked Japanese SRT for exactly this audio")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("runs must be positive")
-    if args.sequential_runs is not None and args.sequential_runs < 1:
-        parser.error("sequential-runs must be positive")
     args.output.mkdir(parents=True, exist_ok=True)
     with wave.open(str(args.audio), "rb") as stream:
         if stream.getnchannels() != 1 or stream.getframerate() != 16000 or stream.getsampwidth() != 2:
@@ -210,7 +200,7 @@ def main():
             parser.error("Reference is empty")
     results_path = args.output / "results.jsonl"
     context = {"audio": str(args.audio.resolve()), "audio_bytes": args.audio.stat().st_size,
-               "audio_modified_ns": args.audio.stat().st_mtime_ns, "suite": args.suite,
+               "audio_modified_ns": args.audio.stat().st_mtime_ns, "suite": args.suite, "decoder": "xxl-sequential",
                "reference": str(args.reference.resolve()) if args.reference else None,
                "program": str(args.program.resolve()), "baseline_program": str(args.baseline_program.resolve())}
     context_file = args.output / "input.json"
@@ -222,14 +212,13 @@ def main():
     rows = list(latest.values())
     completed = {(row["case"], row["run"]) for row in rows if row["status"] in ("success", "oom", "skipped_after_oom")}
     oom_models = {row["model"] for row in rows if row["status"] == "oom" and row["engine"] == "candidate"}
-    for engine, program, model, batch, threshold in cases(args):
-        case = f"{engine}-{model}-b{batch or 'sequential'}-vad{threshold:.2f}"
-        repetitions = args.sequential_runs if batch is None and args.sequential_runs is not None else args.runs
-        for run in range(1, repetitions + 1):
+    for engine, program, model, threshold in cases(args):
+        case = f"{engine}-{model}-sequential-vad{threshold:.2f}"
+        for run in range(1, args.runs + 1):
             if (case, run) in completed:
                 continue
             row = {"case": case, "run": run, "engine": engine, "program": str(program.resolve()),
-                   "model": model, "batch_size": batch, "vad_threshold": threshold,
+                   "model": model, "vad_threshold": threshold,
                    "audio_seconds": duration, "reference_provided": reference is not None}
             if engine == "candidate" and model in oom_models:
                 row["status"] = "skipped_after_oom"
@@ -241,13 +230,16 @@ def main():
                 (args.output / "progress.json").write_text(json.dumps({**row, "status": "running"}), encoding="utf-8")
                 started = time.perf_counter()
                 asr = None
-                with GPUWatcher() as gpu:
+                # Benchmark the selected XXL executable even when native CUDA is installed.
+                with (
+                    GPUWatcher() as gpu,
+                    patch("app.core.bk_asr.faster_whisper.resolve_ct2_cuda_python", return_value=None),
+                ):
                     try:
                         asr = FasterWhisperASR(
                             str(args.audio.resolve()), str(program.resolve()), model, str(ROOT / "AppData/models"),
                             language="ja", device="cuda", use_cache=False, need_word_time_stamp=False,
                             vad_filter=True, vad_method="silero_v4", vad_threshold=threshold,
-                            batched=batch is not None, batch_size=batch or 4, auto_reduce_batch=False,
                         )
                         data = asr.run()
                         row["wall_seconds"] = round(time.perf_counter() - started, 3)

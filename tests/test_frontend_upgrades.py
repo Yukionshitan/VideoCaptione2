@@ -66,7 +66,6 @@ class FasterWhisperSpeechnormTests(unittest.TestCase):
                 model_dir="",
                 language="ja",
                 device="cuda",
-                batched=False,
                 ff_speechnorm=ff_speechnorm,
             )
 
@@ -168,8 +167,6 @@ class FasterWhisperSettingsUITests(_CfgIsolatedTestCase):
                 cfg.set(cfg.faster_whisper_preset, "轻声对白", save=False)
 
                 self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3_TURBO)
-                self.assertFalse(cfg.faster_whisper_batched.value)
-                self.assertEqual(cfg.faster_whisper_batch_size.value, 4)
                 self.assertAlmostEqual(cfg.faster_whisper_vad_threshold.value, 0.25)
                 self.assertFalse(cfg.faster_whisper_ff_mdx_kim2.value)
                 self.assertTrue(cfg.faster_whisper_ff_speechnorm.value)
@@ -542,14 +539,22 @@ class SubtitleInterfaceUpgradeTests(_CfgIsolatedTestCase):
                         retranslate_mock.assert_not_called()
 
     def test_optimize_tooltip_updates_live_when_translator_service_changes(self):
+        cfg.set(cfg.need_translate, False, save=False)
+        cfg.set(cfg.translator_service, TranslatorServiceEnum.OPENAI, save=False)
         widget = SubtitleInterface()
         self._widgets.append(widget)
         cfg.set(cfg.need_translate, True, save=False)
-        cfg.set(cfg.translator_service, TranslatorServiceEnum.OPENAI, save=False)
+        self.assertTrue(widget.translate_button.isChecked())
+        self.assertTrue(widget.target_language_button.isEnabled())
+        self.assertFalse(widget.optimize_button.isEnabled())
         self.assertIn("已内置同音词与专名校对", widget.optimize_button.toolTip())
 
-        cfg.set(cfg.translator_service, TranslatorServiceEnum.BING, save=False)
+        cfg.set(cfg.translator_service, TranslatorServiceEnum.GOOGLE, save=False)
         self.assertEqual(widget.optimize_button.toolTip(), "使用大模型单独校正字幕原文")
+        cfg.set(cfg.need_translate, False, save=False)
+        self.assertFalse(widget.translate_button.isChecked())
+        self.assertFalse(widget.target_language_button.isEnabled())
+        self.assertTrue(widget.optimize_button.isEnabled())
 
 
 if __name__ == "__main__":

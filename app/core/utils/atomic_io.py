@@ -49,6 +49,31 @@ def atomic_write_bytes(path: Union[str, Path], content: bytes) -> None:
                 pass
 
 
+def snapshot_file(path: Path) -> tuple[bytes, tuple[int, int]] | None:
+    try:
+        with path.open("rb") as source:
+            stamp = os.fstat(source.fileno())
+            return source.read(), (stamp.st_atime_ns, stamp.st_mtime_ns)
+    except FileNotFoundError:
+        return None
+
+
+def restore_file(path: Path, snapshot: tuple[bytes, tuple[int, int]] | None) -> None:
+    if snapshot is None:
+        path.unlink(missing_ok=True)
+        return
+    content, times = snapshot
+    try:
+        unchanged = path.read_bytes() == content
+    except FileNotFoundError:
+        unchanged = False
+    if not unchanged:
+        atomic_write_bytes(path, content)
+    # Ignored rows are bound to both the subtitle digest and its original mtime.
+    if path.stat().st_mtime_ns != times[1]:
+        os.utime(path, ns=times)
+
+
 def atomic_write_text(path: Union[str, Path], content: str, *, encoding: str = "utf-8") -> None:
     """Atomically replace ``path`` with UTF-8 text."""
     atomic_write_bytes(path, content.encode(encoding))

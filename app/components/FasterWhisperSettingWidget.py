@@ -49,7 +49,7 @@ from app.core.entities import (
     VadMethodEnum,
     WhisperModelEnum,
 )
-from app.core.utils.faster_whisper_runtime import BATCH_SIZES, PRESETS, inspect_program, resolve_program
+from app.core.utils.faster_whisper_runtime import PRESETS, inspect_program, resolve_program
 from app.thread.file_download_thread import FileDownloadThread
 from app.thread.modelscope_download_thread import ModelscopeDownloadThread
 
@@ -192,7 +192,7 @@ class UnzipThread(QThread):
             )
             executable = Path(self.extract_path) / "Faster-Whisper-XXL" / "faster-whisper-xxl.exe"
             info = inspect_program(str(executable))
-            if not all(info.supports(flag) for flag in ("--batched", "--ff_vocal_extract")):
+            if not info.supports("--ff_vocal_extract"):
                 raise RuntimeError("下载的程序缺少 XXL r245.4 所需参数")
             executable.with_name("engine.json").write_text(json.dumps({
                 "release": "r245.4", "source": FASTER_WHISPER_PROGRAMS[0]["downloadLink"],
@@ -721,21 +721,6 @@ class FasterWhisperSettingWidget(QWidget):
             ["自定义", *PRESETS], self.setting_group,
         )
         self.preset_card.setCurrentText(cfg.faster_whisper_preset.value)
-        self.batched_card = SwitchSettingCard(
-            FIF.SPEED_HIGH, self.tr("GPU 批量推理"),
-            self.tr("并行处理语音片段；关闭后按顺序识别"),
-            cfg.faster_whisper_batched, self.setting_group,
-        )
-        self.batch_size_card = ComboBoxSettingCard(
-            cfg.faster_whisper_batch_size, FIF.SPEED_HIGH, self.tr("批量大小"),
-            self.tr("16、32 用于测试吞吐上限，实际速度与显存占用取决于模型和素材"),
-            [str(size) for size in BATCH_SIZES], self.setting_group,
-        )
-        self.auto_reduce_card = SwitchSettingCard(
-            FIF.SYNC, self.tr("显存不足时自动降低批量"),
-            self.tr("批量逐次减半至 1；性能基准测试时关闭"),
-            cfg.faster_whisper_auto_reduce_batch, self.setting_group,
-        )
 
         # 模型选择
         self.model_card = ComboBoxSettingCard(
@@ -792,7 +777,7 @@ class FasterWhisperSettingWidget(QWidget):
             ("off", self.tr("不分离（推荐轻声/耳语）"),
              self.tr("直接识别原音轨，避免人声分离器把轻声或耳语对白当底噪抹掉")),
             ("source_mdx", self.tr("原声轨分离人声（推荐有BGM）"),
-             self.tr("保留原始声道和采样率再交给 MDX-Kim2 分离，减少漏句")),
+             self.tr("优先用 BS-RoFormer 从立体声分离并保存人声，供转录和复听使用")),
             ("mono_mdx", self.tr("单声道降采样分离（兼容）"),
              self.tr("先转为 16kHz 单声道再做 MDX 分离，临时音频较小但可能损失轻声")),
         ]
@@ -864,9 +849,6 @@ class FasterWhisperSettingWidget(QWidget):
         self.setting_group.addSettingCard(self.manage_model_card)
         self.setting_group.addSettingCard(self.device_card)
         self.setting_group.addSettingCard(self.language_card)
-        self.setting_group.addSettingCard(self.batched_card)
-        self.setting_group.addSettingCard(self.batch_size_card)
-        self.setting_group.addSettingCard(self.auto_reduce_card)
 
         # 添加语音检测与音频预处理组的卡片
         self.vad_group.addSettingCard(self.vocal_separation_card)
@@ -912,15 +894,11 @@ class FasterWhisperSettingWidget(QWidget):
         cfg.faster_whisper_preset.valueChanged.connect(self._apply_preset)
         for item in (
             cfg.faster_whisper_model, cfg.faster_whisper_device,
-            cfg.faster_whisper_batched, cfg.faster_whisper_batch_size,
             cfg.faster_whisper_vad_method, cfg.faster_whisper_vad_threshold,
             cfg.faster_whisper_vad_filter, cfg.transcribe_language,
             cfg.faster_whisper_ff_speechnorm,
         ):
             item.valueChanged.connect(self._mark_custom)
-        cfg.faster_whisper_device.valueChanged.connect(self._update_batch_controls)
-        cfg.faster_whisper_batched.valueChanged.connect(self._update_batch_controls)
-        self._update_batch_controls()
         self._on_vad_filter_changed(cfg.faster_whisper_vad_filter.value)
         self._sync_vocal_mode_from_cfg()
 
@@ -960,13 +938,6 @@ class FasterWhisperSettingWidget(QWidget):
         if not self._applying_preset and cfg.faster_whisper_preset.value == "轻声对白":
             cfg.set(cfg.faster_whisper_preset, "自定义")
 
-    def _update_batch_controls(self, *_):
-        cuda = cfg.faster_whisper_device.value == "cuda"
-        enabled = cuda and cfg.faster_whisper_batched.value
-        self.batched_card.setEnabled(cuda)
-        self.batch_size_card.setEnabled(enabled)
-        self.auto_reduce_card.setEnabled(enabled)
-
     def _mark_custom(self, *_):
         if not self._applying_preset:
             cfg.set(cfg.faster_whisper_preset, "自定义")
@@ -988,8 +959,6 @@ class FasterWhisperSettingWidget(QWidget):
         try:
             cfg.set(cfg.faster_whisper_model, FasterWhisperModelEnum(preset["model"]))
             cfg.set(cfg.faster_whisper_device, "cuda")
-            cfg.set(cfg.faster_whisper_batched, preset["batched"])
-            cfg.set(cfg.faster_whisper_batch_size, preset["batch_size"])
             cfg.set(cfg.faster_whisper_vad_filter, True)
             cfg.set(cfg.faster_whisper_vad_method, VadMethodEnum.SILERO_V4)
             cfg.set(cfg.faster_whisper_vad_threshold, preset.get("vad_threshold", 0.4))

@@ -526,6 +526,7 @@ def assess_sequence_risks(
         return (curr_start - prev_end) <= max_gap_ms
 
     # 2. Consecutive identical / near-identical source cues (e.g. 「明日も夜中。」 ×4)
+    _SHORT_BACKCHANNEL_RUN_EXEMPT = frozenset({"はい", "うん", "え", "あ", "ん", "ね", "お", "ええ", "ああ", "ううん"})
     src_run: List[int] = []
     src_norms: List[str] = []
 
@@ -533,7 +534,10 @@ def assess_sequence_risks(
         if not src_run:
             return
         max_len = max((len(n) for n in src_norms), default=0)
-        min_run = 4 if max_len <= 2 else 3
+        if all(n in _SHORT_BACKCHANNEL_RUN_EXEMPT for n in src_norms):
+            min_run = 6
+        else:
+            min_run = 4 if max_len <= 2 else 3
         if len(src_run) >= min_run:
             msg = f"连续重复 {len(src_run)} 次，疑似语音识别幻觉/循环，建议试听原声或点击「重听」重新识别"
             for r_idx in src_run:

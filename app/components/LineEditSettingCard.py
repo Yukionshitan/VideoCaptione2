@@ -1,5 +1,5 @@
 from PyQt5.QtCore import Qt, pyqtSignal
-from qfluentwidgets import SettingCard, LineEdit
+from qfluentwidgets import SettingCard, LineEdit, PasswordLineEdit
 from qfluentwidgets.common.config import ConfigItem, qconfig
 
 
@@ -16,12 +16,13 @@ class LineEditSettingCard(SettingCard):
         content: str = None,
         placeholder: str = "",
         parent=None,
+        *, password: bool = False,
     ):
         super().__init__(icon, title, content, parent)
 
         self.configItem = configItem
 
-        self.lineEdit = LineEdit(self)
+        self.lineEdit = (PasswordLineEdit if password else LineEdit)(self)
         self.lineEdit.setPlaceholderText(placeholder)
         self.hBoxLayout.addWidget(self.lineEdit, 1, Qt.AlignRight)
         self.hBoxLayout.addSpacing(16)

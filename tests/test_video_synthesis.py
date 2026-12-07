@@ -201,7 +201,7 @@ class ThreadTests(unittest.TestCase):
             self.assertEqual(Path(task.subtitle_path), sidecar)
             self.assertIsNone(task.output_path)
             # A task prepared before this change may still carry a video destination.
-            task.output_path = str(video.with_name("【卡卡】SPSF-93.mp4"))
+            task.output_path = str(video.with_name("【测试】SPSF-93.mp4"))
             worker = VideoSynthesisThread(task)
             finished = []
             worker.finished.connect(finished.append)

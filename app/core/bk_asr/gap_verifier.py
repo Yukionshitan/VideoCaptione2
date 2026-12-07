@@ -1,5 +1,4 @@
 """Compare two independent Japanese decoders on identical, uncovered audio."""
-from array import array
 from collections import Counter
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -10,14 +9,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import time
 import wave
 
-from app.config import MODEL_PATH, ROOT_PATH
 from app.core.utils.cancellation import check_cancelled, run_process
 from .asr_data import ASRData, ASRDataSeg
+from .audio_clips import is_pcm16_mono, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16
+from .gpu_runtime import app_temp_dir, gpu_worker_slot, worker_env
 from .gap_review import (
     DETECTOR_VERSION,
     GapRegion,
@@ -26,10 +25,9 @@ from .gap_review import (
     new_gap_id,
 )
 from .hallucination_phrases import load_phrase_catalog, looks_looping, normalize
-from .qwen_runner import QwenLocalRunner
+from .qwen_runner import QwenLocalRunner, custom_model_root
 
 logger = logging.getLogger(__name__)
-MODEL_FOLDER = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
 HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 STOCK_READING = re.compile(r"おやすみなさい|ごちそうさま|ごしちょうありがと|いちにさん|ひとつふたつみっつ")
 COUNTING = re.compile(r"(?:123|１２３|一二三|壱弐参)")
@@ -280,35 +278,6 @@ def compare_readings(whisper, result):
     return score, READINGS_AGREE
 
 
-def _measure_pcm_metrics(pcm: array) -> dict:
-    if not pcm:
-        return {"raw_rms": 0.0, "rms_db": -99.0, "peak_db": -99.0, "voiced_frame_ratio": 0.0}
-    raw_peak = max((abs(x) for x in pcm), default=0)
-    mean_sq = sum(x * x for x in pcm) / len(pcm)
-    raw_rms = math.sqrt(mean_sq) if mean_sq > 0 else 0.0
-    rms_db = round(20.0 * math.log10(raw_rms / 32768.0), 1) if raw_rms > 0 else -99.0
-    peak_db = round(20.0 * math.log10(raw_peak / 32768.0), 1) if raw_peak > 0 else -99.0
-    frame_samples = 480  # 30ms @ 16kHz
-    total_frames = len(pcm) // frame_samples
-    if total_frames > 0:
-        voiced = 0
-        # -45 dBFS threshold => RMS >= 32768 * 10^(-45/20) ~= 184.27 => mean_sq >= 33956
-        threshold_sq = 33956.0
-        for offset in range(0, total_frames * frame_samples, frame_samples):
-            chunk = pcm[offset:offset + frame_samples]
-            if (sum(x * x for x in chunk) / frame_samples) >= threshold_sq:
-                voiced += 1
-        voiced_frame_ratio = round(voiced / total_frames, 3)
-    else:
-        voiced_frame_ratio = 0.0
-    return {
-        "raw_rms": round(raw_rms, 2),
-        "rms_db": rms_db,
-        "peak_db": peak_db,
-        "voiced_frame_ratio": voiced_frame_ratio,
-    }
-
-
 def _is_stock_or_repeat_text(raw_text: str, kana_text: str, templates: set) -> bool:
     norm = normalize(raw_text)
     if not norm:
@@ -500,31 +469,17 @@ def _assess_hallucination_risk(
 def _write_clips(audio_path, folder, regions, *, min_decode_ms: int = MIN_DECODE_MS):
     clips = []
     with wave.open(str(audio_path), "rb") as audio:
-        if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (16000, 1, 2):
+        if not is_pcm16_mono(audio):
             raise ValueError("漏句复听需要 16 kHz 单声道 PCM")
         for index, item in enumerate(regions):
             check_cancelled()
             start, end = item.span if isinstance(item, GapRegion) else item
             if end - start < min_decode_ms:
                 continue
-            audio.setpos(start * 16)
-            pcm = array("h")
-            pcm.frombytes(audio.readframes((end - start) * 16))
-            if sys.byteorder != "little":
-                pcm.byteswap()
-            metrics = _measure_pcm_metrics(pcm)
-            # Apply the same bounded gain to both models. Quiet waveforms reach
-            # at most -12 dBFS and amplification never exceeds 12 dB.
-            peak = max((abs(x) for x in pcm), default=0)
-            if 0 < peak < 8192:
-                gain = min(4.0, 8192 / peak)
-                pcm = array("h", (round(x * gain) for x in pcm))
-            if sys.byteorder != "little":
-                pcm.byteswap()
+            pcm = read_pcm16(audio, start, end)
             file = folder / f"gap-{index:05d}.wav"
-            with wave.open(str(file), "wb") as out:
-                out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-                out.writeframes(pcm.tobytes())
+            metrics = pcm16_metrics(pcm)
+            write_pcm16(file, normalize_pcm16_bounded(pcm, target_peak=8192, max_gain=4, min_gain_to_apply=1))
             clips.append(dict(index=index, path=str(file), whisper="", metrics=metrics))
     return clips
 
@@ -595,20 +550,21 @@ def _whisper_clips(engine, clips, progress):
         span_label = f"Whisper 原声复听 {offset + 1}–{offset + len(group)} / {len(clips)}"
         batch_timeout = min(1800, max(120, 60 * len(group)))
         try:
-            run_process(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
-                timeout=batch_timeout,
-                creationflags=HIDDEN,
-                check=True,
-                heartbeat=(
-                    (lambda elapsed, lbl=span_label: progress(99, f"{lbl}（已耗时 {int(elapsed)} 秒）"))
-                    if progress
-                    else None
-                ),
-            )
+            with gpu_worker_slot(getattr(engine, "device", None) == "cuda"):
+                run_process(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=worker_env(),
+                    timeout=batch_timeout,
+                    creationflags=HIDDEN,
+                    check=True,
+                    heartbeat=(
+                        (lambda elapsed, lbl=span_label: progress(99, f"{lbl}（已耗时 {int(elapsed)} 秒）"))
+                        if progress
+                        else None
+                    ),
+                )
         except (OSError, subprocess.SubprocessError) as error:
             completed = False
             logger.warning("部分 Whisper 空档未能复听：%s", error)
@@ -638,13 +594,13 @@ def _whisper_clips(engine, clips, progress):
 
 
 def _qwen_clips(engine, clips, folder, progress):
-    runner = QwenLocalRunner(extra_roots=(engine.model_dir or MODEL_PATH, MODEL_PATH))
+    runner = QwenLocalRunner(model_dir=custom_model_root(engine.model_dir))
     if not runner.available or not clips:
         return {}
 
     def status(elapsed):
         if progress:
-            progress(99, f"Qwen3-ASR 正在独立复听 {len(clips)} 段原声（{int(elapsed)} 秒）")
+            progress(99, f"Qwen3-ASR 正在独立复听 {len(clips)} 段音频（{int(elapsed)} 秒）")
 
     return runner.run_manifest(
         clips,
@@ -704,7 +660,7 @@ def review_japanese_gaps(
     tier_counts = {TIER_DISPUTED: 0, TIER_AGREED: 0, TIER_LOW_CONFIDENCE: 0}
     hallucination_demoted_count = 0
 
-    with tempfile.TemporaryDirectory(prefix="caption-verify-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="caption-verify-", dir=app_temp_dir()) as temporary:
         folder = Path(temporary)
         t_clip0 = time.perf_counter()
         clips = _write_clips(engine.audio_path, folder, gap_regions, min_decode_ms=min_decode_ms)

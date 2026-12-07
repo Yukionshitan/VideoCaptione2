@@ -80,6 +80,9 @@ class HomeInterface(QWidget):
             audition_controller=self.audition_controller,
         )
         self.video_synthesis_interface = VideoSynthesisInterface(self)
+        self.task_creation_interface.host_busy_reason = self.busy_reason
+        self.transcription_interface.video_info_card.host_busy_reason = self.busy_reason
+        self.video_synthesis_interface.host_busy_reason = self.busy_reason
         self.asr_review_interface.set_tab_active(False)
         self.subtitle_optimization_interface.set_tab_active(False)
         self.subtitle_review_interface.set_tab_active(False)
@@ -142,6 +145,19 @@ class HomeInterface(QWidget):
         self.subtitle_review_interface.review_completed.connect(self._complete_review_session)
         self.video_synthesis_interface.finished.connect(self._on_workflow_finished)
 
+        self._review_position_timer = QTimer(self)
+        self._review_position_timer.setSingleShot(True)
+        self._review_position_timer.setInterval(350)
+        self._review_position_timer.timeout.connect(self._remember_last_session)
+        review = self.subtitle_review_interface
+        review.subtitle_table.selectionModel().currentRowChanged.connect(self._schedule_review_position)
+        review.queue_table.currentCellChanged.connect(self._schedule_review_position)
+        for control in review._filter_buttons.values():
+            control.clicked.connect(self._schedule_review_position)
+        for control in (review.high_priority_only_checkbox, review.hide_low_risk_checkbox, review.hide_dismissed_checkbox):
+            control.stateChanged.connect(self._schedule_review_position)
+        cfg.subtitle_layout.valueChanged.connect(self._schedule_review_position)
+
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
         self._draft_timer.setInterval(900)
@@ -199,6 +215,8 @@ class HomeInterface(QWidget):
         self._batch_conflict_checker = checker
 
     def busy_reason(self, *, media_path=None, ignore_transcription: bool = False):
+        if self.task_creation_interface.is_downloading:
+            return self.tr("请等待当前链接下载完成")
         if self.subtitle_workspace.is_processing:
             return self.tr("请等待当前字幕处理或审校任务完成后再开始新任务")
         if not ignore_transcription and self.transcription_interface.is_processing:
@@ -216,10 +234,17 @@ class HomeInterface(QWidget):
 
     @property
     def is_processing(self) -> bool:
-        return (self.subtitle_workspace.is_processing or self.transcription_interface.is_processing
+        return (self.task_creation_interface.is_downloading
+                or self.subtitle_workspace.is_processing or self.transcription_interface.is_processing
                 or self.video_synthesis_interface.is_processing)
 
-    def _remember_last_session(self) -> None:
+    def _schedule_review_position(self, *_):
+        if self.stackedWidget.currentWidget() is self.subtitle_review_interface:
+            self._review_position_timer.start()
+
+    def _remember_last_session(self, *, leaving_review=False) -> None:
+        if not leaving_review and self.stackedWidget.currentWidget() is not self.subtitle_review_interface:
+            return
         target = self.subtitle_workspace.subtitle_path
         if not target or Path(target).resolve() == self._completed_review_source:
             return
@@ -236,6 +261,7 @@ class HomeInterface(QWidget):
             target_language=self.subtitle_workspace.effective_target_language(),
             work_output_path=work_out,
             publish_output_path=pub_out,
+            review_position=self.subtitle_review_interface.review_position(),
         )
         self.task_creation_interface.refresh_last_session()
 
@@ -296,7 +322,9 @@ class HomeInterface(QWidget):
         resolved_work = str(work_output_path or "").strip()
         resolved_pub = str(publish_output_path or "").strip()
         last = _load_last_session()
+        review_position = {}
         if last and Path(last["subtitle_path"]).resolve() == Path(subtitle_path).resolve():
+            review_position = last.get("review_position") or {}
             if not resolved_lang:
                 resolved_lang = str(last.get("target_language") or "").strip()
             if not resolved_work:
@@ -312,6 +340,8 @@ class HomeInterface(QWidget):
         ):
             return False
         self.open_subtitle_review()
+        self.subtitle_review_interface.restore_review_position(review_position)
+        self._remember_last_session()
         return True
 
     def open_subtitle_file_from_home(self, file_path: str) -> bool:
@@ -537,6 +567,9 @@ class HomeInterface(QWidget):
         self.subtitle_optimization_interface.stop_audition()
         self.subtitle_review_interface.stop_audition()
         widget = self.stackedWidget.widget(index)
+        if self.subtitle_review_interface._tab_active and widget is not self.subtitle_review_interface:
+            self._review_position_timer.stop()
+            self._remember_last_session(leaving_review=True)
         self.asr_review_interface.set_tab_active(widget is self.asr_review_interface)
         self.subtitle_optimization_interface.set_tab_active(widget is self.subtitle_optimization_interface)
         self.subtitle_review_interface.set_tab_active(widget is self.subtitle_review_interface)
@@ -559,6 +592,12 @@ class HomeInterface(QWidget):
         except (TypeError, RuntimeError):
             pass
         self._draft_timer.stop()
+        self._review_position_timer.stop()
+        self._remember_last_session()
+        try:
+            cfg.subtitle_layout.valueChanged.disconnect(self._schedule_review_position)
+        except (TypeError, RuntimeError):
+            pass
         self.flush_subtitle_draft()
         self.task_creation_interface.close()
         self.transcription_interface.close()

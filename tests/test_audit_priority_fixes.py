@@ -59,7 +59,6 @@ from app.core.utils.atomic_io import replace_file_with_retry
 from app.thread.batch_process_thread import BatchProcessThread, BatchTask, BatchTaskType
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from app.thread.transcript_thread import TranscriptThread
-from app.thread.version_manager_thread import VersionManager
 from app.view.main_window import MainWindow
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,53 +79,15 @@ class _CfgBackupCase(unittest.TestCase):
 
 
 class UpdateAndLauncherSafetyTests(_CfgBackupCase):
-    def test_con01_version_manager_never_execs_remote_code_or_leaks_mac(self):
-        vm = VersionManager()
-        self.assertFalse(hasattr(vm, "execute_update_code"))
-        captured_headers = {}
+    def test_con01_remote_update_checker_and_author_branding_removed(self):
+        import app.config as app_config
 
-        class FakeResp:
-            def raise_for_status(self):
-                return None
-
-            def json(self):
-                return {
-                    "version": "v99.0.0",
-                    "force_update": True,
-                    "update_info": "test",
-                    "download_url": "https://example.invalid/dl",
-                    "update_code": "raise AssertionError('must never execute')",
-                    "history": [
-                        {
-                            "version": vm.currentVersion.lower(),
-                            "available": False,
-                            "update_code": "raise AssertionError('must never execute')",
-                        }
-                    ],
-                }
-
-        def fake_get(url, timeout=30, headers=None):
-            captured_headers.update(headers or {})
-            return FakeResp()
-
-        emitted = []
-        vm.newVersionAvailable.connect(lambda *args: emitted.append(args))
-        with patch("app.thread.version_manager_thread.requests.get", side_effect=fake_get), \
-                patch.object(builtins, "exec", side_effect=AssertionError("exec called")):
-            self.assertTrue(vm.hasNewVersion())
-        self.assertNotIn("tdid", captured_headers)
-        self.assertEqual(len(emitted), 1)
-        self.assertFalse(emitted[0][1])
-
-    def test_con01_default_check_disabled_and_on_new_version_never_closes_window(self):
-        fresh = Config()
-        self.assertFalse(fresh.checkUpdateAtStartUp.value)
-        fake_win = MagicMock(spec=MainWindow)
-        fake_box = MagicMock()
-        fake_box.exec.return_value = False
-        with patch("app.view.main_window.MessageBox", return_value=fake_box):
-            MainWindow.onNewVersion(fake_win, "v99.0.0", True, "info", "https://example.invalid")
-        fake_win.close.assert_not_called()
+        self.assertFalse((ROOT / "app" / "thread" / "version_manager_thread.py").exists())
+        self.assertFalse((ROOT / "app" / "components" / "DonateDialog.py").exists())
+        self.assertFalse(hasattr(Config, "checkUpdateAtStartUp"))
+        self.assertFalse(hasattr(MainWindow, "onNewVersion"))
+        self.assertFalse(hasattr(MainWindow, "onAnnouncement"))
+        self.assertFalse(hasattr(app_config, "AUTHOR"))
 
     def test_con07_launcher_has_no_cwd_pyd_cleanup_loop(self):
         launcher = (ROOT / "_pystand_static.int").read_text(encoding="utf-8")
@@ -366,7 +327,7 @@ class CopyWithAndOptimizerFieldPreservationTests(unittest.TestCase):
 
 
 class WhisperFallbackAndEvidenceAuditIsolationTests(unittest.TestCase):
-    def test_asr02_whisper_fallback_keeps_diverged_and_empty_for_review_while_qwen_still_filters(self):
+    def test_asr02_keeps_unconfirmed_whisper_and_qwen_readings_for_review(self):
         item = {
             "text": "ご視聴ありがとうございました。",
             "start": 10.0,
@@ -405,7 +366,7 @@ class WhisperFallbackAndEvidenceAuditIsolationTests(unittest.TestCase):
         self.assertEqual((kept2, removed2), ([seg], []))
         self.assertEqual(d_empty[0]["reason"], "whisper_retry_empty_unconfirmed")
 
-        # 3) Independent Qwen cross-check returns empty -> still filters hallucination
+        # 3) One empty Qwen reading is evidence for review.
         d_qwen = []
         kept3, removed3 = filter_hallucinations(
             [seg], [item], {"supplementary_signals": True}, language="ja", duration=30.0,
@@ -413,9 +374,8 @@ class WhisperFallbackAndEvidenceAuditIsolationTests(unittest.TestCase):
             verify_phrase=lambda *_: [],
             verification_sources={region: "qwen"},
         )
-        self.assertEqual(kept3, [])
-        self.assertEqual(len(removed3), 1)
-        self.assertEqual(removed3[0]["reason"], "known_phrase_unconfirmed_on_retry")
+        self.assertEqual((kept3, removed3), ([seg], []))
+        self.assertEqual(d_qwen[0]["reason"], "qwen_retry_empty_unconfirmed")
 
     def test_asr07_evidence_sidecars_isolated_from_hallucination_audit_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -540,7 +500,7 @@ class DefaultsAndJianyingErrorSafetyTests(unittest.TestCase):
         self.assertEqual(fresh.transcribe_model.value, TranscribeModelEnum.FASTER_WHISPER)
 
         sub_cfg = SubtitleConfig(
-            translator_service=TranslatorServiceEnum.BING,
+            translator_service=TranslatorServiceEnum.GOOGLE,
             base_url="https://ddg.bkfeng.top/v1",
             api_key="please-do-not-use-for-personal-purposes",
             llm_model="gpt-4o-mini",

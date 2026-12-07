@@ -663,7 +663,7 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = MyVideoWidget()
     # 设置视频源
-    video_path = r"C:\Users\weifeng\Videos\【卡卡】N进制演示器.mp4"
+    video_path = r"sample.mp4"
     window.setVideo(QUrl.fromLocalFile(video_path))
 
     # 确保窗口显示在屏幕中央

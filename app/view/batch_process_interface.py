@@ -1,5 +1,9 @@
+import json
+from copy import copy
+from dataclasses import asdict
 from PyQt5.QtCore import Qt, QUrl, pyqtSignal
 from PyQt5.QtWidgets import (
+    QApplication,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
@@ -10,6 +14,7 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QProgressBar,
     QFileDialog,
+    QMessageBox,
     QSizePolicy,
 )
 from PyQt5.QtGui import QDesktopServices, QColor, QFont
@@ -25,12 +30,16 @@ from qfluentwidgets import (
     RoundMenu,
     Action,
     FluentIcon as FIF,
+    FlowLayout,
 )
 import os
 from pathlib import Path
 
 from app.common.config import cfg
+from app.config import APPDATA_PATH
 from app.core.task_factory import TaskFactory
+from app.core.subtitle_processor.translation_state import atomic_write_json
+from app.core.utils.logger import setup_logger
 
 from app.thread.batch_process_thread import (
     BatchProcessThread,
@@ -42,7 +51,7 @@ from app.core.entities import (
     SupportedVideoFormats,
     SupportedSubtitleFormats,
 )
-from app.core.entities import BatchTaskType, BatchTaskStatus
+from app.core.entities import BatchTaskType, SubtitleConfig, SynthesisConfig
 from app.components.page_style import (
     CONTROL_HEIGHT,
     PAGE_MARGINS,
@@ -53,6 +62,9 @@ from app.components.page_style import (
     apply_table_polish,
     mono_font,
 )
+
+
+logger = setup_logger("batch_process_interface")
 
 
 class TaskProgressCell(QWidget):
@@ -84,9 +96,14 @@ class BatchProcessInterface(QWidget):
         self.setWindowTitle(self.tr("批量处理"))
         self.setAcceptDrops(True)
         self.batch_thread = BatchProcessThread()
+        self._paused_tasks: dict[str, BatchTask] = {}
+        self._home_conflict_checker = None
+        self._queue_path = APPDATA_PATH / "batch_queue.json"
+        self._restoring_queue = False
 
         self.init_ui()
         self.setup_connections()
+        self._load_queue()
         apply_page_font(self)
 
     def init_ui(self):
@@ -98,8 +115,11 @@ class BatchProcessInterface(QWidget):
         main_layout.addWidget(self.page_header)
 
         # 顶部控制区域
-        top_layout = QHBoxLayout()
-        top_layout.setSpacing(8)
+        toolbar = QWidget(self)
+        top_layout = FlowLayout(toolbar)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setHorizontalSpacing(8)
+        top_layout.setVerticalSpacing(6)
 
         # 任务类型选择（仅影响后续添加的文件，不影响列表中已有任务）
         self.task_type_combo = ComboBox()
@@ -111,16 +131,19 @@ class BatchProcessInterface(QWidget):
         self.add_file_btn = PushButton("添加文件", icon=FIF.ADD)
         self.start_all_btn = PrimaryPushButton("开始处理", icon=FIF.PLAY)
         self.clear_btn = PushButton("清空列表", icon=FIF.DELETE)
-        for control in (self.task_type_combo, self.add_file_btn, self.start_all_btn, self.clear_btn):
+        self.stop_all_btn = PushButton(self.tr("停止全部"), icon=FIF.CLOSE)
+        self.retry_failed_btn = PushButton(self.tr("重试失败项"), icon=FIF.SYNC)
+        for control in (self.task_type_combo, self.add_file_btn, self.start_all_btn,
+                        self.stop_all_btn, self.retry_failed_btn, self.clear_btn):
             control.setFixedHeight(CONTROL_HEIGHT)
 
         # 添加到顶部布局
         top_layout.addWidget(self.task_type_combo)
         top_layout.addWidget(self.add_file_btn)
-        top_layout.addWidget(self.clear_btn)
-
-        top_layout.addStretch()
         top_layout.addWidget(self.start_all_btn)
+        top_layout.addWidget(self.stop_all_btn)
+        top_layout.addWidget(self.retry_failed_btn)
+        top_layout.addWidget(self.clear_btn)
 
         # 创建任务表格
         self.task_table = TableWidget()
@@ -153,13 +176,15 @@ class BatchProcessInterface(QWidget):
         self.task_table.doubleClicked.connect(self.on_table_double_clicked)
 
         # 添加到主布局
-        main_layout.addLayout(top_layout)
+        main_layout.addWidget(toolbar)
         main_layout.addWidget(self.task_table)
 
         # 连接信号
         self.add_file_btn.clicked.connect(self.on_add_file_clicked)
         self.start_all_btn.clicked.connect(self.start_all_tasks)
         self.clear_btn.clicked.connect(self.clear_tasks)
+        self.stop_all_btn.clicked.connect(self.stop_all_tasks)
+        self.retry_failed_btn.clicked.connect(self.retry_failed_tasks)
         self.task_type_combo.currentTextChanged.connect(self.on_task_type_changed)
 
     def setup_connections(self):
@@ -168,6 +193,7 @@ class BatchProcessInterface(QWidget):
         self.batch_thread.task_error.connect(self.on_task_error)
         self.batch_thread.task_completed.connect(self.on_task_completed)
         self.batch_thread.task_needs_review.connect(self.on_task_needs_review)
+        self.batch_thread.task_checkpoint.connect(self._save_queue)
 
         # 表格右键菜单
         self.task_table.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -207,81 +233,35 @@ class BatchProcessInterface(QWidget):
 
     def add_files(self, file_paths):
         task_type = BatchTaskType(self.task_type_combo.currentText())
-
-        # 检查文件是否存在并收集不存在的文件
-        non_existent_files = []
-        valid_files = []
-        for file_path in file_paths:
-            if not os.path.exists(file_path):
-                non_existent_files.append(os.path.basename(file_path))
-            else:
-                valid_files.append(file_path)
-
-        # 如果有不存在的文件，显示警告
-        if non_existent_files:
-            InfoBar.warning(
-                title="文件不存在",
-                content=f"以下文件不存在：\n{', '.join(non_existent_files)}",
-                duration=3000,
-                position=InfoBarPosition.TOP,
-                parent=self,
-            )
-
-        # 如果没有有效文件，直接返回
-        if not valid_files:
-            return
-
-        # 对有效文件按文件名排序
-        valid_files.sort(key=lambda x: os.path.basename(x).lower())
-
-        # 如果表格为空，自动检测文件类型并设置任务类型
-        if self.task_table.rowCount() == 0 and self.task_type_combo.currentIndex() == 0:
-            first_file = valid_files[0].lower()
-            is_subtitle = any(
-                first_file.endswith(f".{fmt.value}") for fmt in SupportedSubtitleFormats
-            )
-            is_media = any(
-                first_file.endswith(f".{fmt.value}") for fmt in SupportedAudioFormats
-            ) or any(
-                first_file.endswith(f".{fmt.value}") for fmt in SupportedVideoFormats
-            )
-            if is_subtitle:
-                self.task_type_combo.setCurrentText(str(BatchTaskType.SUBTITLE))
+        files = sorted((path for path in file_paths if path), key=lambda path: Path(path).name.casefold())
+        present = [path for path in files if Path(path).is_file()]
+        if not self.task_table.rowCount() and present:
+            first = present[0].lower()
+            if any(first.endswith(f".{item.value}") for item in SupportedSubtitleFormats):
                 task_type = BatchTaskType.SUBTITLE
-            # elif is_media:
-            #     self.task_type_combo.setCurrentText(str(BatchTaskType.FULL_PROCESS))
-            #     task_type = BatchTaskType.FULL_PROCESS
+                self.task_type_combo.setCurrentText(str(task_type))
 
-        # 过滤文件类型
-        valid_files = self.filter_files(valid_files, task_type)
-
-        if not valid_files:
-            InfoBar.warning(
-                title="无效文件",
-                content=f"请选择正确的文件类型",
-                duration=3000,
-                position=InfoBarPosition.TOP,
-                parent=self,
-            )
-            return
-
-        for file_path in valid_files:
-            # 检查是否已存在相同任务
-            exists = False
-            for row in range(self.task_table.rowCount()):
-                if self.task_table.item(row, 0).toolTip() == file_path:
-                    exists = True
-                    InfoBar.warning(
-                        title="任务已存在",
-                        content=f"任务已存在",
-                        duration=2000,
-                        position=InfoBarPosition.TOP_RIGHT,
-                        parent=self,
-                    )
-                    break
-
-            if not exists:
-                self.add_task_to_table(file_path, task_type)
+        supported = set(self.filter_files(present, task_type))
+        existing = {os.path.normcase(os.path.realpath(self.task_table.item(row, 0).toolTip()))
+                    for row in range(self.task_table.rowCount())}
+        skipped = []
+        for path in files:
+            name = Path(path).name
+            identity = os.path.normcase(os.path.realpath(path))
+            if identity in existing:
+                skipped.append(f"{name}（已在列表中）")
+            elif path not in supported:
+                reason = "格式与任务类型不符" if path in present else "找不到文件"
+                skipped.append(f"{name}（{reason}）")
+            else:
+                self.add_task_to_table(path, task_type)
+                existing.add(identity)
+        if skipped:
+            detail = "\n".join(skipped[:8])
+            if len(skipped) > 8:
+                detail += self.tr("\n另有 {0} 项").format(len(skipped) - 8)
+            InfoBar.warning(self.tr("有文件未加入队列"), detail, duration=4500, parent=self)
+        self._save_queue()
 
     def _row_task_type(self, row: int) -> BatchTaskType:
         item = self.task_table.item(row, 0)
@@ -402,8 +382,8 @@ class BatchProcessInterface(QWidget):
             if task
             else (self._row_task_type(row) if row >= 0 else BatchTaskType(self.task_type_combo.currentText()))
         )
-        if task and task.subtitle_output_path:
-            directory = Path(task.subtitle_output_path).parent
+        if task and (task.video_output_path or task.subtitle_output_path):
+            directory = Path(task.video_output_path or task.subtitle_output_path).parent
         elif task_type in (BatchTaskType.TRANS_SUB, BatchTaskType.FULL_PROCESS):
             isolated = TaskFactory.work_project_dir(file_path) / "subtitle"
             legacy = Path(cfg.work_dir.value) / Path(file_path).stem / "subtitle"
@@ -428,6 +408,7 @@ class BatchProcessInterface(QWidget):
             status_item.setText(str(BatchTaskStatus.FAILED))
             status_item.setToolTip(error)
             self.task_table.cellWidget(row, 2).bar.error()
+        self._save_queue()
 
     def on_task_needs_review(self, file_path: str, missing_count: int):
         row = self._find_row(file_path)
@@ -447,6 +428,7 @@ class BatchProcessInterface(QWidget):
             lines.append("右键可「打开审校补翻」，补齐保存后点「补齐后仅继续合成」")
             status_item.setToolTip("\n".join(lines))
             self.task_table.cellWidget(row, 2).setValue(66)
+        self._save_queue()
 
     def on_task_completed(self, file_path: str):
         row = self._find_row(file_path)
@@ -461,56 +443,47 @@ class BatchProcessInterface(QWidget):
             else:
                 item.setToolTip("")
             self.task_table.cellWidget(row, 2).setValue(100)
+        self._save_queue()
+
+    def set_home_conflict_checker(self, checker):
+        self._home_conflict_checker = checker
+
+    def _may_start(self, file_path: str, *, notify=True) -> bool:
+        if self._home_conflict_checker is None:
+            return True
+        reason = self._home_conflict_checker(file_path)
+        if reason and notify:
+            InfoBar.warning(self.tr("已暂停启动"), reason, duration=4000, parent=self)
+        return not reason
 
     def start_all_tasks(self):
-        # 检查是否有任务
-        if self.task_table.rowCount() == 0:
-            InfoBar.warning(
-                title="无任务",
-                content="请先添加需要处理的文件",
-                duration=2000,
-                position=InfoBarPosition.TOP,
-                parent=self,
-            )
-            return
+        return self._start_rows({str(BatchTaskStatus.WAITING)})
 
-        # 检查是否有等待处理的任务
-        waiting_tasks = 0
-        for row in range(self.task_table.rowCount()):
-            if self.task_table.item(row, 3).text() == str(BatchTaskStatus.WAITING):
-                waiting_tasks += 1
+    def retry_failed_tasks(self):
+        return self._start_rows({str(BatchTaskStatus.FAILED)})
 
-        if waiting_tasks == 0:
-            InfoBar.warning(
-                title="无待处理任务",
-                content="所有任务已经在处理或已完成",
-                duration=2000,
-                position=InfoBarPosition.TOP,
-                parent=self,
-            )
-            return
+    def _start_rows(self, statuses):
+        selected = [self.task_table.item(row, 0).toolTip() for row in range(self.task_table.rowCount())
+                    if self.task_table.item(row, 3).text() in statuses]
+        blocked = [file_path for file_path in selected if not self._may_start(file_path, notify=False)]
+        started = sum(self.start_task(file_path, notify=False) for file_path in selected if file_path not in blocked)
+        if blocked:
+            names = "、".join(Path(path).name for path in blocked[:5])
+            InfoBar.warning(self.tr("已有文件在主页处理或审校"), names, duration=4500, parent=self)
+        if started:
+            InfoBar.success(self.tr("已加入运行队列"), self.tr("{0} 项").format(started), duration=2000, parent=self)
+        elif not blocked:
+            InfoBar.info(self.tr("没有可启动的任务"), "", duration=2000, parent=self)
+        return started
 
-        # 显示开始处理的提示
-        InfoBar.success(
-            title="开始处理",
-            content=f"开始处理 {waiting_tasks} 个任务",
-            duration=2000,
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
-        # 开始处理任务（每条任务使用其绑定类型）
-        for row in range(self.task_table.rowCount()):
-            file_path = self.task_table.item(row, 0).toolTip()
-            status = self.task_table.item(row, 3).text()
-            if status == str(BatchTaskStatus.WAITING):
-                task_type = self._row_task_type(row)
-                batch_task = BatchTask(file_path, task_type)
-                self.batch_thread.add_task(batch_task)
-
-    def resume_synthesis_task(self, file_path: str, *, force: bool = False) -> bool:
+    def resume_synthesis_task(self, file_path: str, *, force: bool = False, notify=True) -> bool:
+        if not force and not self._may_start(file_path, notify=notify):
+            return False
         if not self.batch_thread.resume_synthesis(file_path, force=force):
             task = self.batch_thread.current_tasks.get(file_path)
-            if task is not None and task.untranslated_rows:
+            if notify and task is not None and task.status == BatchTaskStatus.FAILED and task.error_message:
+                InfoBar.warning(self.tr("无法继续合成"), task.error_message, duration=4500, parent=self)
+            elif notify and task is not None and task.untranslated_rows:
                 rows_preview = ", ".join(task.untranslated_rows[:10])
                 InfoBar.warning(
                     title="仍有缺译行未补齐",
@@ -528,43 +501,42 @@ class BatchProcessInterface(QWidget):
             status = self.task_table.item(row, 3)
             status.setText(self.tr("等待合成"))
             status.setToolTip("")
-        InfoBar.success(
-            title="继续合成",
-            content=f"已加入仅合成队列：{os.path.basename(file_path)}",
-            duration=2000,
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
+        self._save_queue()
+        if notify:
+            InfoBar.success(
+                self.tr("继续合成"), os.path.basename(file_path), duration=2000, parent=self,
+            )
         return True
 
-    def start_task(self, file_path: str):
+    def start_task(self, file_path: str, *, notify=True) -> bool:
         previous = self.batch_thread.current_tasks.get(file_path)
-        if previous is not None and previous.status == BatchTaskStatus.NEEDS_REVIEW:
-            self.resume_synthesis_task(file_path)
-            return
+        if previous is not None and (previous.status == BatchTaskStatus.NEEDS_REVIEW or (
+            previous.status == BatchTaskStatus.FAILED and previous.synthesis_only
+            and self.batch_thread._resolve_latest_subtitle_for_synthesis(previous)
+        )):
+            return self.resume_synthesis_task(file_path, notify=notify)
+        if not self._may_start(file_path, notify=notify):
+            return False
         row = self._find_row(file_path)
-        task_type = (
-            previous.task_type
-            if previous
-            else (self._row_task_type(row) if row >= 0 else BatchTaskType(self.task_type_combo.currentText()))
-        )
-        if not self.batch_thread.add_task(BatchTask(file_path, task_type)):
-            return
+        task_type = previous.task_type if previous else self._row_task_type(row) if row >= 0 else BatchTaskType(self.task_type_combo.currentText())
+        paused = self._paused_tasks.get(file_path)
+        task = copy(paused) if paused is not None else BatchTask(file_path, task_type)
+        task.current_thread = None
+        task.cancelled = False
+        if not self.batch_thread.add_task(task):
+            return False
+        self._paused_tasks.pop(file_path, None)
         if row >= 0:
             cell = self.task_table.cellWidget(row, 2)
             cell.bar.resume()
-            cell.setValue(0)
+            cell.setValue(66 if task.synthesis_only else 0)
             status = self.task_table.item(row, 3)
             status.setText(str(BatchTaskStatus.WAITING))
             status.setToolTip("")
-        file_name = os.path.basename(file_path)
-        InfoBar.success(
-            title="开始处理",
-            content=f"开始处理文件：{file_name}",
-            duration=2000,
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
+        self._save_queue()
+        if notify:
+            InfoBar.success(self.tr("开始处理"), os.path.basename(file_path), duration=2000, parent=self)
+        return True
 
     @property
     def is_processing(self) -> bool:
@@ -573,13 +545,37 @@ class BatchProcessInterface(QWidget):
 
     def cancel_task(self, file_path: str):
         self.batch_thread.stop_task(file_path)
+        self._paused_tasks.pop(file_path, None)
         row = self._find_row(file_path)
         if row >= 0:
             self.task_table.removeRow(row)
+        self._save_queue()
+
+    def stop_all_tasks(self):
+        active = [task for task in self.batch_thread.current_tasks.values()
+                  if task.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING)]
+        for task in active:
+            self.batch_thread.stop_task(task.file_path)
+            task.status = BatchTaskStatus.WAITING
+            task.progress = 66 if task.synthesis_only else 0
+            self._paused_tasks[task.file_path] = task
+            self.update_task_progress(task.file_path, task.progress, str(task.status))
+        self._save_queue()
 
     def clear_tasks(self):
+        if not self.task_table.rowCount():
+            return
+        answer = QMessageBox.question(
+            self, self.tr("清空批量列表"),
+            self.tr("清空会停止正在运行的任务，并从列表移除待补翻、失败和已完成条目。继续清空？"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
         self.batch_thread.stop_all()
+        self._paused_tasks.clear()
         self.task_table.setRowCount(0)
+        self._save_queue()
 
     def on_task_type_changed(self, task_type):
         # 仅更新后续添加文件所使用的默认任务类型，不取消或清空已有任务
@@ -587,12 +583,113 @@ class BatchProcessInterface(QWidget):
             self.tr(f"按「{task_type}」添加文件（不影响列表中已有任务）")
         )
 
+    def _save_queue(self):
+        if self._restoring_queue:
+            return
+        rows = []
+        for row in range(self.task_table.rowCount()):
+            path = self.task_table.item(row, 0).toolTip()
+            task = self.batch_thread.current_tasks.get(path) or self._paused_tasks.get(path)
+            task = task or BatchTask(path, self._row_task_type(row))
+            sub_cfg = task.subtitle_config
+            subtitle = None
+            if sub_cfg:
+                language = sub_cfg.target_language
+                subtitle = {"need_translate": sub_cfg.need_translate, "subtitle_layout": sub_cfg.subtitle_layout,
+                            "target_language": getattr(language, "value", language),
+                            "export_all_layouts": sub_cfg.export_all_layouts}
+            rows.append({
+                "path": path, "type": task.task_type.name, "status": task.status.name,
+                "source_subtitle": task.source_subtitle_path, "subtitle_output": task.subtitle_output_path,
+                "video_output": task.video_output_path, "synthesis_only": task.synthesis_only,
+                "review_before_synthesis": task.review_before_synthesis,
+                "untranslated_rows": list(task.untranslated_rows),
+                "review_rows": list(task.review_rows),
+                "error": task.error_message,
+                "subtitle_config": subtitle,
+                "synthesis_config": asdict(task.synthesis_config) if task.synthesis_config else None,
+            })
+        try:
+            atomic_write_json(self._queue_path, {"tasks": rows})
+        except OSError:
+            logger.exception("无法保存批量队列")
+
+    def _load_queue(self):
+        try:
+            payload = json.loads(self._queue_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (ValueError, OSError):
+            logger.warning("无法加载批量队列", exc_info=True)
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+            return
+        self._restoring_queue = True
+        try:
+            for entry in payload["tasks"]:
+                try:
+                    path = entry["path"]
+                    if not isinstance(path, str) or not path or self._find_row(path) >= 0:
+                        continue
+                    task = BatchTask(path, BatchTaskType[entry["type"]],
+                                     review_before_synthesis=entry.get("review_before_synthesis"))
+                    status = BatchTaskStatus[entry["status"]]
+                    task.status = BatchTaskStatus.WAITING if status == BatchTaskStatus.RUNNING else status
+                    task.source_subtitle_path = entry.get("source_subtitle")
+                    task.subtitle_output_path = entry.get("subtitle_output")
+                    task.video_output_path = entry.get("video_output")
+                    task.synthesis_only = bool(entry.get("synthesis_only"))
+                    task.untranslated_rows = list(entry.get("untranslated_rows") or [])
+                    task.review_rows = list(entry.get("review_rows") or [])
+                    task.error_message = str(entry.get("error") or "")
+                    if entry.get("subtitle_config"):
+                        task.subtitle_config = SubtitleConfig(**entry["subtitle_config"])
+                    if entry.get("synthesis_config"):
+                        task.synthesis_config = SynthesisConfig(**entry["synthesis_config"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self.add_task_to_table(path, task.task_type)
+                if task.status == BatchTaskStatus.WAITING:
+                    if task.synthesis_only:
+                        self.update_task_progress(path, 66, str(task.status))
+                    self._paused_tasks[path] = task
+                    continue
+                self.batch_thread.current_tasks[path] = task
+                if task.status == BatchTaskStatus.NEEDS_REVIEW:
+                    self.on_task_needs_review(path, len(task.untranslated_rows))
+                elif task.status == BatchTaskStatus.FAILED:
+                    self.on_task_error(path, task.error_message)
+                elif task.status == BatchTaskStatus.COMPLETED:
+                    self.on_task_completed(path)
+        finally:
+            self._restoring_queue = False
+
     def closeEvent(self, event):
+        self._save_queue()
         self.batch_thread.stop_all()
         super().closeEvent(event)
 
+    def _show_task_error(self, file_path):
+        task = self.batch_thread.current_tasks.get(file_path)
+        row = self._find_row(file_path)
+        error = task.error_message if task else self.task_table.item(row, 3).toolTip()
+        prompt = QMessageBox(self)
+        prompt.setWindowTitle(self.tr("批量任务失败"))
+        prompt.setText(Path(file_path).name)
+        prompt.setDetailedText(error)
+        copy = prompt.addButton(self.tr("复制报错"), QMessageBox.ActionRole)
+        prompt.addButton(QMessageBox.Close)
+        prompt.exec_()
+        if prompt.clickedButton() is copy:
+            QApplication.clipboard().setText(error)
+
     def on_table_double_clicked(self, index):
-        """处理表格双击事件"""
         row = index.row()
         file_path = self.task_table.item(row, 0).toolTip()
-        self.open_output_folder(file_path)
+        status = self.task_table.item(row, 3).text()
+        if status.startswith(str(BatchTaskStatus.NEEDS_REVIEW)):
+            self._open_task_in_review(file_path)
+        elif status == str(BatchTaskStatus.FAILED):
+            self._show_task_error(file_path)
+        else:
+            self.open_output_folder(file_path)

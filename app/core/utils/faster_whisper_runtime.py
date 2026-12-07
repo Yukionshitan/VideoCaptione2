@@ -9,16 +9,12 @@ from functools import lru_cache
 from pathlib import Path
 
 
-BATCH_SIZES = (1, 2, 4, 8, 16, 32)
 PRESETS = {
-    "兼容": {"model": "large-v1", "batched": True, "batch_size": 4},
-    "快速候选": {"model": "large-v3-turbo", "batched": True, "batch_size": 4},
-    "均衡候选": {"model": "large-v3", "batched": True, "batch_size": 16},
-    "精度候选": {"model": "large-v3", "batched": False, "batch_size": 4},
+    "兼容": {"model": "large-v1"},
+    "快速候选": {"model": "large-v3-turbo"},
+    "精度候选": {"model": "large-v3"},
     "轻声对白": {
         "model": "large-v3-turbo",
-        "batched": False,
-        "batch_size": 4,
         "vad_threshold": 0.25,
         "ff_mdx_kim2": False,
         "ff_speechnorm": True,

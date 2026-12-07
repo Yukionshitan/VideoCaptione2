@@ -7,7 +7,7 @@ import weakref
 from PyQt5 import sip
 from PyQt5.QtCore import QRectF, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontDatabase, QPainter
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel,
     ExpandGroupSettingCard,
@@ -648,6 +648,39 @@ class PageHeader(QWidget):
         self.description_label.setStyleSheet(
             f"color: {rgba_css(DesignTokens.text_muted())}; font-size: 12px;"
         )
+
+
+class TaskErrorBar(QWidget):
+    """Keep the summary and full copyable error with the failed task."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.message = CaptionLabel("", self)
+        self.message.setTextFormat(Qt.PlainText)
+        self.message.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.message.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.copy_button = PushButton(self.tr("复制报错"), self)
+        self.copy_button.clicked.connect(self._copy_error)
+        layout.addWidget(self.message, 1)
+        layout.addWidget(self.copy_button)
+        self._error = ""
+        self.hide()
+
+    def show_error(self, error):
+        self._error = str(error).strip()
+        summary = self._error.partition("\n")[0]
+        self.message.setText(summary[:157] + "…" if len(summary) > 160 else summary)
+        self.message.setToolTip(self._error)
+        self.setVisible(bool(self._error))
+
+    def clear(self):
+        self.show_error("")
+
+    def _copy_error(self):
+        if self._error:
+            QApplication.clipboard().setText(self._error)
 
 
 class TaskProgressWidget(QWidget):

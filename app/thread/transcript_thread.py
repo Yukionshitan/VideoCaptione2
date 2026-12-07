@@ -7,6 +7,8 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from app.core.bk_asr import transcribe
 from app.core.bk_asr.asr_evidence import project_evidence_path
+from app.core.bk_asr.gpu_runtime import app_temp_dir
+from app.core.bk_asr.vocal_separator import prepare_dialogue_track
 from app.core.bk_asr.segmentation_router import (
     extract_protected_segment_ids,
     is_dp_segmented_track,
@@ -138,30 +140,32 @@ class TranscriptThread(CancellableThread):
             self.progress.emit(0, self.tr("提取音频中"))
             logger.info(f"开始转换音频")
 
-            # 转换音频文件
-            temp_dir = tempfile.gettempdir()
-            temp_file = tempfile.NamedTemporaryFile(
-                suffix=".wav", dir=temp_dir, delete=False
-            )
-            temp_file.close()
+            use_separation = (config.transcribe_model == TranscribeModelEnum.FASTER_WHISPER
+                              and config.faster_whisper_ff_mdx_kim2)
             with measure_stage(logger, "audio_extraction"):
-                preserve_audio = (config.transcribe_model == TranscribeModelEnum.FASTER_WHISPER
-                                  and config.faster_whisper_ff_mdx_kim2
-                                  and config.faster_whisper_preserve_source_audio)
-                is_success = video2audio(str(video_path), output=temp_file.name,
-                                         preserve_source_audio=preserve_audio)
-                if not is_success:
-                    raise RuntimeError(self.tr("音频转换失败"))
+                dialogue = (
+                    prepare_dialogue_track(str(output_path), str(video_path),
+                                           progress=lambda message: self.progress_callback(0, message))
+                    if use_separation and config.faster_whisper_preserve_source_audio else None
+                )
+                if dialogue is None:
+                    temp_file = tempfile.NamedTemporaryFile(suffix=".wav", dir=app_temp_dir(), delete=False)
+                    temp_file.close()
+                    if not video2audio(str(video_path), output=temp_file.name, preserve_source_audio=(
+                        use_separation and config.faster_whisper_preserve_source_audio
+                    )):
+                        raise RuntimeError(self.tr("音频转换失败"))
             self.progress.emit(0, self.tr("准备识别引擎"))
             logger.info("开始语音转录")
 
             # 进行转录，并回调进度。 （传入 transcribe_config）
             with measure_stage(logger, "transcription"):
                 asr_data = transcribe(
-                    temp_file.name,
+                    str(dialogue) if dialogue else temp_file.name,
                     self.task.transcribe_config,
                     callback=self.progress_callback,
                     source_name=video_path.name,
+                    **({"prepared_dialogue": True} if dialogue else {}),
                 )
 
             # 如果是BIJIAN或JIANYING模型，增加使用次数

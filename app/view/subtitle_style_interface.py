@@ -4,10 +4,10 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFontDatabase
-from PyQt5.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CardWidget
+from PyQt5.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
+from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
     ImageLabel,
@@ -29,7 +29,11 @@ from app.components.MySettingCard import (
     DoubleSpinBoxSettingCard,
     SpinBoxSettingCard,
 )
-from app.config import SUBTITLE_STYLE_PATH, ASSETS_PATH
+from app.config import ASSETS_PATH
+from app.core.utils.atomic_io import atomic_write_text
+from app.core.utils.get_subtitle_style import (
+    USER_SUBTITLE_STYLE_PATH, get_subtitle_style_path, list_subtitle_styles, valid_style_name,
+)
 from app.core.utils.subtitle_preview import generate_preview
 
 PERVIEW_TEXTS = {
@@ -126,6 +130,8 @@ class SubtitleStyleInterface(QWidget):
 
         # 添加一个标志位来控制是否触发onSettingChanged
         self._loading_style = False
+        self._style_dirty = False
+        self._loaded_style = ""
 
         # 设置初始值,加载样式
         self._initializing = True
@@ -192,8 +198,22 @@ class SubtitleStyleInterface(QWidget):
             self.tr("在文件管理器中打开样式文件夹"),
         )
 
+        self.saveStyleButton = PushSettingCard(
+            self.tr("保存"), FIF.SAVE, self.tr("保存样式"), self.tr("保存当前预览中的字体和颜色"),
+        )
+        self.restoreStyleButton = PushSettingCard(
+            self.tr("恢复默认"), FIF.HISTORY, self.tr("恢复默认样式"), self.tr("重新加载内置默认样式"),
+        )
+        self.deleteStyleButton = PushSettingCard(
+            self.tr("删除"), FIF.DELETE, self.tr("删除已保存样式"), self.tr("删除当前自定义样式"),
+        )
+        self.styleStatus = CaptionLabel("", self.previewBottomWidget)
         self.previewBottomLayout.addWidget(self.styleNameComboBox)
+        self.previewBottomLayout.addWidget(self.styleStatus)
+        self.previewBottomLayout.addWidget(self.saveStyleButton)
         self.previewBottomLayout.addWidget(self.newStyleButton)
+        self.previewBottomLayout.addWidget(self.restoreStyleButton)
+        self.previewBottomLayout.addWidget(self.deleteStyleButton)
         self.previewBottomLayout.addWidget(self.openStyleFolderButton)
 
         self.previewLayout.addWidget(self.previewTopWidget)
@@ -412,12 +432,7 @@ class SubtitleStyleInterface(QWidget):
         self.subFontCard.comboBox.setMaxVisibleItems(12)
 
         # 获取样式目录下的所有txt文件名
-        style_files = [f.stem for f in SUBTITLE_STYLE_PATH.glob("*.txt")]
-        if "default" in style_files:
-            style_files.insert(0, style_files.pop(style_files.index("default")))
-        else:
-            style_files.insert(0, "default")
-            self.saveStyle("default")
+        style_files = list_subtitle_styles()
         self.styleNameComboBox.comboBox.addItems(style_files)
 
         # 加载默认样式
@@ -432,7 +447,7 @@ class SubtitleStyleInterface(QWidget):
     def connectSignals(self):
         """连接所有设置变更的信号到预览更新函数"""
         # 字幕排布
-        self.layoutCard.currentTextChanged.connect(self.onSettingChanged)
+        self.layoutCard.currentTextChanged.connect(self.updatePreview)
         self.layoutCard.currentTextChanged.connect(
             lambda: cfg.set(cfg.subtitle_layout, self.layoutCard.comboBox.currentText())
         )
@@ -456,13 +471,16 @@ class SubtitleStyleInterface(QWidget):
         self.subOutlineSizeCard.spinBox.valueChanged.connect(self.onSettingChanged)
 
         # 预览设置
-        self.previewTextCard.currentTextChanged.connect(self.onSettingChanged)
+        self.previewTextCard.currentTextChanged.connect(self.updatePreview)
         self.orientationCard.currentTextChanged.connect(self.onOrientationChanged)
         self.previewImageCard.clicked.connect(self.selectPreviewImage)
 
         # 连接样式切换信号
-        self.styleNameComboBox.currentTextChanged.connect(self.loadStyle)
+        self.styleNameComboBox.currentTextChanged.connect(self._select_style)
         self.newStyleButton.clicked.connect(self.createNewStyle)
+        self.saveStyleButton.clicked.connect(self._save_selected_style)
+        self.restoreStyleButton.clicked.connect(self._restore_default_style)
+        self.deleteStyleButton.clicked.connect(self._delete_selected_style)
         self.openStyleFolderButton.clicked.connect(self.on_open_style_folder_clicked)
 
         # 连接字幕排布信号
@@ -473,12 +491,13 @@ class SubtitleStyleInterface(QWidget):
 
     def on_open_style_folder_clicked(self):
         """打开样式文件夹"""
+        USER_SUBTITLE_STYLE_PATH.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
-            os.startfile(SUBTITLE_STYLE_PATH)
+            os.startfile(USER_SUBTITLE_STYLE_PATH)
         elif sys.platform == "darwin":  # macOS
-            subprocess.run(["open", SUBTITLE_STYLE_PATH])
+            subprocess.run(["open", USER_SUBTITLE_STYLE_PATH])
         else:  # Linux
-            subprocess.run(["xdg-open", SUBTITLE_STYLE_PATH])
+            subprocess.run(["xdg-open", USER_SUBTITLE_STYLE_PATH])
 
     def on_subtitle_layout_changed(self, layout: str):
         cfg.subtitle_layout.value = layout
@@ -500,12 +519,8 @@ class SubtitleStyleInterface(QWidget):
             return
 
         self.updatePreview()
-        # 获取当前选择的样式名称
-        current_style = self.styleNameComboBox.comboBox.currentText()
-        if current_style:
-            self.saveStyle(current_style)  # 自动保存为当前选择的样式
-        else:
-            self.saveStyle("default")  # 如果没有选择样式,保存为默认样式
+        self._style_dirty = True
+        self._update_style_actions()
 
     def selectPreviewImage(self):
         """选择预览背景图片"""
@@ -661,9 +676,8 @@ class SubtitleStyleInterface(QWidget):
 
     def loadStyle(self, style_name):
         """加载指定样式"""
-        style_path = SUBTITLE_STYLE_PATH / f"{style_name}.txt"
-
-        if not style_path.exists():
+        style_path = get_subtitle_style_path(style_name)
+        if style_path is None:
             return
 
         # 设置标志位，防止触发onSettingChanged
@@ -733,6 +747,9 @@ class SubtitleStyleInterface(QWidget):
                 self.subOutlineSizeCard.spinBox.setValue(float(parts[16]))
 
         cfg.set(cfg.subtitle_style_name, style_name)
+        self._loaded_style = style_name
+        self._style_dirty = False
+        self._update_style_actions()
 
         # 重置标志位
         self._loading_style = False
@@ -752,59 +769,89 @@ class SubtitleStyleInterface(QWidget):
                 parent=self,
             )
 
+    def _update_style_actions(self):
+        self.saveStyleButton.setEnabled(self._style_dirty)
+        self.deleteStyleButton.setEnabled((USER_SUBTITLE_STYLE_PATH / f"{self._loaded_style}.txt").is_file()
+                                          and self._loaded_style.casefold() != "default")
+        self.styleStatus.setText(self.tr("预览修改尚未保存") if self._style_dirty else "")
+
+    def _confirm_discard_style(self):
+        return not self._style_dirty or QMessageBox.question(
+            self, self.tr("放弃样式修改"), self.tr("当前预览修改尚未保存，继续切换？"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+
+    def _select_style(self, name):
+        if name == self._loaded_style:
+            return
+        if self._confirm_discard_style():
+            self.loadStyle(name)
+        else:
+            with QSignalBlocker(self.styleNameComboBox.comboBox):
+                self.styleNameComboBox.comboBox.setCurrentText(self._loaded_style)
+
+    def _restore_default_style(self):
+        if self._confirm_discard_style():
+            with QSignalBlocker(self.styleNameComboBox.comboBox):
+                self.styleNameComboBox.comboBox.setCurrentText("default")
+            self.loadStyle("default")
+
+    def _save_selected_style(self):
+        name = self._loaded_style
+        if not name or name.casefold() == "default":
+            self.createNewStyle()
+        elif self.saveStyle(name):
+            self._style_dirty = False
+            self._update_style_actions()
+
+    def _delete_selected_style(self):
+        name = self._loaded_style
+        path = USER_SUBTITLE_STYLE_PATH / f"{name}.txt"
+        if not valid_style_name(name) or name.casefold() == "default" or not path.is_file():
+            return
+        answer = QMessageBox.question(
+            self, self.tr("删除样式"), self.tr("删除自定义样式「{0}」？").format(name),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            path.unlink()
+        except OSError as error:
+            InfoBar.error(self.tr("删除失败"), str(error), duration=4000, parent=self)
+            return
+        combo = self.styleNameComboBox.comboBox
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItems(list_subtitle_styles())
+            combo.setCurrentText("default")
+        self.loadStyle("default")
+
     def createNewStyle(self):
-        """创建新样式"""
         dialog = StyleNameDialog(self)
-        if dialog.exec():
-            style_name = dialog.nameLineEdit.text().strip()
-            if not style_name:
-                return
-
-            # 检查是否已存在同名样式
-            if (SUBTITLE_STYLE_PATH / f"{style_name}.txt").exists():
-                InfoBar.warning(
-                    title=self.tr("警告"),
-                    content=self.tr("样式 ") + style_name + self.tr(" 已存在"),
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP,
-                    duration=2000,
-                    parent=self,
-                )
-                return
-
-            # 保存新样式
-            self.saveStyle(style_name)
-
-            # 更新样式列表并选中新样式
-            self.styleNameComboBox.addItem(style_name)
-            self.styleNameComboBox.comboBox.setCurrentText(style_name)
-
-            # 显示创建成功提示
-            InfoBar.success(
-                title=self.tr("成功"),
-                content=self.tr("已创建新样式 ") + style_name,
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP,
-                duration=2000,
-                parent=self,
-            )
+        if not dialog.exec():
+            return
+        name = dialog.nameLineEdit.text().strip()
+        if not valid_style_name(name) or name.casefold() in {item.casefold() for item in list_subtitle_styles()}:
+            InfoBar.warning(self.tr("无法创建样式"), self.tr("请输入有效且未被使用的样式名称"),
+                            duration=3000, parent=self)
+            return
+        if self.saveStyle(name):
+            combo = self.styleNameComboBox.comboBox
+            with QSignalBlocker(combo):
+                combo.addItem(name)
+                combo.setCurrentText(name)
+            self.loadStyle(name)
 
     def saveStyle(self, style_name):
-        """保存样式
-        Args:
-            style_name (str): 样式名称
-        """
-        # 确保样式目录存在
-        SUBTITLE_STYLE_PATH.mkdir(parents=True, exist_ok=True)
-
-        # 生成样式内容并保存
-        style_content = self.generateAssStyles()
-        style_path = SUBTITLE_STYLE_PATH / f"{style_name}.txt"
-
-        with open(style_path, "w", encoding="utf-8") as f:
-            f.write(style_content)
+        if not valid_style_name(style_name) or style_name.casefold() == "default":
+            return False
+        try:
+            atomic_write_text(USER_SUBTITLE_STYLE_PATH / f"{style_name}.txt", self.generateAssStyles())
+        except OSError as error:
+            InfoBar.error(self.tr("保存样式失败"), str(error), duration=4000, parent=self)
+            return False
+        return True
 
 
 class StyleNameDialog(MessageBoxBase):
@@ -831,4 +878,4 @@ class StyleNameDialog(MessageBoxBase):
         self.nameLineEdit.textChanged.connect(self._validateInput)
 
     def _validateInput(self, text):
-        self.yesButton.setEnabled(bool(text.strip()))
+        self.yesButton.setEnabled(valid_style_name(text.strip()))

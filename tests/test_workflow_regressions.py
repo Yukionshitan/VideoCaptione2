@@ -73,7 +73,7 @@ class WorkflowRegressions(unittest.TestCase):
             return SubtitleThread(task)
 
     def test_translation_recounts_rows_after_optimization_changes_row_count(self):
-        task = self.subtitle_task(need_optimize=True, need_translate=True, translator_service=TranslatorServiceEnum.BING,
+        task = self.subtitle_task(need_optimize=True, need_translate=True, translator_service=TranslatorServiceEnum.GOOGLE,
                                   deeplx_endpoint="")
         worker = self.worker(task)
         progress, errors = [], []

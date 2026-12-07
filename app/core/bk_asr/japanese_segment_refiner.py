@@ -20,7 +20,7 @@ from typing import Any
 from .asr_data import ASRDataSeg
 from .hallucination_phrases import normalize
 
-REFINER_VERSION = "ja-refiner-v3"
+REFINER_VERSION = "ja-refiner-v4"
 
 _TERMINAL_PUNCT = re.compile(r"(?:[。！？?!…]|\.{2,})$")
 _COMMA_PUNCT = re.compile(r"[、，,]$")
@@ -49,7 +49,7 @@ _BOUND_FRAGMENT_START = re.compile(
 # Tokens that must NOT become the first word of the right half when splitting.
 _FORBIDDEN_RIGHT_START = re.compile(
     r"^(?:"
-    r"[、。，．,.！？!?…・っーゃゅょァィゥェォッャュョ]"
+    r"[、。，．,.！？!?…・っーゃゅょんァィゥェォッャュョン]"
     r"|(?:を|が|に|へ|の)(?=$|[ぁ-ゖァ-ヺ一-龥\s、。！？?!])"
     r"|は(?!い|は|あ)(?=$|[ぁ-ゖァ-ヺ一-龥\s、。])"
     r"|で(?!も|は)(?=$|[ぁ-ゖァ-ヺ一-龥\s、。])"
@@ -65,6 +65,17 @@ _PREDICATE_END = re.compile(r"(?:ます|ません|ました|です|でした|く
 _CONJUNCTIVE_END = re.compile(r"(?:の|が|けど|けれど|から|ので|のに|し|て|で|を|に)$")
 _KATAKANA_ONLY = re.compile(r"^[ァ-ヺー]+$")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9]+$")
+_FOREIGN_SCRIPT_RE = re.compile(r"[\uac00-\ud7af\u0590-\u05ff\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f]")
+_STANDALONE_UTTERANCE = re.compile(
+    r"^(?:あ+|ああ|あっ|い+|う+|うーん|うん|ううん|え+|えっ|お+|おい|おっ|ん+|んっ|"
+    r"は+|はい|はーい|はっ|ふ+|ふーん|へえ|ほら|まあ|いや|そう|ねえ|ちょっと|待って|"
+    r"行くな|やめて|だめ|すごい|最高|乾杯|了解|いいよ|いい|違う|本当|マジ|なるほど|"
+    r"ありがとう|ごめん|すみません)[。！？?!…]*$"
+)
+_COMPLETE_CLAUSE_END = re.compile(
+    r"(?:です|ます|ません|ました|でした|ください|くださいませ|わ|よ|ね|な|ぞ|ぜ|じゃん|かな|"
+    r"から|けど|けれど|のに|ので|だよ|だね|だわ|てる|てた|た|だ|ない|たい|ろう|よう)$"
+)
 
 
 @dataclass(frozen=True)
@@ -169,11 +180,28 @@ def _is_orphaned_fragment(prev: ASRDataSeg, cur: ASRDataSeg) -> bool:
         return False
     if _TERMINAL_PUNCT.search(prev_text):
         return False
+    prev_norm = normalize(prev_text)
     cur_norm = normalize(cur_text)
-    cur_dur = cur.end_time - cur.start_time
-    if len(cur_norm) <= 4 and (cur_dur < 500 or _SHORT_TAIL_FRAGMENT.match(cur_text)):
+    if not prev_norm or not cur_norm:
+        return False
+    # Never glue foreign-script glitches or repeated identical/single-kana moans together.
+    if _FOREIGN_SCRIPT_RE.search(cur_text) or _FOREIGN_SCRIPT_RE.search(prev_text):
+        return False
+    if cur_norm == prev_norm:
+        return False
+    if len(set(cur_norm)) == 1 and set(prev_norm) == set(cur_norm):
+        return False
+    if _SHORT_TAIL_FRAGMENT.match(cur_text) and not cur_text.endswith(("?", "？")):
         return True
     if _BOUND_FRAGMENT_START.match(cur_text):
+        return True
+    # Protect standalone backchannels, reactions, questions, and utterances after a complete clause.
+    if _STANDALONE_UTTERANCE.match(cur_text) or cur_text.endswith(("?", "？", "!", "！")):
+        return False
+    if _COMMA_PUNCT.search(prev_text) or _COMPLETE_CLAUSE_END.search(prev_norm):
+        return False
+    cur_dur = cur.end_time - cur.start_time
+    if len(cur_norm) <= 3 and cur_dur < 500:
         return True
     return False
 

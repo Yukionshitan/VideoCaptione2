@@ -188,7 +188,6 @@ class RetranslateRowsThread(CancellableThread):
             else:
                 translator_map = {
                     TranslatorServiceEnum.DEEPLX: TranslatorType.DEEPLX,
-                    TranslatorServiceEnum.BING: TranslatorType.BING,
                     TranslatorServiceEnum.GOOGLE: TranslatorType.GOOGLE,
                 }
                 if service not in translator_map:

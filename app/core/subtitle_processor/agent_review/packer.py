@@ -34,6 +34,7 @@ from app.core.subtitle_processor.review_assistant import (
     effective_char_count,
 )
 from app.core.subtitle_processor.translation_state import atomic_write_json
+from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 
@@ -153,7 +154,7 @@ def select_agent_review_items(
                 )
     else:
         for it in all_items:
-            if it.is_dismissed or it.priority not in (PRIORITY_HIGH, PRIORITY_MEDIUM):
+            if it.source == "verification_region" or it.is_dismissed or it.priority not in (PRIORITY_HIGH, PRIORITY_MEDIUM):
                 continue
             if 0 <= it.row_index < len(keys):
                 seg = model_data[keys[it.row_index]]
@@ -331,8 +332,9 @@ def _build_prompt_markdown(
     audio_clip_count: int,
 ) -> str:
     audio_rule = (
-        f"本包包含 **{audio_clip_count} 段原声音频切片**（位于 `clips/`，每段含前后约 1 秒语境）。"
-        "如果你具备音频多模态能力（如 Antigravity），**请务必逐条试听 `audio_clip` 对应的原声**，以原声实际说话内容和前后剧情为准做出裁决。"
+        f"本包包含 **{audio_clip_count} 段音频切片**（位于 `clips/`，每段含前后约 1 秒语境）。"
+        "`manifest.json` 的 `audio_track` 记录音轨来源。如果你具备音频多模态能力（如 Antigravity），"
+        "**请逐条试听 `audio_clip` 对应的音频**，结合听到的对白和前后剧情做出裁决。"
         if audio_clip_count > 0
         else "本包未附带音频切片，请严格依据 `manifest.json` 中的前后中文语境、多路 ASR 候选、时长与幻觉特征做出保守裁决；无法确定的条目请标为 `needs_human` 或低把握。"
     )
@@ -352,15 +354,15 @@ def _build_prompt_markdown(
 3. `delete`：确认该行属于片尾套话、静音/BGM 幻觉、无意义复读或完全无人声，直接删除此行。
 4. `mark_ignored`：纯拟声词/叹词/背景杂声，应标为免译（成品字幕中自动隐去）。
 5. `insert_gap`：仅适用于 `source == "gap"` 的漏句候选；确认该空档有真实重要对白，必须提供 `new_original`（强烈建议同时提供 `new_translation`）。若空档实为幻觉或噪音，对 gap 项返回 `keep`（忽略该漏句）即可。
-6. `needs_human`：即使结合原声和上下文仍无法把握，留给用户手动确认。
+6. `needs_human`：即使结合音频和上下文仍无法把握，留给用户手动确认。
 
 ## 3. 置信度分级规则（重要！）
 VideoCaptioner 将根据你标注的 `confidence` 决定是否自动落表：
-- **`high`（高把握）**：**系统会自动写入正式字幕表**（用户支持一键撤销）。只有在证据充分（例如听清原声、明显幻觉/套话、或前后语境+多模型候选高度吻合）时才标 `high`。
+- **`high`（高把握）**：**系统会自动写入正式字幕表**（用户支持一键撤销）。只有在证据充分（例如听清切片中的对白、明显幻觉/套话、或前后语境+多模型候选高度吻合）时才标 `high`。
 - **`medium` / `low`（中/低把握）**：**绝不自动改写正式字幕**，系统会把你的建议展示在右侧核查栏，由用户一键采纳或忽略。拿不准时宁可标 `medium` / `low` 或 `needs_human`，**严禁脑补或编造不存在的台词**。
 
 ## 4. 输出文件要求
-仅当你确实听过本批次原声时，才把 `audio_listened` 设为 true。请将最终结果写成合法 UTF-8 JSON 保存到：
+仅当你确实听过本批次音频时，才把 `audio_listened` 设为 true。请将最终结果写成合法 UTF-8 JSON 保存到：
 `{decisions_path.name}`（完整路径：`{decisions_path}`）
 
 JSON 格式必须严格遵循：
@@ -473,7 +475,7 @@ def _slice_agent_item(item, idx, target_dir, media_path, boost_audio, extract_cl
         duration = metrics.get("clip_duration_ms")
         clip_start = max(0, audio_start - AGENT_AUDIO_PADDING_MS)
         if duration is not None and clip_start + duration + 1 < audio_end:
-            raise ValueError("原声切片在核查时段结束前已到达媒体末尾。")
+            raise ValueError("音频切片在核查时段结束前已到达媒体末尾。")
         item.audio_clip = f"clips/{clip_name}"
         item.audio_metrics = metrics
         return True
@@ -521,11 +523,11 @@ def _recent_cli_clips(directory: Path, signature: list) -> dict:
 def prepare_cli_audio(pack: AgentReviewPackInfo, items: Sequence[AgentPackItem], media_path: str, boost_audio: bool) -> None:
     """Prepare only the next chunk and publish its clips in the master manifest."""
     directory = Path(pack.pack_dir)
-    media = Path(media_path).resolve()
-    file_stat = media.stat()
-    signature = [1, os.path.normcase(str(media)), file_stat.st_size, file_stat.st_mtime_ns,
-                 file_stat.st_ino, AGENT_AUDIO_PADDING_MS, boost_audio]
     manifest = json.loads(pack.manifest_path.read_text(encoding="utf-8"))
+    source = resolve_project_audio(manifest.get("subtitle_path"), media_path)
+    if source is None:
+        raise FileNotFoundError(media_path)
+    signature = [2, *source.signature(), AGENT_AUDIO_PADDING_MS, boost_audio]
     if manifest.get("audio_cache_signature", signature) != signature:
         raise RuntimeError("核查期间关联媒体已变化，请重新启动 Agent 裁判。")
     cached = _recent_cli_clips(directory, signature)
@@ -533,11 +535,12 @@ def prepare_cli_audio(pack: AgentReviewPackInfo, items: Sequence[AgentPackItem],
     for item in items:
         check_cancelled()
         if not item.audio_clip:
-            _slice_agent_item(item, item_indices[item.item_id], directory, media, boost_audio,
+            _slice_agent_item(item, item_indices[item.item_id], directory, source.path, boost_audio,
                               _extract_row_clip, cached.get(item.audio_span))
     pack.audio_clip_count = sum(bool(item.audio_clip) for item in pack.items)
     manifest["audio_clips_included"] = pack.audio_clip_count
     manifest["audio_cache_signature"] = signature
+    manifest["audio_track"] = source.audio_track
     manifest["items"] = [item.to_manifest_dict() for item in pack.items]
     atomic_write_json(pack.manifest_path, manifest, keep_backup=False)
     pack.prompt_path.write_text(
@@ -597,6 +600,7 @@ def build_chunk_subpack(
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "subtitle_path": str(master_manifest.get("subtitle_path") or ""),
         "media_path": str(master_manifest.get("media_path") or ""),
+        "audio_track": master_manifest.get("audio_track"),
         "project_generation": int(master_manifest.get("project_generation") or 0),
         "target_language": target_language,
         "custom_prompt": str(master_manifest.get("custom_prompt") or "")[:2000],
@@ -681,7 +685,7 @@ def export_agent_review_pack(
     clips_dir.mkdir(parents=True)
     decisions_path = target_dir / "decisions.json"
 
-    has_media = bool(slice_audio and media_path and Path(media_path).is_file())
+    source = resolve_project_audio(subtitle_path, media_path) if slice_audio else None
     clip_count = 0
     total = len(items)
     for idx, item in enumerate(items, 1):
@@ -689,7 +693,7 @@ def export_agent_review_pack(
         if progress:
             pct = 5 + int(55 * idx / max(1, total))
             progress(pct, f"正在打包第 {idx}/{total} 项核查素材…")
-        if has_media and _slice_agent_item(item, idx, target_dir, media_path, boost_audio, extract_clip_fn):
+        if source and _slice_agent_item(item, idx, target_dir, source.path, boost_audio, extract_clip_fn):
             clip_count += 1
 
     manifest_path = target_dir / "manifest.json"
@@ -701,6 +705,7 @@ def export_agent_review_pack(
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "subtitle_path": str(subtitle_path or ""),
         "media_path": str(media_path or ""),
+        "audio_track": source.audio_track if source else None,
         "project_generation": int(project_generation),
         "target_language": str(target_language or "简体中文"),
         "custom_prompt": str(custom_prompt or "")[:2000],
@@ -729,7 +734,7 @@ def export_agent_review_pack(
     check_cancelled()
     atomic_write_json(manifest_path, manifest_payload, keep_backup=False)
 
-    audio_hint = "并逐条试听 clips/*.wav 原声片段，" if clip_count > 0 else ""
+    audio_hint = "并逐条试听 clips/*.wav 音频片段，" if clip_count > 0 else ""
     clipboard_prompt = (
         f'请审核字幕核查包 "{target_dir}"：先阅读 PROMPT.md 和 manifest.json，'
         f'{audio_hint}按规则将最终裁决 JSON 写入 "{decisions_path}"。'

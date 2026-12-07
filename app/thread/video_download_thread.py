@@ -1,19 +1,24 @@
+import json
 import os
 import re
+import subprocess
+import sys
+from collections import deque
 from pathlib import Path
 
 import requests
 import yt_dlp
-from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtCore import pyqtSignal
 
-from app.config import APPDATA_PATH
-from app.core.entities import VideoInfo
+from app.config import APPDATA_PATH, ROOT_PATH
+from app.core.utils.cancellation import check_cancelled, start_process
+from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("video_download_thread")
 
 
-class VideoDownloadThread(QThread):
+class VideoDownloadThread(CancellableThread):
     """视频下载线程类"""
 
     finished = pyqtSignal(
@@ -29,37 +34,68 @@ class VideoDownloadThread(QThread):
         self.work_dir = work_dir
         self.downloaded_subtitle_path = None
 
+    @cancellable_run
     def run(self):
+        base = ROOT_PATH.parent
+        bundled = base / "runtime" / "python.exe"
+        interpreter = str(bundled) if bundled.is_file() else sys.executable
+        launcher = (
+            "import os,sys; sys.path.insert(0,os.getcwd()); "
+            "from app.thread.video_download_thread import download_worker; download_worker()"
+        )
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        process = start_process(
+            [interpreter, "-B", "-c", launcher], cwd=base, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        messages = deque(maxlen=20)
+        result = None
         try:
-            video_file_path, subtitle_file_path, thumbnail_file_path, info_dict = (
-                self.download()
-            )
-            self.downloaded_subtitle_path = str(subtitle_file_path) if subtitle_file_path else None
-            self.download_finished.emit(video_file_path or "", self.downloaded_subtitle_path or "")
-            self.finished.emit(video_file_path)
-        except Exception as e:
-            logger.exception("下载视频失败: %s", str(e))
-            self.error.emit(str(e))
+            with process.stdin:
+                json.dump({"url": self.url, "work_dir": str(self.work_dir)}, process.stdin)
+            with process.stdout:
+                for line in process.stdout:
+                    check_cancelled()
+                    if not line.startswith("VIDEOCAPTIONER_DOWNLOAD "):
+                        messages.append(line.strip())
+                        continue
+                    event, payload = json.loads(line.partition(" ")[2])
+                    if event == "progress":
+                        self.progress.emit(*payload)
+                    elif event == "finished":
+                        result = payload
+                    elif event == "error":
+                        messages.append(payload)
+            exit_code = process.wait()
+            check_cancelled()
+        except (OSError, ValueError):
+            check_cancelled()
+            raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        if exit_code != 0 or not result or not result[0]:
+            detail = messages[-1] if messages else "没有找到下载完成的视频文件"
+            raise RuntimeError(detail)
+        video, subtitle = result
+        self.downloaded_subtitle_path = subtitle or None
+        self.download_finished.emit(video, subtitle)
+        self.finished.emit(video)
 
     def progress_hook(self, d):
         """下载进度回调函数"""
-        if d["status"] == "downloading":
-            percent = d["_percent_str"]
-            speed = d["_speed_str"]
-
-            # 提取百分比和速度的纯文本
-            clean_percent = (
-                percent.replace("\x1b[0;94m", "")
-                .replace("\x1b[0m", "")
-                .strip()
-                .replace("%", "")
-            )
-            clean_speed = speed.replace("\x1b[0;32m", "").replace("\x1b[0m", "").strip()
-
-            self.progress.emit(
-                int(float(clean_percent)),
-                f"下载进度: {clean_percent}%  速度: {clean_speed}",
-            )
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            done = d.get("downloaded_bytes") or 0
+            percent = min(99, round(100 * done / total)) if total else 0
+            speed = d.get("speed")
+            status = f"正在下载 · {speed / 1024:.0f} KiB/s" if speed else "正在下载"
+            self.progress.emit(percent, status)
+        elif d.get("status") == "finished":
+            self.progress.emit(99, "正在整理下载文件")
 
     def sanitize_filename(self, name: str, replacement: str = "_") -> str:
         """清理文件名中不允许的字符"""
@@ -133,6 +169,8 @@ class VideoDownloadThread(QThread):
             "quiet": True,  # 禁用日志输出
             "no_warnings": True,  # 禁用警告信息
             "noprogress": True,
+            "socket_timeout": 15,
+            "ffmpeg_location": str(ROOT_PATH.parent / "resource" / "bin"),
             "writeautomaticsub": need_subtitle,  # 下载自动生成的字幕
             "writethumbnail": need_thumbnail,  # 下载缩略图
             "thumbnail_format": "jpg",  # 指定缩略图的格式
@@ -199,7 +237,8 @@ class VideoDownloadThread(QThread):
                     )
                     os.remove(file_path)
                     if subtitle_download_link:
-                        response = requests.get(subtitle_download_link)
+                        response = requests.get(subtitle_download_link, timeout=(10, 20))
+                        response.raise_for_status()
                         file_path = (
                             video_work_dir
                             / "subtitle"
@@ -222,3 +261,18 @@ class VideoDownloadThread(QThread):
             logger.info(f"视频下载完成: {video_file_path}")
             logger.info(f"字幕文件路径: {subtitle_file_path}")
             return video_file_path, subtitle_file_path, thumbnail_file_path, info_dict
+
+
+def download_worker():
+    def send(event, payload):
+        print("VIDEOCAPTIONER_DOWNLOAD " + json.dumps([event, payload], ensure_ascii=False), flush=True)
+
+    request = json.load(sys.stdin)
+    downloader = VideoDownloadThread(request["url"], request["work_dir"])
+    downloader.progress.connect(lambda value, status: send("progress", [value, status]))
+    try:
+        video, subtitle, _, _ = downloader.download()
+        send("finished", [str(video or ""), str(subtitle or "")])
+    except Exception as error:
+        send("error", str(error))
+        sys.exit(1)

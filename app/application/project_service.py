@@ -21,14 +21,18 @@ from typing import Any, List, Optional, Set
 
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData
-from app.core.bk_asr.asr_evidence import load_project_evidence
+from app.core.bk_asr.asr_evidence import ASREvidenceTrack, load_project_evidence, project_evidence_path
+from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
+from app.core.bk_asr.hallucination_audit import unresolved_verification_regions
 from app.core.bk_asr.asr_verifier import (
     ASRVerifier,
+    DETECTOR_POLICY_VERSION,
     deduplicate_against_gap_review,
     load_project_shadow_verifier,
     save_project_shadow_verifier,
 )
 from app.core.bk_asr.gap_review import (
+    exported_gap_store_path,
     gap_store_path,
     load_gap_store,
     save_gap_store,
@@ -38,6 +42,7 @@ from app.core.bk_asr.row_retranscriber import (
     MultiPassRowResult,
     RowRetranscribeResult,
     relisten_span_key,
+    with_verification_spans,
 )
 from app.core.subtitle_media import find_media, remember_media
 from app.core.subtitle_processor.segment_identity import new_segment_id
@@ -55,7 +60,7 @@ from app.core.subtitle_processor.translation_state import (
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import clean_subtitle_stem
-from app.core.utils.atomic_io import atomic_write_bytes
+from app.core.utils.atomic_io import restore_file, snapshot_file
 from app.core.utils.get_subtitle_style import get_subtitle_style
 from app.core.utils.logger import setup_logger
 from app.core.utils.video_utils import is_audio_only_media
@@ -108,41 +113,21 @@ def _protect_raw_subtitle(path, data: ASRData, layout: str) -> None:
         raise ValueError("原始转录字幕只能保存原文。请将译文保存到正式字幕文件。")
 
 
-def _subtitle_inputs(file_path: str) -> tuple:
-    def file_stamp(path: Path):
-        try:
-            info = path.stat()
-        except FileNotFoundError:
-            return None
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-    source = Path(file_path)
-    return source.resolve(), file_stamp(source), file_stamp(gap_store_path(file_path))
-
-
-def _snapshot_file(path: Path):
+def _file_stamp(path: Path):
     try:
-        with path.open("rb") as source:
-            stamp = os.fstat(source.fileno())
-            return source.read(), (stamp.st_atime_ns, stamp.st_mtime_ns)
+        info = path.stat()
     except FileNotFoundError:
         return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _restore_file(path: Path, snapshot) -> None:
-    if snapshot is None:
-        path.unlink(missing_ok=True)
-        return
-    content, times = snapshot
-    try:
-        unchanged = path.read_bytes() == content
-    except FileNotFoundError:
-        unchanged = False
-    if not unchanged:
-        atomic_write_bytes(path, content)
-    # Ignored rows are bound to both the subtitle digest and its original mtime.
-    if path.stat().st_mtime_ns != times[1]:
-        os.utime(path, ns=times)
+def _subtitle_inputs(file_path: str) -> tuple:
+    source = Path(file_path)
+    gap_stamp = _file_stamp(gap_store_path(file_path))
+    cached_stamp = _file_stamp(exported_gap_store_path(file_path))
+    if cached_stamp is not None:
+        gap_stamp = (gap_stamp, cached_stamp)
+    return source.resolve(), _file_stamp(source), gap_stamp
 
 
 def _draft_source_key(source_path: Path) -> str:
@@ -162,6 +147,8 @@ class ProjectService:
         self.workspace = workspace
         self._loaded_subtitle_inputs: tuple | None = None
         self._reviewed_output_inputs: tuple | None = None
+        self._relisten_evidence_stamp = None
+        self._verification_regions = None
 
     def _current_draft_path(self) -> Optional[Path]:
         snapshot = self.workspace.state_snapshot
@@ -259,10 +246,33 @@ class ProjectService:
         state_path, _project_id, _label, _media_fp = project_state_path(sub_path, resolved_media)
         return state_path.parent / "relisten_cache" / f"{state_path.stem}.json"
 
+    def verification_regions(self, media_path=None):
+        if not self.workspace.subtitle_path:
+            return None
+        media = media_path or self.resolve_media_path(persist_to_workspace=False)
+        path, *_ = project_evidence_path(self.workspace.subtitle_path, media)
+        try:
+            stamp = (path, _file_stamp(path), _file_stamp(Path(str(path) + ".bak")))
+        except OSError:
+            return None
+        if stamp != self._relisten_evidence_stamp:
+            track = ASREvidenceTrack.load(path)
+            self._verification_regions = (
+                unresolved_verification_regions(track.derived_verification.decisions, track.asr_run_id) if track else None
+            )
+            # Retry transient read failures on the next lookup.
+            self._relisten_evidence_stamp = stamp if track or not any(stamp[1:]) else None
+        return self._verification_regions
+
+    def relisten_verification_spans(self, media_path=None):
+        regions = self.verification_regions(media_path)
+        return None if regions is None else tuple((r.start_ms, r.end_ms) for r in regions)
+
     def load_relisten_cache(
         self,
         *,
         media_path: Optional[str] = None,
+        verification_spans=None,
     ) -> dict[str, MultiPassRowResult | RowRetranscribeResult]:
         """Load persisted re-listen results keyed by ``<mode>|<span_key>``."""
         path = self.relisten_cache_path(media_path=media_path)
@@ -275,9 +285,16 @@ class ProjectService:
             return {}
         if not isinstance(payload, dict) or payload.get("version") != 1:
             return {}
+        source = self.relisten_audio_signature(media_path)
+        if payload.get("audio_source") != source and (
+            "audio_source" in payload or (source and source[0] != "original")
+        ):
+            return {}
         raw_entries = payload.get("entries")
         if not isinstance(raw_entries, dict):
             return {}
+        if verification_spans is None:
+            verification_spans = self.relisten_verification_spans(media_path)
         loaded: dict[str, MultiPassRowResult | RowRetranscribeResult] = {}
         for cache_key, entry in raw_entries.items():
             if not isinstance(cache_key, str) or not isinstance(entry, dict):
@@ -294,10 +311,14 @@ class ProjectService:
                 else:
                     continue
                 if result.decode_succeeded:
-                    loaded[cache_key] = result
+                    loaded[cache_key] = with_verification_spans(result, verification_spans)
             except (TypeError, ValueError):
                 continue
         return loaded
+
+    def relisten_audio_signature(self, media_path=None):
+        media = media_path or self.resolve_media_path(persist_to_workspace=False)
+        return audio_source_signature(self.workspace.subtitle_path, media)
 
     def save_relisten_results(
         self,
@@ -305,12 +326,16 @@ class ProjectService:
         *,
         mode: str = "multipass",
         media_path: Optional[str] = None,
+        audio_signature=None,
     ) -> int:
         """Persist completed re-listen results atomically so closing dialog/app never loses them."""
         if not results:
             return 0
         path = self.relisten_cache_path(media_path=media_path)
         if path is None:
+            return 0
+        source = self.relisten_audio_signature(media_path)
+        if audio_signature is not None and audio_signature != source:
             return 0
         existing_entries: dict[str, dict] = {}
         if path.is_file():
@@ -319,7 +344,13 @@ class ProjectService:
                 if isinstance(old_payload, dict) and old_payload.get("version") == 1:
                     raw_old = old_payload.get("entries")
                     if isinstance(raw_old, dict):
-                        existing_entries = dict(raw_old)
+                        same_audio = old_payload.get("audio_source") == source or (
+                            "audio_source" not in old_payload and source and source[0] == "original"
+                        )
+                        existing_entries = {
+                            key: entry for key, entry in raw_old.items()
+                            if isinstance(entry, dict) and (same_audio or entry.get("kind") == "compare")
+                        }
             except (OSError, ValueError):
                 existing_entries = {}
 
@@ -350,6 +381,7 @@ class ProjectService:
                 {
                     "version": 1,
                     "subtitle_path": str(self.workspace.subtitle_path or ""),
+                    "audio_source": source,
                     "entries": existing_entries,
                 },
                 keep_backup=False,
@@ -399,10 +431,13 @@ class ProjectService:
         if path is None:
             return False
         existing_entries: dict[str, dict] = {}
+        audio_metadata = {}
         if path.is_file():
             try:
                 old_payload = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(old_payload, dict) and old_payload.get("version") == 1:
+                    if "audio_source" in old_payload:
+                        audio_metadata["audio_source"] = old_payload["audio_source"]
                     raw_old = old_payload.get("entries")
                     if isinstance(raw_old, dict):
                         existing_entries = dict(raw_old)
@@ -419,6 +454,7 @@ class ProjectService:
                     "version": 1,
                     "subtitle_path": str(self.workspace.subtitle_path or ""),
                     "entries": existing_entries,
+                    **audio_metadata,
                 },
                 keep_backup=False,
             )
@@ -669,14 +705,24 @@ class ProjectService:
             or str(target_language or "").strip()
             or task_lang
         )
+        base_prompt = ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
+        auto_glossary = (state.auto_glossary_prompt or "").strip()
         self.workspace.custom_prompt_text = (
-            ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
+            f"{base_prompt.strip()}\n\n{auto_glossary}"
+            if (base_prompt or "").strip() and auto_glossary and auto_glossary not in base_prompt
+            else (base_prompt or auto_glossary)
         )
-        self.workspace.reset_review_ephemera(
-            gap_records=draft["gaps"] if draft is not None else records,
-            dismissed_ids=draft["dismissed"] if draft is not None else state.agent_review_dismissals,
-        )
-        self.model.update_all(draft["rows"] if draft is not None else data.to_json())
+        # The diagnostics and model signals still reach their owners. Review views
+        # rebuild once on project_loaded, after both the rows and metadata agree.
+        self.workspace.replacing_project_rows = True
+        try:
+            self.workspace.reset_review_ephemera(
+                gap_records=draft["gaps"] if draft is not None else records,
+                dismissed_ids=draft["dismissed"] if draft is not None else state.agent_review_dismissals,
+            )
+            self.model.update_all(draft["rows"] if draft is not None else data.to_json())
+        finally:
+            self.workspace.replacing_project_rows = False
         if draft is not None:
             self.workspace.dirty = draft.get("table_dirty", True) is True
             self.workspace.review_metadata_dirty = draft.get("review_metadata_dirty") is True
@@ -748,7 +794,7 @@ class ProjectService:
             errors = []
             for path, snapshot in snapshots.items():
                 try:
-                    _restore_file(path, snapshot)
+                    restore_file(path, snapshot)
                 except OSError as error:
                     errors.append(f"{path}: {error}")
             if errors:
@@ -788,6 +834,7 @@ class ProjectService:
                 asr_data.segments,
                 freeze_all=freeze_all,
                 action="confirm_freeze" if freeze_all else "manual_save",
+                prune_missing=is_main_output,
             )
             if any(seg.translated_text for seg in asr_data.segments):
                 resolved_lang = proj_state.resolved_target_language(asr_data.segments) or fallback_lang
@@ -802,7 +849,7 @@ class ProjectService:
                 gap_file = gap_store_path(resolved_target)
                 ignored_file = ASRData._ignored_rows_path(resolved_target)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
-                snapshots = {path: _snapshot_file(path) for path in (output_path, gap_file, ignored_file)}
+                snapshots = {path: snapshot_file(path) for path in (output_path, gap_file, ignored_file)}
                 subtitle_written = True
                 if resolved_target.lower().endswith(".ass"):
                     asr_data.to_ass(style_str, resolved_layout, resolved_target)
@@ -939,8 +986,7 @@ class ProjectService:
             asr_data.to_ass(style_str, layout, file_path)
         else:
             asr_data.save(file_path, layout=layout)
-        if not asr_data.segments or self.workspace.gap_records or gap_store_path(file_path).exists():
-            save_gap_store(file_path, self.workspace.gap_records, subtitles=asr_data.segments)
+        save_gap_store(file_path, self.workspace.gap_records, subtitles=asr_data.segments, detached=True)
         remember_media(file_path, self.resolve_media_path())
         return SaveProjectResult(target_path=file_path, subtitle_written=True)
 
@@ -986,8 +1032,12 @@ class ProjectService:
         if restored_rows is not None:
             self.workspace.gap_records = records or []
             self.model.update_all(restored_rows)
+        base_prompt = ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
+        auto_glossary = (state.auto_glossary_prompt or "").strip()
         self.workspace.custom_prompt_text = (
-            ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
+            f"{base_prompt.strip()}\n\n{auto_glossary}"
+            if (base_prompt or "").strip() and auto_glossary and auto_glossary not in base_prompt
+            else (base_prompt or auto_glossary)
         )
         self.workspace.project_context_loaded.emit(ctx)
         self.workspace.relisten_cache_changed.emit()
@@ -1016,22 +1066,43 @@ class ProjectService:
         if track is None or not track.is_reliable_word_timing():
             return ShadowLoadResult(report=None, has_reliable_evidence=False)
 
-        if report is None or not report.matches_track(track):
-            report = ASRVerifier().run_shadow(
-                track,
-                gap_records=records,
-                run_secondary=False,
-            )
-            try:
-                save_project_shadow_verifier(report, subtitle_path, media_path)
-            except OSError:
-                pass
-        else:
+        source = resolve_project_audio(subtitle_path, media_path)
+        dialogue = source if source and source.audio_track == "bs_roformer" else None
+        audio_signature = dialogue.signature() if dialogue else None
+        same_audio = report is not None and report.telemetry.get("audio_source") == audio_signature
+        same_policy = report is not None and report.telemetry.get("detector_policy_version") == DETECTOR_POLICY_VERSION
+        if same_audio and same_policy and report.matches_track(track):
             report.gap_dedup_summary = deduplicate_against_gap_review(
                 report.evidence,
                 records,
                 audio_hash=report.audio_hash,
             )
+        elif same_audio and same_policy and report.matches_track_structure(track) and any(
+            cue.segment_id for cue in track.subtitle_projection.cues
+        ):
+            rebound = report.rebind_segment_ids_from_track(track)
+            report.gap_dedup_summary = deduplicate_against_gap_review(
+                report.evidence,
+                records,
+                audio_hash=report.audio_hash,
+            )
+            if rebound or report.projection_digest:
+                try:
+                    save_project_shadow_verifier(report, subtitle_path, media_path)
+                except OSError:
+                    pass
+        else:
+            report = ASRVerifier().run_shadow(
+                track,
+                gap_records=records,
+                run_secondary=False,
+                wav_path=dialogue.path if dialogue else None,
+            )
+            report.telemetry["audio_source"] = audio_signature
+            try:
+                save_project_shadow_verifier(report, subtitle_path, media_path)
+            except OSError:
+                pass
 
         return ShadowLoadResult(
             report=report,

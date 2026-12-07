@@ -37,6 +37,7 @@ from qfluentwidgets import (
     Action,
     BodyLabel,
     CaptionLabel,
+    CheckBox,
     FluentIcon as FIF,
     FlowLayout,
     InfoBar,
@@ -194,6 +195,7 @@ class ASRReviewInterface(QWidget):
         self._init_ui()
         self._setup_signals()
         self._sync_mode_label()
+        self._sync_original_audio_checkbox()
         self._sync_processing_controls(self.workspace.is_processing)
         self._refresh_queue()
         apply_page_font(self)
@@ -417,6 +419,10 @@ class ASRReviewInterface(QWidget):
         ):
             btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
             btn_row.addWidget(btn)
+        self.original_audio_checkbox = CheckBox(self.tr("试听原声轨"), self.comparison_card)
+        self.original_audio_checkbox.setToolTip(self.tr("项目有分离人声时，勾选可改听原声"))
+        self.original_audio_checkbox.setVisible(False)
+        btn_row.addWidget(self.original_audio_checkbox)
         card_layout.addLayout(btn_row)
         card_layout.addStretch(1)
 
@@ -475,12 +481,15 @@ class ASRReviewInterface(QWidget):
         self.link_media_btn.clicked.connect(self._on_link_media_clicked)
         self.compare_chinese_btn.clicked.connect(self.compare_selected_in_chinese)
         self.audition_btn.clicked.connect(self._on_audition_clicked)
+        self.original_audio_checkbox.toggled.connect(self.audition_controller.set_use_original_audio)
         self.keep_original_btn.clicked.connect(self.keep_selected_original)
         self.adopt_candidate_btn.clicked.connect(self.adopt_selected_candidate)
         self.queue_table.currentCellChanged.connect(self._on_queue_row_changed)
         self.queue_table.itemSelectionChanged.connect(self._on_queue_selection_changed)
 
         self.workspace.project_loaded.connect(self._on_project_loaded)
+        self.workspace.project_context_loaded.connect(self._sync_original_audio_checkbox)
+        self.audition_controller.use_original_audio_changed.connect(self._sync_original_audio_checkbox)
         self.workspace.processing_changed.connect(self._on_processing_changed)
         self.workspace.shadow_report_changed.connect(self._schedule_or_refresh_queue)
         self.workspace.gap_scan_changed.connect(self._schedule_or_refresh_queue)
@@ -491,12 +500,24 @@ class ASRReviewInterface(QWidget):
 
     # ------------------------------------------------------------------ Workflow & Modes
 
+    def _sync_original_audio_checkbox(self, *_args) -> None:
+        has_dialogue = self.audition_controller.has_dialogue_track()
+        self.original_audio_checkbox.setVisible(has_dialogue)
+        checked = self.audition_controller.use_original_audio if has_dialogue else False
+        if self.original_audio_checkbox.isChecked() != checked:
+            prev = self.original_audio_checkbox.blockSignals(True)
+            self.original_audio_checkbox.setChecked(checked)
+            self.original_audio_checkbox.blockSignals(prev)
+
     def _on_project_loaded(self, _file_path: str) -> None:
         self._cancel_compare_worker()
         self._pending_translation = None
         self._auto_fixed_count = 0
         self._queue_refresh_pending = False
-        self._refresh_queue()
+        self.audition_controller.set_use_original_audio(False)
+        if not self._is_tab_sleeping():
+            self._sync_original_audio_checkbox()
+        self._schedule_or_refresh_queue()
 
     def _on_processing_changed(self, processing: bool) -> None:
         self._sync_processing_controls(processing)
@@ -536,7 +557,7 @@ class ASRReviewInterface(QWidget):
         return bool(host is not None and host.isVisible())
 
     def _schedule_or_refresh_queue(self) -> None:
-        if self.workspace.is_processing or self._is_tab_sleeping():
+        if self.workspace.replacing_project_rows or self.workspace.is_processing or self._is_tab_sleeping():
             self._queue_refresh_pending = True
             return
         self._refresh_queue()
@@ -645,6 +666,7 @@ class ASRReviewInterface(QWidget):
     def on_activated(self) -> None:
         self._tab_active = True
         self._sync_mode_label()
+        self._sync_original_audio_checkbox()
         self._sync_processing_controls(self.workspace.is_processing)
         if not self.workspace.is_processing:
             self._queue_refresh_pending = False
@@ -734,7 +756,7 @@ class ASRReviewInterface(QWidget):
         suggested = sum(
             1
             for it in active
-            if bool(self._candidate_text_for(it)) or it.priority == PRIORITY_MEDIUM
+            if not it.is_verification_region and (self._candidate_text_for(it) or it.priority == PRIORITY_MEDIUM)
         )
         unresolved = max(0, len(active) - suggested)
         self.auto_fixed_tile.set_value(self._auto_fixed_count)
@@ -786,11 +808,23 @@ class ASRReviewInterface(QWidget):
                 return cleaned
         return ""
 
+    def _comparison_readings(self, item):
+        if item.is_verification_region:
+            return item.candidate_a_label, item.candidate_a_text, item.candidate_b_label, item.candidate_b_text
+        return (self.tr("原始 ASR"), "" if item.source == "gap" else (item.official_text or "").strip(),
+                self.tr("二次识别候选"), self._candidate_text_for(item))
+
     def _diagnostic_key_for(self, item: ReviewQueueItem) -> str:
+        if item.is_verification_region:
+            return item.dismissal_key
         cand = self._candidate_text_for(item)
         return f"{item.item_id}|{item.start_ms}|{item.end_ms}|{item.official_text}|{cand}"
 
     def _render_empty_detail(self) -> None:
+        self.orig_title_label.setText(self.tr("原始 ASR"))
+        self.cand_title_label.setText(self.tr("二次识别候选"))
+        self.retranscribe_row_btn.setText(self.tr("重听当前行"))
+        self.retranscribe_row_btn.setEnabled(False)
         self.timecode_label.setText("—")
         self.issue_badge_label.setText(self.tr("全部已核查 / 无异常"))
         self.orig_asr_label.setText("—")
@@ -820,10 +854,16 @@ class ASRReviewInterface(QWidget):
         self.issue_badge_label.setText(badge)
         self._refresh_badge_style()
 
-        orig_text = "" if item.source == "gap" else (item.official_text or "").strip()
-        cand_text = self._candidate_text_for(item)
-        self.orig_asr_label.setText(orig_text or self.tr("（空档，当前无字幕）"))
-        self.cand_asr_label.setText(cand_text or self.tr("（暂无二次识别候选，可点击「重听当前行」获取）"))
+        label_a, orig_text, label_b, cand_text = self._comparison_readings(item)
+        self.orig_title_label.setText(label_a)
+        self.cand_title_label.setText(label_b)
+        if item.is_verification_region:
+            self.orig_asr_label.setText((orig_text or "—") + "\n\n" + self.tr("区间字幕") + "\n" +
+                                        (item.official_text or self.tr("（无关联字幕行）")))
+            self.cand_asr_label.setText(cand_text or self.tr("（无核验读数）"))
+        else:
+            self.orig_asr_label.setText(orig_text or self.tr("（空档，当前无字幕）"))
+            self.cand_asr_label.setText(cand_text or self.tr("（暂无二次识别候选，可点击「重听当前行」获取）"))
 
         diag_key = self._diagnostic_key_for(item)
         diag: Optional[Dict[str, str]] = self.workspace.ephemeral_asr_diagnostics.get(diag_key)
@@ -848,6 +888,9 @@ class ASRReviewInterface(QWidget):
             )
 
         can_mutate = not self.is_processing
+        self.retranscribe_row_btn.setText(self.tr("逐行重听区间") if item.is_verification_region else self.tr("重听当前行"))
+        can_relisten = bool(item.live_region_rows(self.model._data)) if item.region_members else self._resolve_live_row(item) >= 0
+        self.retranscribe_row_btn.setEnabled(can_mutate and can_relisten)
         can_adopt = can_mutate and bool(cand_text) and (
             self._can_adopt_gap(item) if item.source == "gap" else self._resolve_live_row(item) >= 0
         )
@@ -910,7 +953,8 @@ class ASRReviewInterface(QWidget):
     def _on_retranscribe_clicked(self) -> None:
         if self.is_processing:
             return
-        if self._selected_item is None or self._selected_item.row_index < 0:
+        item = self._selected_item
+        if item is None or (not item.region_members and item.row_index < 0):
             InfoBar.warning(
                 self.tr("重听当前行"),
                 self.tr("请先在左侧选中关联到字幕行的核查项"),
@@ -918,8 +962,8 @@ class ASRReviewInterface(QWidget):
                 parent=self,
             )
             return
-        row = self._resolve_live_row(self._selected_item)
-        if row < 0:
+        rows = item.live_region_rows(self.model._data) if item.region_members else [self._resolve_live_row(item)]
+        if not rows or rows[0] < 0:
             InfoBar.warning(
                 self.tr("重听当前行"),
                 self.tr("该核查项对应的字幕行已变化或与时间轴失配，请重新核查"),
@@ -928,7 +972,7 @@ class ASRReviewInterface(QWidget):
             )
             return
         outcome = self.dialog_coordinator.open_row_retranscribe_dialog(
-            [row],
+            rows,
             multipass_mode=True,
             auto_chinese_gloss=True,
         )
@@ -1115,11 +1159,13 @@ class ASRReviewInterface(QWidget):
         row_idx = self._resolve_live_row(item)
         before: List[Tuple[str, str]] = []
         after: List[Tuple[str, str]] = []
-        if 0 <= row_idx < len(keys):
-            for idx in range(max(0, row_idx - 2), row_idx):
+        members = item.live_region_rows(self.model._data, include_frozen=True) if item.region_members else []
+        first, last = (min(members), max(members)) if members else (row_idx, row_idx)
+        if 0 <= first <= last < len(keys):
+            for idx in range(max(0, first - 2), first):
                 seg = self.model._data[keys[idx]]
                 before.append((str(seg.get("original_subtitle") or ""), str(seg.get("translated_subtitle") or "")))
-            for idx in range(row_idx + 1, min(len(keys), row_idx + 3)):
+            for idx in range(last + 1, min(len(keys), last + 3)):
                 seg = self.model._data[keys[idx]]
                 after.append((str(seg.get("original_subtitle") or ""), str(seg.get("translated_subtitle") or "")))
         return before, after
@@ -1131,8 +1177,7 @@ class ASRReviewInterface(QWidget):
         item = self._selected_item
         if item is None:
             return
-        text_a = "" if item.source == "gap" else (item.official_text or "").strip()
-        text_b = self._candidate_text_for(item)
+        label_a, text_a, label_b, text_b = self._comparison_readings(item)
         if not text_a and not text_b:
             return
         self._cancel_compare_worker()
@@ -1154,10 +1199,10 @@ class ASRReviewInterface(QWidget):
         self.ai_opinion_label.setText(self.tr("正在生成临时中文诊断对比…"))
         worker = CompareCandidatesThread(
             {
-                "label_a": self.tr("原始 ASR"),
-                "text_a": text_a or self.tr("（空档）"),
-                "label_b": self.tr("二次识别候选"),
-                "text_b": text_b or text_a,
+                "label_a": label_a,
+                "text_a": text_a if item.is_verification_region else text_a or self.tr("（空档）"),
+                "label_b": label_b,
+                "text_b": text_b if item.is_verification_region else text_b or text_a,
                 "before_context": before_ctx,
                 "after_context": after_ctx,
                 "subtitle_config": sub_cfg,
@@ -1166,7 +1211,7 @@ class ASRReviewInterface(QWidget):
         )
         self._compare_worker = worker
         worker.ready.connect(
-            lambda res, w=worker, g=request_gen, k=diag_key: self._on_compare_finished(w, g, k, res)
+            lambda res, w=worker, g=request_gen, k=diag_key: self._on_compare_finished(w, g, k, res, (label_a, label_b))
         )
         worker.error.connect(
             lambda err, w=worker, g=request_gen, k=diag_key: self._on_compare_failed(w, g, k, err)
@@ -1179,6 +1224,7 @@ class ASRReviewInterface(QWidget):
         request_gen: int,
         diag_key: str,
         res: CandidateComparisonResult,
+        labels=None,
     ) -> None:
         if (
             worker is not self._compare_worker
@@ -1187,7 +1233,7 @@ class ASRReviewInterface(QWidget):
         ):
             return
         self.compare_chinese_btn.setEnabled(not self.is_processing)
-        opinion = res.format_display(self.tr("原始 ASR"), self.tr("二次识别候选"))
+        opinion = res.format_display(*(labels or (self.tr("原始 ASR"), self.tr("二次识别候选"))))
         self.workspace.ephemeral_asr_diagnostics[diag_key] = {
             "meaning_a": res.meaning_a or self.tr("（未返回独立释义）"),
             "meaning_b": res.meaning_b or self.tr("（未返回独立释义）"),

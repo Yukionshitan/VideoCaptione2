@@ -18,7 +18,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 import isolated_app_data  # noqa: F401
 
 from app.core.bk_asr.asr_verifier import AnomalyCandidate, ASRVerifierConfig, Qwen3ASRLocalVerifier
-from app.core.bk_asr.qwen_runner import QwenLocalRunner, normalize_pcm16_bounded
+from app.core.bk_asr.audio_clips import normalize_pcm16_bounded
+from app.core.bk_asr.qwen_runner import QwenLocalRunner
 from app.core.entities import SubtitleConfig, SubtitleTask, TranslatorServiceEnum
 from app.core.subtitle_processor.pipeline_runner import (
     PipelineCallbacks,
@@ -138,7 +139,7 @@ class QwenRunnerAndPipelineTests(unittest.TestCase):
                 need_split=False,
                 need_optimize=False,
                 need_translate=True,
-                translator_service=TranslatorServiceEnum.BING,
+                translator_service=TranslatorServiceEnum.GOOGLE,
                 target_language="简体中文",
                 subtitle_layout="译文在上",
                 need_remove_punctuation=False,

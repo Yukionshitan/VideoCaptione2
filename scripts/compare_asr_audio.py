@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -46,12 +47,14 @@ def main():
             engine = FasterWhisperASR(
                 str(audio), str(FASER_WHISPER_PATH / "faster-whisper-xxl.exe"), args.model,
                 str(MODEL_PATH), language=args.language, device=args.device,
-                batched=True, batch_size=16, auto_reduce_batch=False, vad_method="silero_v4",
+                vad_method="silero_v4",
                 vad_threshold=.4, ff_mdx_kim2=separate, hallucination_filter={"enabled": False},
                 audit_dir=Path(folder) / "audit",
             )
             started = time.monotonic()
-            data = engine.run()
+            # Keep the decoder fixed across the audio preprocessing variants.
+            with patch("app.core.bk_asr.faster_whisper.resolve_ct2_cuda_python", return_value=None):
+                data = engine.run()
             data.to_srt(save_path=str(args.output / f"{name}.srt"))
             text = "".join(cue.text for cue in data)
             results.append({"method": name, "engine": engine.program_info.release, "model": args.model,

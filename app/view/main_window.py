@@ -1,14 +1,12 @@
 import os
 import threading
 
-from PyQt5.QtCore import QSize, QThread, QUrl
-from PyQt5.QtGui import QDesktopServices, QIcon
+from PyQt5.QtCore import QSize
+from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
     FluentWindow,
-    MessageBox,
-    NavigationAvatarWidget,
     NavigationItemPosition,
     SplashScreen,
 )
@@ -17,7 +15,6 @@ from app.common.config import cfg
 from app.config import ASSETS_PATH, CACHE_PATH
 from app.core.storage.constants import CACHE_CONFIG
 from app.core.utils.cancellation import terminate_tracked_processes
-from app.thread.version_manager_thread import VersionManager
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.home_interface import HomeInterface
 from app.view.setting_interface import SettingInterface
@@ -39,24 +36,11 @@ class MainWindow(FluentWindow):
         self.subtitleStyleInterface = SubtitleStyleInterface(self)
         self.batchProcessInterface = BatchProcessInterface(self)
         self.homeInterface.set_batch_conflict_checker(self._batch_conflict_reason)
+        self.batchProcessInterface.set_home_conflict_checker(self._home_conflict_reason)
         self.batchProcessInterface.open_review_requested.connect(self._open_batch_item_in_review)
         self.homeInterface.subtitle_review_interface.batch_review_confirmed.connect(
             self._on_batch_review_confirmed
         )
-
-        # 按配置初始化版本检查（默认关闭）
-        self.versionManager = None
-        self.versionThread = None
-        if cfg.checkUpdateAtStartUp.value:
-            self.versionManager = VersionManager()
-            self.versionManager.newVersionAvailable.connect(self.onNewVersion)
-            self.versionManager.announcementAvailable.connect(self.onAnnouncement)
-
-            self.versionThread = QThread()
-            self.versionManager.moveToThread(self.versionThread)
-            self.versionThread.started.connect(self.versionManager.performCheck)
-            self.versionManager.checkCompleted.connect(self.versionThread.quit)
-            self.versionThread.start()
 
         # 初始化导航界面
         self.initNavigation()
@@ -94,7 +78,7 @@ class MainWindow(FluentWindow):
         if interface.windowTitle():
             self.setWindowTitle(interface.windowTitle())
         else:
-            self.setWindowTitle(self.tr("卡卡字幕助手 -- VideoCaptioner"))
+            self.setWindowTitle("VideoCaptioner")
         self.stackedWidget.setCurrentWidget(interface, popOut=False)
 
     def _batch_conflict_reason(self, media_path=None):
@@ -115,6 +99,32 @@ class MainWindow(FluentWindow):
                 return self.tr("批量队列正在处理同一媒体文件，请等待该批量任务完成后再操作")
         return None
 
+    def _home_conflict_reason(self, file_path: str):
+        from app.core.task_factory import TaskFactory
+
+        home = self.homeInterface
+        workspace = home.subtitle_workspace
+        active_paths = []
+        if home.transcription_interface.is_processing:
+            active_paths.append(getattr(home.transcription_interface.task, "file_path", None))
+        if home.video_synthesis_interface.is_processing:
+            synthesis = home.video_synthesis_interface.task
+            active_paths.extend((getattr(synthesis, "video_path", None), getattr(synthesis, "subtitle_path", None)))
+        editing = home.stackedWidget.currentWidget() in (
+            home.asr_review_interface, home.subtitle_optimization_interface, home.subtitle_review_interface,
+        )
+        if workspace.is_processing or workspace.has_unsaved_changes or editing:
+            active_paths.extend((workspace.subtitle_path, workspace.audition_media_path,
+                                 getattr(workspace.task, "video_path", None)))
+        candidate = os.path.normcase(os.path.realpath(file_path))
+        project = os.path.normcase(str(TaskFactory.work_project_dir(file_path).resolve()))
+        for path in filter(None, active_paths):
+            if candidate == os.path.normcase(os.path.realpath(path)):
+                return self.tr("此文件正在主页处理或审校")
+            if project == os.path.normcase(str(TaskFactory.work_project_dir(str(path)).resolve())):
+                return self.tr("此项目正在主页处理或审校")
+        return None
+
     def _open_batch_item_in_review(self, subtitle_path: str, video_path: str):
         self.switchTo(self.homeInterface)
         task = self.batchProcessInterface.batch_thread.current_tasks.get(video_path)
@@ -125,9 +135,16 @@ class MainWindow(FluentWindow):
             work_output_path=work_out,
         ):
             self.homeInterface.subtitle_workspace.batch_review_file_path = video_path
-            self.homeInterface.subtitle_review_interface._refresh_confirm_action_text()
+            review = self.homeInterface.subtitle_review_interface
+            layout = getattr(getattr(task, "subtitle_config", None), "subtitle_layout", None)
+            if layout:
+                review._set_delivery_layout(layout)
+            review._refresh_confirm_action_text()
 
     def _on_batch_review_confirmed(self, batch_file_path: str):
+        task = self.batchProcessInterface.batch_thread.current_tasks.get(batch_file_path)
+        if task is not None and task.subtitle_config is not None:
+            task.subtitle_config.subtitle_layout = cfg.subtitle_layout.value
         if not self.batchProcessInterface.resume_synthesis_task(batch_file_path, force=True):
             return
         home = getattr(self, "homeInterface", None)
@@ -142,7 +159,7 @@ class MainWindow(FluentWindow):
         self.resize(1050, 800)
         self.setMinimumWidth(700)
         self.setWindowIcon(QIcon(str(LOGO_PATH)))
-        self.setWindowTitle(self.tr("卡卡字幕助手 -- VideoCaptioner"))
+        self.setWindowTitle("VideoCaptioner")
 
         self.setMicaEffectEnabled(cfg.get(cfg.micaEnabled))
 
@@ -158,26 +175,6 @@ class MainWindow(FluentWindow):
 
         self.show()
         QApplication.processEvents()
-
-    def onNewVersion(self, version, force_update, update_info, download_url):
-        """新版本提示（仅提醒，不强制退出程序）"""
-        title = "发现新版本"
-        content = f"发现新版本 {version}\n\n{update_info}"
-        w = MessageBox(title, content, self)
-        url = QUrl(download_url)
-        can_open = url.isValid() and url.scheme() == "https" and bool(url.host())
-        w.yesButton.setText("立即更新" if can_open else "知道了")
-        w.cancelButton.setText("稍后再说")
-        w.cancelButton.setVisible(can_open)
-        if w.exec() and can_open:
-            QDesktopServices.openUrl(url)
-
-    def onAnnouncement(self, content):
-        """显示公告"""
-        w = MessageBox("公告", content, self)
-        w.yesButton.setText("我知道了")
-        w.cancelButton.hide()
-        w.exec()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

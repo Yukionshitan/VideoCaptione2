@@ -707,7 +707,7 @@ class TranslationHardeningTests(unittest.TestCase):
             return FakeBing()
 
         bing_cfg = SubtitleConfig(
-            translator_service=TranslatorServiceEnum.BING,
+            translator_service=TranslatorServiceEnum.GOOGLE,
             use_cache=True,
         )
         worker_bing = RetranslateRowsThread(

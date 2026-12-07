@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from array import array
 from dataclasses import dataclass, field, replace
-import os
+from difflib import SequenceMatcher
 from pathlib import Path
 import re
-import subprocess
-import sys
 from types import SimpleNamespace
 import tempfile
 from typing import Callable, List, Optional, Sequence, Tuple
 import wave
 
-from app.config import BIN_PATH, MODEL_PATH
+from app.config import MODEL_PATH
+from app.core.bk_asr.audio_clips import extract_pcm16_clip, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16
+from app.core.bk_asr.gpu_runtime import app_temp_dir
 from app.core.bk_asr.faster_whisper import FasterWhisperASR, clean_cjk_inline_spaces
 from app.core.bk_asr.gap_verifier import (
     READINGS_AGREE,
@@ -22,12 +21,12 @@ from app.core.bk_asr.gap_verifier import (
     WHISPER_SILENCE_TEMPLATES,
     whisper_stock_phrase,
     japanese_relisten_catalog,
-    _measure_pcm_metrics,
     _qwen_clips,
     _whisper_clips,
     compare_readings,
 )
-from app.core.bk_asr.qwen_runner import resolve_qwen_model_dir
+from app.core.bk_asr.qwen_runner import preferred_qwen_dir as resolve_qwen_model_dir
+from app.core.bk_asr.hallucination_audit import shares_verification_span
 from app.core.bk_asr.hallucination_phrases import looks_looping, normalize
 from app.core.bk_asr.relisten_groups import relisten_targets
 from app.core.entities import TranscribeConfig
@@ -35,8 +34,45 @@ from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("row_retranscriber")
-HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _TRAILING_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}[、。,.!?！？…ー〜~\s]*$")
+_JAPANESE_CHAR_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龥]")
+_KANJI_CHAR_RE = re.compile(r"[一-龥]")
+_NEAR_SILENT_RMS_DB = -48.0
+_NEAR_SILENT_VOICED_RATIO = 0.15
+
+
+def _is_near_silent_metrics(metrics: Optional[dict]) -> bool:
+    if not isinstance(metrics, dict) or not metrics:
+        return False
+    return (
+        float(metrics.get("rms_db", -99.0)) < _NEAR_SILENT_RMS_DB
+        and float(metrics.get("voiced_frame_ratio", 0.0)) < _NEAR_SILENT_VOICED_RATIO
+    )
+
+
+def _is_spelling_variant_same_reading(current_text: str, candidate_text: str) -> bool:
+    """True when candidate is only a kana/kanji/punctuation variant with identical reading.
+
+    Protects semantic homophones with conflicting kanji (e.g. 呼んで vs 読んで, 前回 vs 全巻)
+    and negations (はいれます vs はいれません).
+    """
+    cur_norm = normalize(current_text)
+    cand_norm = normalize(candidate_text)
+    if not cur_norm or not cand_norm:
+        return False
+    if cur_norm == cand_norm:
+        return True
+    if not (_JAPANESE_CHAR_RE.search(current_text or "") and _JAPANESE_CHAR_RE.search(candidate_text or "")):
+        return False
+    cur_kanji = set(_KANJI_CHAR_RE.findall(cur_norm))
+    cand_kanji = set(_KANJI_CHAR_RE.findall(cand_norm))
+    if not (cur_kanji <= cand_kanji or cand_kanji <= cur_kanji):
+        return False
+    from app.core.bk_asr.asr_verifier import _to_hiragana
+
+    cur_hira = _to_hiragana(current_text)
+    cand_hira = _to_hiragana(candidate_text)
+    return bool(cur_hira) and cur_hira == cand_hira
 
 
 def _is_hallucination_phrase(text: str) -> bool:
@@ -96,10 +132,12 @@ class RowRetranscribeResult:
     decode_succeeded: bool = True
     member_spans: tuple = ()
     baseline_text: str = ""
+    unresolved_verification: bool = False
 
     def to_dict(self) -> dict:
         return {
             "kind": "row",
+            "unresolved_verification": self.unresolved_verification,
             "baseline_text": self.baseline_text,
             "decode_succeeded": self.decode_succeeded,
             "member_spans": list(self.member_spans),
@@ -131,6 +169,7 @@ class RowRetranscribeResult:
         if recommended == (data.get("recommended_text") or "") and previous_note:
             note = previous_note
         result = cls(
+            unresolved_verification=data.get("unresolved_verification") is True,
             baseline_text=_sanitize_trailing_kana_loop(data.get("baseline_text") or data.get("recommended_text") or recommended),
             row_index=int(data.get("row_index", -1)),
             member_spans=tuple(tuple(v) for v in data.get("member_spans") or ()),
@@ -180,6 +219,7 @@ class RowRetranscribeResult:
                 cand.fit_note = str(g.get("note") or "")
                 cand.fit = str(g.get("fit") or "")
         ranked = apply_multipass_context_ranking(MultiPassRowResult(
+            unresolved_verification=self.unresolved_verification,
             baseline_text=self.baseline_text or self.recommended_text,
             row_index=self.row_index,
             row_key=self.row_key,
@@ -197,7 +237,7 @@ class RowRetranscribeResult:
             member_spans=self.member_spans,
             audio_metrics=self.audio_metrics,
         ))
-        if (self.status_note and not ranked.needs_audition
+        if (self.status_note and not self.status_note.startswith("需试听") and not ranked.needs_audition
                 and ranked.recommended_text == self.recommended_text
                 and not any(c.context_fit for c in cands)):
             return replace(ranked, status_note=self.status_note)
@@ -237,53 +277,21 @@ def _extract_row_clip(
     pad_ms: int = 300,
     boost_audio: bool = False,
 ) -> dict:
-    """Slice a single 16 kHz mono PCM clip from media_path via fast two-stage FFmpeg seeking."""
+    """Slice a standard mono clip, preserving the existing preview gain policy."""
     clip_start, clip_end = _row_clip_bounds(start_ms, end_ms, pad_ms)
-    dur_ms = clip_end - clip_start
-    pre_seek = max(0, clip_start - 2000)
-    fine_seek = clip_start - pre_seek
-    cmd = [
-        str(BIN_PATH / "ffmpeg.exe"),
-        "-v", "error",
-        "-nostdin",
-        "-y",
-        "-ss", f"{pre_seek / 1000.0:.3f}",
-        "-i", str(media_path),
-        "-ss", f"{fine_seek / 1000.0:.3f}",
-        "-t", f"{dur_ms / 1000.0:.3f}",
-        "-map", "0:a:0",
-    ]
-    if boost_audio:
-        cmd.extend(["-af", "speechnorm=e=6:r=0.0001:l=1"])
-    cmd.extend(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(output_wav)])
-    run_process(
-        cmd,
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        timeout=30,
-        creationflags=HIDDEN,
-    )
-
-    metrics = {}
-    if output_wav.is_file():
-        with wave.open(str(output_wav), "rb") as src:
-            params = src.getparams()
-            pcm = array("h")
-            pcm.frombytes(src.readframes(src.getnframes()))
-        if sys.byteorder != "little":
-            pcm.byteswap()
-        metrics = _measure_pcm_metrics(pcm)
-        metrics["clip_duration_ms"] = len(pcm) * 1000 // params.framerate
-        peak = max((abs(x) for x in pcm), default=0)
-        if not boost_audio and 0 < peak < 8192:
-            gain = min(4.0, 8192 / peak)
-            pcm = array("h", (max(-32768, min(32767, round(x * gain))) for x in pcm))
-            if sys.byteorder != "little":
-                pcm.byteswap()
-            with wave.open(str(output_wav), "wb") as out:
-                out.setparams(params)
-                out.writeframes(pcm.tobytes())
+    extract_pcm16_clip(media_path, clip_start, clip_end, output_wav, boost_audio=boost_audio,
+                       fine_seek=True, runner=run_process)
+    if not output_wav.is_file():
+        return {}
+    with wave.open(str(output_wav), "rb") as clip:
+        pcm = read_pcm16(clip)
+        sample_rate = clip.getframerate()
+    metrics = pcm16_metrics(pcm, sample_rate=sample_rate)
+    metrics["clip_duration_ms"] = len(pcm) * 1000 // sample_rate
+    if not boost_audio and not _is_near_silent_metrics(metrics):
+        normalized = normalize_pcm16_bounded(pcm, target_peak=8192, max_gain=4, min_gain_to_apply=1)
+        if normalized is not pcm:
+            write_pcm16(output_wav, normalized, sample_rate=sample_rate)
     return metrics
 
 
@@ -305,7 +313,6 @@ def _build_whisper_engine(clip_path: str, config: Optional[TranscribeConfig]) ->
             language=lang,
             device=config.faster_whisper_device or "cuda",
             vad_filter=False,
-            batched=False,
             ff_mdx_kim2=False,
             need_word_time_stamp=False,
             use_cache=False,
@@ -400,7 +407,7 @@ def retranscribe_subtitle_rows(
         return deferred
 
     results: List[RowRetranscribeResult] = []
-    with tempfile.TemporaryDirectory(prefix="caption-row-relisten-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="caption-row-relisten-", dir=app_temp_dir()) as tmp_dir:
         folder = Path(tmp_dir)
         clips: List[dict] = []
         total = len(targets)
@@ -522,6 +529,10 @@ class MultiPassCandidate:
     def source_label(self) -> str:
         return " + ".join(self.sources) if self.sources else "本地重听"
 
+    @property
+    def both_models(self) -> bool:
+        return {"whisper", "qwen"} <= _model_families(self.sources)
+
     def to_dict(self) -> dict:
         return {
             "text": str(self.text or ""),
@@ -567,10 +578,12 @@ class MultiPassRowResult:
     member_spans: tuple = ()
     baseline_text: str = ""
     needs_audition: bool = False
+    unresolved_verification: bool = False
 
     def to_dict(self) -> dict:
         return {
             "kind": "multipass",
+            "unresolved_verification": self.unresolved_verification,
             "baseline_text": self.baseline_text,
             "needs_audition": self.needs_audition,
             "decode_succeeded": self.decode_succeeded,
@@ -626,6 +639,7 @@ class MultiPassRowResult:
             elif normalize(cand.text) in rejected_cleaned:
                 cand.fit = "unlikely"
         return apply_multipass_context_ranking(cls(
+            unresolved_verification=data.get("unresolved_verification") is True,
             row_index=int(data.get("row_index", -1)),
             member_spans=tuple(tuple(v) for v in data.get("member_spans") or ()),
             row_key=str(data.get("row_key") or ""),
@@ -648,6 +662,19 @@ class MultiPassRowResult:
         key = normalize(text)
         return next((c for c in self.candidates if key and normalize(c.text) == key), None)
 
+    def texts_for_context(self):
+        candidates = [c for c in self.candidates if c.text and not c.is_looping]
+        selected = candidates[:5]
+        # When an edge variant competes with a corroborated original, grade both
+        # within the same five slots, even if the original was sorted last.
+        original = next((c for c in candidates[5:] if c.matches_rejected and c.both_models), None)
+        if original:
+            variant = next((c for c in selected if not c.both_models
+                            and _minor_boundary_edit(original.text, c.text)), None)
+            if variant:
+                selected[-2 if variant is selected[-1] else -1] = original
+        return [c.text for c in selected]
+
     def choice_record(self, text, *, explicit):
         candidate = self.candidate_for(text)
         return {"text": text, "explicit": explicit, "high_risk": bool(
@@ -656,6 +683,7 @@ class MultiPassRowResult:
     def to_row_result(self) -> RowRetranscribeResult:
         """Convert to `RowRetranscribeResult` for seamless display in `RowRetranscribeDialog`."""
         return RowRetranscribeResult(
+            unresolved_verification=self.unresolved_verification,
             row_index=self.row_index,
             row_key=self.row_key,
             start_ms=self.start_ms,
@@ -706,9 +734,160 @@ def audition_placeholder(target, *, multipass):
     return RowRetranscribeResult(**fields)
 
 
+def with_verification_spans(result, spans):
+    """Re-evaluate saved and live readings against the current project's ASR decisions."""
+    if spans is None:
+        return result
+    members = result.member_spans or ((result.start_ms, result.end_ms),)
+    # A split cue inherits its parent's issue. Contact or a small edge overlap
+    # with the next cue does not qualify. Ignore gaps between merged members.
+    pending = any(
+        shares_verification_span(start, end, left, right)
+        for start, end in members if end > start for left, right in spans
+    )
+    if result.unresolved_verification == pending:
+        return result
+    result = replace(result, unresolved_verification=pending)
+    if isinstance(result, RowRetranscribeResult):
+        return result.with_context_ranking()
+    return apply_multipass_context_ranking(result)
+
+
+def _minor_boundary_edit(current, proposed):
+    old, new = normalize(current), normalize(proposed)
+    length = max(len(old), len(new))
+    if old == new or abs(len(old) - len(new)) > 2:
+        return False
+    # At most two edge characters differ and at least 80% is one unchanged block.
+    common = SequenceMatcher(None, old, new, autojunk=False).find_longest_match().size
+    return common >= 4 and length - common <= 2 and common * 5 >= length * 4
+
+
+def _is_corrupted_or_non_dialogue_original(text: str) -> bool:
+    """True when the original ASR text is already a hallucination, loop, digit/Latin noise, or panting."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    if _is_hallucination_phrase(cleaned) or looks_looping(cleaned):
+        return True
+    norm = normalize(cleaned)
+    if not norm:
+        return True
+    # Pure/mostly digits (e.g. `40404040`, `3637383940`)
+    digits = sum(1 for ch in norm if ch.isdigit())
+    if digits >= 4 and digits * 10 >= len(norm) * 6:
+        return True
+    # Predominantly Latin/English noise replacing Japanese speech (e.g. `I don't know what to do`, `bridge mapris`)
+    latin = sum(1 for ch in norm if "a" <= ch <= "z")
+    ja = len(_JAPANESE_CHAR_RE.findall(norm))
+    if latin >= 6 and latin >= ja:
+        return True
+    # Repeated panting/moaning fragments (e.g. `はーあはーあはーあ`)
+    if re.fullmatch(r"[あぁいぃうぅえぇおぉはふっんー]+", norm) and len(set(norm)) <= 4:
+        return True
+    return False
+
+
+def _general_audition_reason(result, best, ranked, *, dual_support: bool):
+    """Safety guardrails preventing risky auto-checked replacements on ANY row."""
+    from app.core.subtitle_processor.subtitle_cleaner import is_nonverbal
+
+    cur_norm = normalize(result.current_text)
+    best_norm = normalize(best.text)
+    # Never auto-collapse substantive dialogue into a short nonverbal grunt/single char
+    # (unless the original itself was already a hallucination/loop/digit/Latin/panting artifact).
+    if (
+        len(cur_norm) >= 5
+        and not is_nonverbal(result.current_text)
+        and not _is_corrupted_or_non_dialogue_original(result.current_text)
+        and (is_nonverbal(best.text) or len(best_norm) <= 2)
+    ):
+        return "候选将完整对白压缩为极短拟声或单字"
+
+    if dual_support:
+        return ""
+
+    if result.end_ms - result.start_ms >= 10_000:
+        return "单模型候选覆盖至少 10 秒"
+
+    def sentence_count(value):
+        return sum(bool(normalize(s)) for s in re.split(r"[。.!?！？…\n]+", value))
+
+    if (
+        len(best_norm) >= max(12, 2 * len(cur_norm))
+        and sentence_count(best.text) >= max(2, sentence_count(result.current_text) + 1)
+    ):
+        return "单模型将短原文扩写成了多句"
+
+    # Wide-window-only candidate without strong context fit often bleeds neighbor dialogue.
+    if best.sources and all("扩窗" in str(src) for src in best.sources) and best.context_fit != "good":
+        return "仅扩窗通道命中且缺少窄窗与语境支持"
+
+    other = {"whisper", "qwen"} - _model_families(best.sources)
+    if other:
+        other_novel = [
+            normalize(c.text)
+            for c in ranked
+            if not c.matches_rejected
+            and other.intersection(_model_families(c.sources))
+            and not c.is_looping
+            and not _single_model_stock(c)
+        ]
+        if (
+            len(best_norm) >= 4
+            and other_novel
+            and all(SequenceMatcher(None, best_norm, alt, autojunk=False).ratio() < 0.4 for alt in other_novel)
+        ):
+            from app.core.bk_asr.asr_verifier import compute_kana_similarity
+
+            if all((compute_kana_similarity(best_norm, alt) or 0) < 0.55 for alt in other_novel):
+                return "两种模型的重听读数差异较大"
+
+        # If the other model family corroborated the original text, require strong context_fit to override it.
+        other_kept_original = any(
+            c.matches_rejected
+            and not c.is_looping
+            and other.intersection(_model_families(c.sources))
+            for c in ranked
+        )
+        if other_kept_original and best.context_fit != "good":
+            return "另一模型支持旧原文，新候选缺少明确语境支持"
+
+    return ""
+
+
+def _unresolved_audition_reason(result, best, ranked):
+    if best.context_fit != "good":
+        return "新候选缺少独立模型和语境支持"
+    if result.end_ms - result.start_ms >= 10_000:
+        return "单模型候选覆盖至少 10 秒"
+    def sentence_count(value):
+        return sum(bool(normalize(s)) for s in re.split(r"[。.!?！？…\n]+", value))
+
+    text = normalize(best.text)
+    if (len(text) >= max(12, 2 * len(normalize(result.current_text)))
+            and sentence_count(best.text) >= max(2, sentence_count(result.current_text) + 1)):
+        return "单模型将短原文扩写成了多句"
+    other = {"whisper", "qwen"} - _model_families(best.sources)
+    alternatives = [normalize(c.text) for c in ranked
+                    if other.intersection(_model_families(c.sources)) and not c.is_looping and not _single_model_stock(c)]
+    if (len(text) >= 4 and alternatives
+            and all(SequenceMatcher(None, text, alt, autojunk=False).ratio() < 0.4 for alt in alternatives)):
+        # Allow phonetic agreement across kana and kanji before flagging a disagreement.
+        from app.core.bk_asr.asr_verifier import compute_kana_similarity
+        if all((compute_kana_similarity(text, alt) or 0) < 0.55 for alt in alternatives):
+            return "两种模型的读数差异较大"
+    return ""
+
+
 def apply_multipass_context_ranking(result):
     """Apply the same recommendation policy to live results and restored evidence."""
-    ranked = sorted(result.candidates, key=_candidate_priority)
+    normalized_cands = []
+    for c in result.candidates:
+        if not c.matches_rejected and _is_spelling_variant_same_reading(result.current_text, c.text):
+            c = replace(c, matches_rejected=True)
+        normalized_cands.append(c)
+    ranked = sorted(normalized_cands, key=_candidate_priority)
     baseline = result.baseline_text or result.recommended_text
     original = next((c for c in ranked if normalize(c.text) == normalize(baseline)), None)
     withdrawn = original is not None and original.context_fit == "unlikely"
@@ -717,9 +896,24 @@ def apply_multipass_context_ranking(result):
     if not result.decode_succeeded:
         eligible = []
     best = next((c for c in eligible if not withdrawn or c.context_fit == "good"), None)
-    audition = best is None or (withdrawn and not {"whisper", "qwen"} <= _model_families(best.sources))
+    dual_support = best is not None and best.both_models
+    audition = best is None or (withdrawn and not dual_support)
     note = result.status_note
-    if best and audition:
+    if (best and not dual_support
+            and any(c.matches_rejected and not c.is_looping and c.context_fit == "good" and c.both_models
+                    for c in ranked)
+            and _minor_boundary_edit(result.current_text, best.text)):
+        best = None
+        audition = True
+        note = "建议保留旧文：两种模型均支持原文，新候选仅改动首尾，可试听后手动选择"
+    elif (best and result.unresolved_verification and not dual_support
+          and (reason := _unresolved_audition_reason(result, best, ranked))):
+        audition = True
+        note = f"需试听：原始识别核验未决，{reason}"
+    elif best and (reason := _general_audition_reason(result, best, ranked, dual_support=dual_support)):
+        audition = True
+        note = f"需试听：{reason}"
+    elif best and audition:
         note = "需试听：原推荐已撤回，置顶候选仅有单模型支持"
     elif best:
         note = f"多路重听找到 {len(eligible)} 个新候选（优先：{best.source_label}）"
@@ -761,7 +955,9 @@ def _rank_multipass_candidates(
             cand = MultiPassCandidate(
                 text=cleaned,
                 sources=[label],
-                matches_rejected=bool(cur_norm and key == cur_norm),
+                matches_rejected=bool(
+                    cur_norm and (key == cur_norm or _is_spelling_variant_same_reading(current_text, cleaned))
+                ),
                 is_looping=looks_looping(cleaned),
             )
             by_norm[key] = cand
@@ -817,7 +1013,7 @@ def multipass_retranscribe_rows(
     include_wide: bool = True,
     targets_override=None,
 ) -> List[MultiPassRowResult]:
-    """Run batched multi-pass local re-transcription (standard + speechnorm + widened window)
+    """Run multi-pass local re-transcription (standard + speechnorm + widened window)
     loading Faster-Whisper and Qwen3-ASR at most ONCE across all rows and passes.
     """
     if not media_path or not Path(media_path).is_file():
@@ -841,7 +1037,7 @@ def multipass_retranscribe_rows(
         pass_specs.append(("wide", "扩窗±1s", 1000, True))
 
     results: List[MultiPassRowResult] = []
-    with tempfile.TemporaryDirectory(prefix="caption-multipass-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="caption-multipass-", dir=app_temp_dir()) as tmp_dir:
         folder = Path(tmp_dir)
         clips: List[dict] = []
         clip_meta: List[Tuple[int, str, str]] = []
@@ -860,13 +1056,17 @@ def multipass_retranscribe_rows(
                         f"正在提取多路原声片段 ({clip_idx + 1}/{total_clips})…",
                     )
                 wav_path = folder / f"t{t_idx:03d}-{pass_id}.wav"
+                # Avoid running speechnorm boost on near-silent clips (amplifies breath/noise into hallucinations).
+                effective_boost = boost and not (
+                    pass_id == "boost" and _is_near_silent_metrics(row_metrics.get(t_idx))
+                )
                 metrics = _extract_row_clip(
                     media_path,
                     target["start_ms"],
                     target["end_ms"],
                     wav_path,
                     pad_ms=pad_ms,
-                    boost_audio=boost,
+                    boost_audio=effective_boost,
                 )
                 if pass_id == "std":
                     row_metrics[t_idx] = metrics

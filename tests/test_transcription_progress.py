@@ -16,7 +16,7 @@ from PyQt5.QtCore import QPoint, QRect, Qt
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
-from app.core.entities import TranscribeConfig, TranscribeTask
+from app.core.entities import TranscribeConfig, TranscribeModelEnum, TranscribeTask
 from app.thread.transcript_thread import TranscriptThread
 from app.view.transcription_interface import VideoInfoCard
 
@@ -95,6 +95,31 @@ class CardProgressTests(unittest.TestCase):
 
 
 class ThreadProgressTests(unittest.TestCase):
+    def test_legacy_mono_separation_does_not_start_the_stereo_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            source.touch()
+            output = Path(directory) / "output.srt"
+            config = TranscribeConfig(
+                transcribe_model=TranscribeModelEnum.FASTER_WHISPER,
+                faster_whisper_ff_mdx_kim2=True,
+                faster_whisper_preserve_source_audio=False,
+            )
+            task = TranscribeTask(file_path=str(source), output_path=str(output), transcribe_config=config)
+            with (
+                patch("app.thread.transcript_thread.DatabaseManager"),
+                patch("app.thread.transcript_thread.ServiceUsageManager"),
+                patch("app.thread.transcript_thread.prepare_dialogue_track") as prepare,
+                patch("app.thread.transcript_thread.video2audio", return_value=True) as convert,
+                patch("app.thread.transcript_thread.transcribe", return_value=ASRData([ASRDataSeg("valid", 100, 1200)])) as decode,
+            ):
+                TranscriptThread(task).run()
+
+            self.assertTrue(output.is_file())
+            prepare.assert_not_called()
+            self.assertFalse(convert.call_args.kwargs["preserve_source_audio"])
+            self.assertFalse(decode.call_args.kwargs.get("prepared_dialogue", False))
+
     def test_actual_percent_is_forwarded_and_100_requires_saved_subtitles(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.mp4"
@@ -129,6 +154,23 @@ class ThreadProgressTests(unittest.TestCase):
 
 
 class TimestampTests(unittest.TestCase):
+    def test_native_words_keep_zero_duration_text_only_at_verified_boundaries(self):
+        from app.core.bk_asr.faster_whisper import _join_zero_duration_words
+
+        tokens = [("シ", 10, 10), ("ェ", 10, 40), ("ル", 40, 40), ("ジ", 40, 70),
+                  ("ュ", 70, 70), ("別", 70, 70), ("文", 100, 200)]
+        words = [{"word": text, "start": start / 1000, "end": end / 1000} for text, start, end in tokens]
+        native = "\n".join(
+            f"{i}\n{ASRDataSeg(text, start, end).to_srt_ts()}\n{text}\n"
+            for i, (text, start, end) in enumerate(tokens, 1)
+        )
+        first = {"words": words[:5]}
+        self.assertEqual(_join_zero_duration_words(native, [{"words": words[::-1]}]), native)
+        repaired = _join_zero_duration_words(native, [first, first, {"words": words[5:]}])
+        rows = ASRData.from_srt(repaired, layout="仅原文").segments
+        self.assertEqual([(r.text, r.start_time, r.end_time) for r in rows],
+                         [("シェル", 10, 40), ("ジュ", 40, 70), ("文", 100, 200)])
+
     def test_timing_optimization_preserves_valid_overlapping_segments(self):
         data = ASRData([
             ASRDataSeg("long phrase one", 1000, 2000),

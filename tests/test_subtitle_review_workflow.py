@@ -36,6 +36,7 @@ from app.core.bk_asr.gap_verifier import (
     TIER_DISPUTED,
     TIER_LOW_CONFIDENCE,
 )
+from app.core.bk_asr.qwen_runner import QWEN_MODEL_FOLDER
 from app.core.bk_asr.row_retranscriber import (
     MultiPassCandidate,
     MultiPassRowResult,
@@ -497,7 +498,7 @@ class ReviewAssistantUnitTests(unittest.TestCase):
             root = Path(tmp)
             media = root / "source.wav"
             media.write_bytes(b"audio")
-            qwen_dir = root / gap_verifier.MODEL_FOLDER
+            qwen_dir = root / QWEN_MODEL_FOLDER
             qwen_dir.mkdir()
             (qwen_dir / "decoder.int8.onnx").touch()
             current, next_line = "ここで待ちます。", "次の台詞です。"
@@ -679,7 +680,7 @@ class FiveStepWorkflowUITests(_IsolatedCase):
             ASRDataSeg("ああ、本当ですか？", 1100, 2100, segment_id="dialogue"),
         ]).to_json())
 
-        with patch("app.view.subtitle_review_interface.QMessageBox") as prompt_type:
+        with patch("app.components.subtitle_edit_controls.QMessageBox") as prompt_type:
             prompt = prompt_type.return_value
             translate, ignore, proceed, cancel = [object() for _ in range(4)]
             prompt.addButton.side_effect = [translate, ignore, proceed, cancel]

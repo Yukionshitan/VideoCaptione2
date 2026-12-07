@@ -10,41 +10,6 @@
     </message>
 </context>
 <context>
-    <name>DonateDialog</name>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="19"/>
-        <source>支持作者</source>
-        <translation>支持作者</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="23"/>
-        <source>感谢支持</source>
-        <translation>感謝支持</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="26"/>
-        <source>目前本人精力有限，您的支持让我有动力继续折腾这个项目！
-感谢您对开源事业的热爱与支持！</source>
-        <translation>目前本人精力有限，您的支持讓我有動力繼續折騰這個項目！
-感謝您對開源事業的熱愛與支持！</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="45"/>
-        <source>支付宝</source>
-        <translation>支付寶</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="58"/>
-        <source>微信</source>
-        <translation>微信</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="81"/>
-        <source>关闭</source>
-        <translation>關閉</translation>
-    </message>
-</context>
-<context>
     <name>DownloadDialog</name>
     <message>
         <location filename="../../app/components/WhisperCppSettingWidget.py" line="144"/>
@@ -470,35 +435,6 @@
         <location filename="../../app/view/main_window.py" line="77"/>
         <source>Settings</source>
         <translation>設置</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="99"/>
-        <source>卡卡字幕助手 -- VideoCaptioner</source>
-        <translation>卡卡字幕助手 -- VideoCaptioner</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="118"/>
-        <source>GitHub信息</source>
-        <translation>GitHub信息</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="118"/>
-        <source>VideoCaptioner 由本人在课余时间独立开发完成，目前托管在GitHub上，欢迎Star和Fork。项目诚然还有很多地方需要完善，遇到软件的问题或者BUG欢迎提交Issue。
-
- https://github.com/WEIFENG2333/VideoCaptioner</source>
-        <translation>VideoCaptioner 由本人在課餘時間獨立開發完成，目前託管在GitHub上，歡迎Star和Fork。項目誠然還有很多地方需要完善，遇到軟件的問題或者BUG歡迎提交Issue。
-
- https://github.com/WEIFENG2333/VideoCaptioner</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="125"/>
-        <source>打开 GitHub</source>
-        <translation>開啟 GitHub</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="126"/>
-        <source>支持作者</source>
-        <translation>支持作者</translation>
     </message>
 </context>
 <context>
@@ -1455,16 +1391,6 @@
         <location filename="../../app/view/task_creation_interface.py" line="164"/>
         <source>查看日志</source>
         <translation>查看日誌</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/task_creation_interface.py" line="177"/>
-        <source>捐助</source>
-        <translation>捐助</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/task_creation_interface.py" line="190"/>
-        <source>©VideoCaptioner {VERSION} • By Weifeng</source>
-        <translation>©VideoCaptioner {VERSION} • By Weifeng</translation>
     </message>
     <message>
         <location filename="../../app/view/task_creation_interface.py" line="315"/>

@@ -185,40 +185,6 @@
     </message>
 </context>
 <context>
-    <name>DonateDialog</name>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="19"/>
-        <source>支持作者</source>
-        <translation>Support the Author</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="23"/>
-        <source>感谢支持</source>
-        <translation>Thank You for Your Support</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="26"/>
-        <source>目前本人精力有限，您的支持让我有动力继续折腾这个项目！
-感谢您对开源事业的热爱与支持！</source>
-        <translation>I currently have limited energy, and your support motivates me to continue working on this project! Thank you for your love and support for the open-source cause!</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="45"/>
-        <source>支付宝</source>
-        <translation>Alipay</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="58"/>
-        <source>微信</source>
-        <translation>WeChat</translation>
-    </message>
-    <message>
-        <location filename="../../app/components/DonateDialog.py" line="81"/>
-        <source>关闭</source>
-        <translation>Close</translation>
-    </message>
-</context>
-<context>
     <name>DownloadDialog</name>
     <message>
         <location filename="../../app/components/WhisperCppSettingWidget.py" line="144"/>
@@ -657,35 +623,6 @@
         <location filename="../../app/view/main_window.py" line="77"/>
         <source>Settings</source>
         <translation>Settings</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="99"/>
-        <source>卡卡字幕助手 -- VideoCaptioner</source>
-        <translation>VideoCaptioner -- Subtitle Assistant</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="118"/>
-        <source>GitHub信息</source>
-        <translation>GitHub Information</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="118"/>
-        <source>VideoCaptioner 由本人在课余时间独立开发完成，目前托管在GitHub上，欢迎Star和Fork。项目诚然还有很多地方需要完善，遇到软件的问题或者BUG欢迎提交Issue。
-
- https://github.com/WEIFENG2333/VideoCaptioner</source>
-        <translation>VideoCaptioner is independently developed by me in my spare time and is currently hosted on GitHub. You are welcome to Star and Fork. There are indeed many areas that need improvement in the project. If you encounter any software issues or bugs, please feel free to submit an Issue.
-
- https://github.com/WEIFENG2333/VideoCaptioner</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="125"/>
-        <source>打开 GitHub</source>
-        <translation>Open GitHub</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/main_window.py" line="126"/>
-        <source>支持作者</source>
-        <translation>Support the Author</translation>
     </message>
 </context>
 <context>
@@ -1919,29 +1856,9 @@ Note: When using a small LLM model, it is recommended to keep the script within 
         <translation>Please enter audio/video file path or URL</translation>
     </message>
     <message>
-        <location filename="../../app/view/task_creation_interface.py" line="194"/>
-        <source>© 2024 VideoCaptioner • By Weifeng</source>
-        <translation type="obsolete">© 2024 VideoCaptioner • By Weifeng</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/task_creation_interface.py" line="95"/>
-        <source>字幕修正+翻译</source>
-        <translation type="obsolete">Translation</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/task_creation_interface.py" line="95"/>
-        <source>使用AI大模型进行字幕翻译（包含修正过程）</source>
-        <translation type="obsolete">Use AI large model for subtitle translation (including correction process)</translation>
-    </message>
-    <message>
         <location filename="../../app/view/task_creation_interface.py" line="164"/>
         <source>查看日志</source>
         <translation>View Logs</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/task_creation_interface.py" line="190"/>
-        <source>©VideoCaptioner {VERSION} • By Weifeng</source>
-        <translation>©VideoCaptioner {VERSION} • By Weifeng</translation>
     </message>
     <message>
         <location filename="../../app/view/task_creation_interface.py" line="315"/>
@@ -1952,11 +1869,6 @@ Note: When using a small LLM model, it is recommended to keep the script within 
         <location filename="../../app/view/task_creation_interface.py" line="378"/>
         <source>建议配置cookies.txt文件，以可以下载高清视频</source>
         <translation type="obsolete">It is recommended to configure cookies.txt file to download HD videos</translation>
-    </message>
-    <message>
-        <location filename="../../app/view/task_creation_interface.py" line="177"/>
-        <source>捐助</source>
-        <translation>Donate</translation>
     </message>
     <message>
         <location filename="../../app/view/task_creation_interface.py" line="315"/>

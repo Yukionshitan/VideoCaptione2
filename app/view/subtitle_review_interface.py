@@ -16,8 +16,8 @@ import subprocess
 import sys
 from typing import Any, List, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import QEvent, QItemSelectionModel, Qt, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QBrush, QFont, QKeySequence
+from PyQt5.QtCore import QEvent, QItemSelectionModel, QModelIndex, QSignalBlocker, Qt, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QBrush, QFont, QFontMetrics, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemDelegate,
     QAbstractItemView,
@@ -60,8 +60,13 @@ from qfluentwidgets import (
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
 from app.components.audition_controller import AuditionController
+from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.components.gap_review_dialog import GapReviewThread
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
+from app.components.subtitle_edit_controls import (
+    bind_subtitle_edit_shortcuts, confirm_batch_subtitle_delete, confirm_subtitle_output,
+    prompt_shift_subtitle_rows,
+)
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -100,6 +105,7 @@ from app.core.bk_asr.row_retranscriber import (
     MultiPassRowResult,
     RowRetranscribeResult,
     relisten_span_key,
+    with_verification_spans,
 )
 from app.core.bk_asr.gap_verifier import GapReviewCue
 from app.core.entities import OutputSubtitleFormatEnum, SupportedSubtitleFormats
@@ -166,6 +172,9 @@ from app.core.utils.video_utils import is_audio_only_media
 from app.thread.retranslate_rows_thread import RetranslateRowsThread
 
 
+_CURRENT_AUDIO = object()
+
+
 def _fmt_ms_short(ms: int) -> str:
     ms = max(0, int(ms))
     total_s = ms // 1000
@@ -223,6 +232,8 @@ class SubtitleReviewInterface(QWidget):
         self.review_service = workspace.review_service
 
         self._queue_filter = "all"
+        self._compact_review = False
+        self._table_visible_before_compact = True
         self._merged_repetition_dismissals = {}
         self._queue_refresh_pending = False
         self._syncing_selection = False
@@ -252,6 +263,7 @@ class SubtitleReviewInterface(QWidget):
         self._compare_worker: Optional[CompareCandidatesThread] = None
         self._loaded_verifier_path: Optional[str] = None
         self._last_bottom_error: str = ""
+        self._multipass_audio_signature = None
         self._owns_audition_controller = audition_controller is None
         self.audition_controller = audition_controller or AuditionController(
             self.workspace, self, prefix="caption-review-audition-"
@@ -264,6 +276,7 @@ class SubtitleReviewInterface(QWidget):
         self._init_ui()
         self._setup_signals()
         self._sync_processing_controls()
+        self._sync_original_audio_checkbox()
         self._refresh_confirm_action_text()
         self._refresh_save_state_label()
         self._reload_persisted_relisten_cache(refresh_inspector=False)
@@ -291,6 +304,7 @@ class SubtitleReviewInterface(QWidget):
 
         self._setup_command_bar()
         self._setup_filter_bar()
+        self._setup_compact_review_actions()
         self._setup_splitter_workspace()
         self._setup_bottom_bar()
         self._apply_theme_style()
@@ -314,6 +328,9 @@ class SubtitleReviewInterface(QWidget):
         export_all_action = Action(FIF.LAYOUT, self.tr("导出全部排布 (.srt)"))
         export_all_action.triggered.connect(self.on_export_all_layouts_clicked)
         save_menu.addAction(export_all_action)
+        export_pack = Action(FIF.SHARE, self.tr("导出外部核查包"), self)
+        export_pack.triggered.connect(self.export_agent_review_pack)
+        save_menu.addAction(export_pack)
 
         self.save_button = TransparentDropDownPushButton(self.tr("导出"), self, FIF.SAVE)
         self.save_button.setMenu(save_menu)
@@ -373,54 +390,12 @@ class SubtitleReviewInterface(QWidget):
         self.batch_relisten_button.clicked.connect(self.open_batch_relisten_picker)
         bar_layout.addWidget(self.batch_relisten_button)
 
-        agent_menu = RoundMenu(parent=self)
-        self.agent_run_cli_action = Action(FIF.PLAY, self.tr("自动运行 Agent 裁判（高置信自动落表）"))
-        self.agent_run_cli_action.triggered.connect(self.start_agent_cli_review)
-        agent_menu.addAction(self.agent_run_cli_action)
-
-        self.agent_export_pack_action = Action(FIF.SHARE, self.tr("导出核查包（给对话里的 Antigravity / Codex）"))
-        self.agent_export_pack_action.triggered.connect(self.export_agent_review_pack)
-        agent_menu.addAction(self.agent_export_pack_action)
-
-        self.agent_import_decisions_action = Action(FIF.DOWNLOAD, self.tr("导入并应用裁决 (decisions.json)"))
-        self.agent_import_decisions_action.triggered.connect(lambda: self.import_agent_decisions())
-        agent_menu.addAction(self.agent_import_decisions_action)
-
-        self.agent_choose_decisions_action = Action(FIF.FOLDER, self.tr("选择其他裁决文件"))
-        self.agent_choose_decisions_action.triggered.connect(lambda: self.import_agent_decisions(choose_file=True))
-        agent_menu.addAction(self.agent_choose_decisions_action)
-
-        agent_menu.addSeparator()
-
-        self.agent_undo_action = Action(FIF.HISTORY, self.tr("撤销上次 Agent 批改"))
-        self.agent_undo_action.setEnabled(False)
-        self.agent_undo_action.triggered.connect(self.undo_last_agent_review)
-        agent_menu.addAction(self.agent_undo_action)
-
-        self.agent_config_action = Action(FIF.SETTING, self.tr("配置 Agent 后端 (Codex / Antigravity / Claude)"))
-        self.agent_config_action.triggered.connect(self.open_agent_review_config)
-        agent_menu.addAction(self.agent_config_action)
-
-        self.agent_review_button = TransparentDropDownPushButton(
-            self.tr("Agent 裁判"), self.command_bar, FIF.ROBOT
-        )
-        self.agent_review_button.setMenu(agent_menu)
-        self.agent_review_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.agent_review_button, 12)
-        self.agent_review_button.setToolTip(
-            self.tr("默认核查未处理的高优先项；也可在核查清单或字幕表多选后定向裁判，支持一键撤销。")
-        )
-        bar_layout.addWidget(self.agent_review_button)
-
-        self.undo_agent_btn = TransparentPushButton(
-            FIF.HISTORY, self.tr("撤销 Agent 批改"), self.command_bar
-        )
-        self.undo_agent_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.undo_agent_btn, 12)
-        self.undo_agent_btn.setToolTip(self.tr("恢复到上次 Agent 自动落表前的完整字幕状态"))
-        self.undo_agent_btn.clicked.connect(self.undo_last_agent_review)
-        self.undo_agent_btn.hide()
-        bar_layout.addWidget(self.undo_agent_btn)
+        self.adopt_all_corrected_btn = TransparentPushButton(FIF.ACCEPT, self.tr("采纳全部校正原文"), self.command_bar)
+        self.adopt_all_corrected_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.adopt_all_corrected_btn, 12)
+        self.adopt_all_corrected_btn.setEnabled(False)
+        self.adopt_all_corrected_btn.clicked.connect(self.adopt_all_corrected_rows)
+        bar_layout.addWidget(self.adopt_all_corrected_btn)
 
         self.translate_untranslated_btn = TransparentPushButton(
             FIF.SYNC, self.tr("补翻未译行"), self.command_bar
@@ -431,7 +406,27 @@ class SubtitleReviewInterface(QWidget):
         self.translate_untranslated_btn.hide()
         bar_layout.addWidget(self.translate_untranslated_btn)
 
+        self.link_video_button = TransparentPushButton(FIF.LINK, self.tr("关联视频"), self.command_bar)
+        self.link_video_button.clicked.connect(self._link_audition_media)
+        self.link_video_button.hide()
+        bar_layout.addWidget(self.link_video_button)
+
+        self.output_layout_menu = RoundMenu(parent=self.command_bar)
+        for label in ("原文在上", "译文在上", "仅原文", "仅译文"):
+            choice = Action(text=self.tr(label))
+            choice.triggered.connect(lambda _checked, layout=label: self._set_delivery_layout(layout))
+            self.output_layout_menu.addAction(choice)
+        self.output_layout_button = TransparentDropDownPushButton(
+            cfg.subtitle_layout.value, self.command_bar, FIF.LAYOUT
+        )
+        self.output_layout_button.setToolTip(self.tr("当前导出与合成使用的字幕排布"))
+        self.output_layout_button.setMenu(self.output_layout_menu)
+        bar_layout.addWidget(self.output_layout_button)
+
         bulk_menu = RoundMenu(parent=self.command_bar)
+        find_action = Action(FIF.SEARCH, self.tr("查找、替换或跳转（Ctrl+F）"))
+        find_action.triggered.connect(lambda: self.find_subtitle_shortcut.activated.emit())
+        bulk_menu.addAction(find_action)
         self.shadow_report_action = Action(FIF.DOCUMENT, self.tr("查看完整异常报告"), self)
         self.shadow_report_action.triggered.connect(self.open_shadow_verifier_dialog)
         bulk_menu.addAction(self.shadow_report_action)
@@ -442,11 +437,6 @@ class SubtitleReviewInterface(QWidget):
 
         bulk_menu.addSeparator()
 
-        self.adopt_all_action = Action(FIF.ACCEPT, self.tr("采纳全部校正原文"), self)
-        self.adopt_all_action.setEnabled(False)
-        self.adopt_all_action.triggered.connect(self.adopt_all_corrected_rows)
-        bulk_menu.addAction(self.adopt_all_action)
-
         ignore_vocals = Action(FIF.MUTE, self.tr("标记重复拟声为免译"), self)
         ignore_vocals.triggered.connect(self.ignore_vocal_loops)
         bulk_menu.addAction(ignore_vocals)
@@ -455,6 +445,20 @@ class SubtitleReviewInterface(QWidget):
         self.fold_secondary_asr_action.setCheckable(True)
         self.fold_secondary_asr_action.triggered.connect(lambda _checked: self._populate_queue_table())
         bulk_menu.addAction(self.fold_secondary_asr_action)
+
+        run_review = Action(FIF.PLAY, self.tr("运行外部核查（高置信裁决自动应用）"), self)
+        run_review.triggered.connect(self.start_agent_cli_review)
+        bulk_menu.addAction(run_review)
+        import_review = Action(FIF.DOWNLOAD, self.tr("导入核查裁决…"), self)
+        import_review.triggered.connect(lambda: self.import_agent_decisions(choose_file=True))
+        bulk_menu.addAction(import_review)
+        configure_review = Action(FIF.SETTING, self.tr("配置外部核查工具"), self)
+        configure_review.triggered.connect(self.open_agent_review_config)
+        bulk_menu.addAction(configure_review)
+        self.agent_undo_action = Action(FIF.HISTORY, self.tr("撤销上次外部核查修改"), self)
+        self.agent_undo_action.setEnabled(False)
+        self.agent_undo_action.triggered.connect(self.undo_last_agent_review)
+        bulk_menu.addAction(self.agent_undo_action)
 
         self.bulk_review_btn = TransparentDropDownPushButton(self.tr("更多工具"), self.command_bar, FIF.MORE)
         self.bulk_review_btn.setMenu(bulk_menu)
@@ -532,6 +536,42 @@ class SubtitleReviewInterface(QWidget):
 
         self.main_layout.addWidget(self.filter_bar)
 
+    def _setup_compact_review_actions(self):
+        self.compact_review_bar = QWidget(self)
+        row = QHBoxLayout(self.compact_review_bar)
+        row.setContentsMargins(0, 0, 0, 0)
+        actions = (
+            (FIF.VOLUME, self.tr("试听"), self._audition_selected_item),
+            (FIF.SYNC, self.tr("重译"), self._retranslate_selected_item_row),
+            (FIF.DOWN, self.tr("下一条待审"), self._next_review_item),
+        )
+        for icon, label, callback in actions:
+            button = PushButton(icon, label, self.compact_review_bar)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        row.addStretch(1)
+        self.compact_review_bar.hide()
+        self.main_layout.addWidget(self.compact_review_bar)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "subtitle_table") or not hasattr(self, "compact_review_bar"):
+            return
+        compact = self.window().height() < 650
+        if compact != self._compact_review:
+            if compact:
+                self._table_visible_before_compact = not self.subtitle_table.isHidden()
+            self._compact_review = compact
+            self.compact_review_bar.setVisible(compact)
+            self._set_subtitle_table_visible(not compact and self._table_visible_before_compact)
+
+    def _next_review_item(self):
+        if self.is_processing or not self._visible_items:
+            return
+        row = (self.queue_table.currentRow() + 1) % len(self._visible_items)
+        self.queue_table.setCurrentCell(row, 0)
+        self.queue_table.scrollToItem(self.queue_table.item(row, 0))
+
     def _setup_splitter_workspace(self) -> None:
         self.vertical_splitter = QSplitter(Qt.Vertical, self)
         self.vertical_splitter.setChildrenCollapsible(False)
@@ -545,8 +585,9 @@ class SubtitleReviewInterface(QWidget):
         self.subtitle_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.subtitle_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
         self.subtitle_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Fixed)
-        self.subtitle_table.setColumnWidth(0, 124)
-        self.subtitle_table.setColumnWidth(1, 114)
+        time_width = QFontMetrics(mono_font(12)).horizontalAdvance("00:00:00.000") + 42
+        self.subtitle_table.setColumnWidth(0, time_width)
+        self.subtitle_table.setColumnWidth(1, time_width)
         self.subtitle_table.verticalHeader().setVisible(True)
         self.subtitle_table.verticalHeader().setDefaultAlignment(Qt.AlignCenter)
         self.subtitle_table.verticalHeader().setDefaultSectionSize(44)
@@ -639,7 +680,7 @@ class SubtitleReviewInterface(QWidget):
         qhdr.setSectionResizeMode(2, QHeaderView.Interactive)
         qhdr.setSectionResizeMode(3, QHeaderView.Stretch)
         self.queue_table.setColumnWidth(0, 86)
-        self.queue_table.setColumnWidth(1, 68)
+        self.queue_table.setColumnWidth(1, 98)
         self.queue_table.setColumnWidth(2, 140)
         apply_table_polish(self.queue_table, radius=RADIUS_MD)
         self.queue_table.itemSelectionChanged.connect(self._on_queue_selection_changed)
@@ -695,7 +736,6 @@ class SubtitleReviewInterface(QWidget):
         self.batch_clear_note_btn = PushButton(FIF.CHECKBOX, self.tr("批量标记已复核"), self.batch_actions_widget)
         self.batch_retranslate_btn = PushButton(FIF.SYNC, self.tr("批量重译"), self.batch_actions_widget)
         self.batch_relisten_queue_btn = PushButton(FIF.MICROPHONE, self.tr("批量重听"), self.batch_actions_widget)
-        self.batch_agent_btn = TransparentPushButton(FIF.ROBOT, self.tr("Agent 裁判选中项"), self.batch_actions_widget)
         self.batch_ignore_btn = TransparentPushButton(FIF.MUTE, self.tr("批量标为免译"), self.batch_actions_widget)
         self.batch_dismiss_btn = TransparentPushButton(FIF.CLOSE, self.tr("批量忽略"), self.batch_actions_widget)
         self.batch_delete_btn = TransparentPushButton(FIF.DELETE, self.tr("批量删除行"), self.batch_actions_widget)
@@ -707,7 +747,6 @@ class SubtitleReviewInterface(QWidget):
             self.batch_clear_note_btn,
             self.batch_retranslate_btn,
             self.batch_relisten_queue_btn,
-            self.batch_agent_btn,
             self.batch_ignore_btn,
             self.batch_dismiss_btn,
             self.batch_delete_btn,
@@ -722,7 +761,6 @@ class SubtitleReviewInterface(QWidget):
         self.batch_clear_note_btn.clicked.connect(self.clear_selected_queue_notes)
         self.batch_retranslate_btn.clicked.connect(self.retranslate_selected_queue_items)
         self.batch_relisten_queue_btn.clicked.connect(self.retranscribe_selected_queue_items)
-        self.batch_agent_btn.clicked.connect(lambda: self.start_agent_cli_review(queue_only=True))
         self.batch_ignore_btn.clicked.connect(self.ignore_selected_queue_items)
         self.batch_dismiss_btn.clicked.connect(self.dismiss_selected_queue_items)
         self.batch_delete_btn.clicked.connect(self.delete_selected_queue_items)
@@ -752,6 +790,8 @@ class SubtitleReviewInterface(QWidget):
         ins_layout.addWidget(self.detail_title_label)
 
         self.detail_reason_label = CaptionLabel("", self.single_inspector_widget)
+        self.detail_reason_label.setTextFormat(Qt.PlainText)
+        self.detail_reason_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.detail_reason_label.setWordWrap(True)
         ins_layout.addWidget(self.detail_reason_label)
 
@@ -790,37 +830,6 @@ class SubtitleReviewInterface(QWidget):
         self.gap_editor_row.hide()
         ins_layout.addWidget(self.gap_editor_row)
 
-        # Agent medium/low-confidence advisory panel (shown only when Agent deferred this item to human)
-        self.agent_advisory_panel = QFrame(self.single_inspector_widget)
-        self.agent_advisory_panel.setObjectName("ReviewAgentAdvisoryPanel")
-        self.agent_advisory_panel.setAttribute(Qt.WA_StyledBackground, True)
-        adv_layout = QVBoxLayout(self.agent_advisory_panel)
-        adv_layout.setContentsMargins(10, 6, 10, 6)
-        adv_layout.setSpacing(4)
-        self.agent_advisory_title = CaptionLabel("", self.agent_advisory_panel)
-        self.agent_advisory_title.setObjectName("ReviewAgentAdvisoryTitle")
-        self.agent_advisory_title.setWordWrap(True)
-        self.agent_advisory_body = CaptionLabel("", self.agent_advisory_panel)
-        self.agent_advisory_body.setObjectName("ReviewAgentAdvisoryBody")
-        self.agent_advisory_body.setWordWrap(True)
-        self.agent_advisory_body.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        adv_btn_row = QHBoxLayout()
-        adv_btn_row.setContentsMargins(0, 2, 0, 0)
-        adv_btn_row.setSpacing(6)
-        self.agent_adopt_advisory_btn = PushButton(
-            FIF.ACCEPT, self.tr("采纳此 Agent 建议"), self.agent_advisory_panel
-        )
-        self.agent_adopt_advisory_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
-        setFont(self.agent_adopt_advisory_btn, 11)
-        self.agent_adopt_advisory_btn.clicked.connect(self._adopt_selected_agent_advisory)
-        adv_btn_row.addWidget(self.agent_adopt_advisory_btn)
-        adv_btn_row.addStretch(1)
-        adv_layout.addWidget(self.agent_advisory_title)
-        adv_layout.addWidget(self.agent_advisory_body)
-        adv_layout.addLayout(adv_btn_row)
-        self.agent_advisory_panel.hide()
-        ins_layout.addWidget(self.agent_advisory_panel)
-
         # Chinese context comparison advisory panel (read-only)
         self.compare_box = QFrame(self.single_inspector_widget)
         self.compare_box.setObjectName("ReviewCompareBox")
@@ -829,7 +838,7 @@ class SubtitleReviewInterface(QWidget):
         cmp_layout.setContentsMargins(10, 6, 10, 6)
         cmp_layout.setSpacing(4)
         self.compare_result_label = CaptionLabel(
-            self.tr("点下方「中文对比」可结合前后中文语境查看两版差异，或点「多路重听」重新听原声。"),
+            self.tr("点下方「中文对比」可结合前后中文语境查看两版差异，或点「多路重听」复核识别。"),
             self.compare_box,
         )
         self.compare_result_label.setWordWrap(True)
@@ -857,6 +866,11 @@ class SubtitleReviewInterface(QWidget):
         self.boost_audio_checkbox.setChecked(False)
         audio_opt_row.addWidget(self.context_preview_checkbox)
         audio_opt_row.addWidget(self.boost_audio_checkbox)
+        self.original_audio_checkbox = CheckBox(self.tr("试听原声轨"), self.single_inspector_widget)
+        self.original_audio_checkbox.setToolTip(self.tr("项目有分离人声时，勾选可改听原声"))
+        self.original_audio_checkbox.setVisible(False)
+        self.original_audio_checkbox.toggled.connect(self.audition_controller.set_use_original_audio)
+        audio_opt_row.addWidget(self.original_audio_checkbox)
         audio_opt_row.addStretch(1)
         ins_layout.addLayout(audio_opt_row)
 
@@ -1006,7 +1020,6 @@ class SubtitleReviewInterface(QWidget):
         primary = rgba_css(DesignTokens.text_primary())
         info_pal = DesignTokens.semantic("info")
         accent_pal = DesignTokens.semantic("accent")
-        warn_pal = DesignTokens.semantic("warning")
         card_bg = rgba_css(DesignTokens.surface_card())
         divider = rgba_css(DesignTokens.divider())
         self.vertical_splitter.setStyleSheet(
@@ -1037,15 +1050,6 @@ class SubtitleReviewInterface(QWidget):
             f"}}"
         )
         self.compare_result_label.setStyleSheet(f"color: {primary}; font-size: 12px;")
-        self.agent_advisory_panel.setStyleSheet(
-            f"#ReviewAgentAdvisoryPanel {{"
-            f"  background-color: {rgba_css(warn_pal['bg'])};"
-            f"  border: 1px solid {rgba_css(warn_pal['border'])};"
-            f"  border-radius: {RADIUS_MD}px;"
-            f"}}"
-            f"QLabel#ReviewAgentAdvisoryTitle {{ color: {rgba_css(warn_pal['text'])}; font-size: 12px; font-weight: 600; }}"
-            f"QLabel#ReviewAgentAdvisoryBody {{ color: {primary}; font-size: 12px; }}"
-        )
         self.multipass_panel.setStyleSheet(
             f"#ReviewMultiPassPanel {{"
             f"  background-color: {rgba_css(accent_pal['bg'])};"
@@ -1077,6 +1081,7 @@ class SubtitleReviewInterface(QWidget):
         self.subtitle_table.clicked.connect(lambda idx: self._on_subtitle_row_changed(idx))
         self.workspace.project_about_to_change.connect(self._commit_subtitle_editor)
         self.workspace.project_loaded.connect(self._on_workspace_project_loaded)
+        self.workspace.project_context_loaded.connect(self._sync_original_audio_checkbox)
         self.workspace.shadow_report_changed.connect(self._refresh_queue)
         self.workspace.gap_scan_changed.connect(self._on_gap_review_changed)
         self.workspace.review_state_changed.connect(self._refresh_queue)
@@ -1092,10 +1097,13 @@ class SubtitleReviewInterface(QWidget):
         cfg.soft_subtitle.valueChanged.connect(self._refresh_confirm_action_text)
         cfg.need_video.valueChanged.connect(self._refresh_confirm_action_text)
         cfg.auto_save_on_exit.valueChanged.connect(self._refresh_save_state_label)
+        cfg.subtitle_layout.valueChanged.connect(self._refresh_delivery_layout_button)
+        bind_subtitle_edit_shortcuts(self)
 
         self.audition_controller.state_changed.connect(self._on_audition_state_changed)
         self.audition_controller.playback_error.connect(self._on_audition_error)
         self.audition_controller.missing_audio.connect(self._show_missing_audio)
+        self.audition_controller.use_original_audio_changed.connect(self._sync_original_audio_checkbox)
 
         self._audition_shortcut = QShortcut(QKeySequence("Alt+P"), self)
         self._audition_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
@@ -1121,10 +1129,20 @@ class SubtitleReviewInterface(QWidget):
         host = self.parentWidget()
         return bool(host is not None and host.isVisible())
 
+    def _sync_original_audio_checkbox(self, *_args) -> None:
+        has_dialogue = self.audition_controller.has_dialogue_track()
+        self.original_audio_checkbox.setVisible(has_dialogue)
+        checked = self.audition_controller.use_original_audio if has_dialogue else False
+        if self.original_audio_checkbox.isChecked() != checked:
+            prev = self.original_audio_checkbox.blockSignals(True)
+            self.original_audio_checkbox.setChecked(checked)
+            self.original_audio_checkbox.blockSignals(prev)
+
     def on_activated(self) -> None:
         """Refresh the shared project on entry to subtitle review."""
         self._tab_active = True
         self.update_empty_state()
+        self._sync_original_audio_checkbox()
         self._refresh_confirm_action_text()
         sub_path = self.workspace.subtitle_path
         self._reload_persisted_relisten_cache(refresh_inspector=False)
@@ -1202,11 +1220,17 @@ class SubtitleReviewInterface(QWidget):
         self._multipass_cache.clear()
         self._persisted_relisten_cache = {}
         self._multipass_target = None
+        self._multipass_audio_signature = None
+        self.audition_controller.set_use_original_audio(False)
         self.stop_audition()
         self.update_empty_state()
-        self._refresh_confirm_action_text()
         self._refresh_save_state_label()
         self._sync_agent_undo_controls()
+        if self._is_tab_sleeping():
+            self._queue_refresh_pending = True
+            return
+        self._sync_original_audio_checkbox()
+        self._refresh_confirm_action_text()
         self._reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
 
@@ -1233,25 +1257,80 @@ class SubtitleReviewInterface(QWidget):
     def update_empty_state(self) -> None:
         self.empty_state.setVisible(self.model.rowCount() == 0)
 
-    def _is_subtitle_only_delivery(self) -> bool:
-        if cfg.soft_subtitle.value:
-            return True
-        media_path = (
-            self.workspace.pending_synthesis[0]
-            if self.workspace.pending_synthesis
-            else (getattr(self.workspace.task, "video_path", None) or self.workspace.audition_media_path)
-        )
-        return bool(media_path and is_audio_only_media(media_path))
+    def _delivery_media(self):
+        if self.workspace.pending_synthesis:
+            return self.workspace.pending_synthesis[0]
+        return (getattr(self.workspace.task, "video_path", None)
+                or self.workspace.audition_media_path
+                or (self._resolve_audition_media() if self.workspace.subtitle_path else None))
+
+    def _is_subtitle_only_delivery(self, media_path=None) -> bool:
+        media_path = media_path or self._delivery_media()
+        return cfg.soft_subtitle.value or not media_path or is_audio_only_media(media_path)
+
+    @pyqtSlot(object)
+    def _refresh_delivery_layout_button(self, layout):
+        self.output_layout_button.setText(str(layout))
+
+    def _set_delivery_layout(self, layout):
+        cfg.set(cfg.subtitle_layout, layout)
+        sub_config = getattr(self.workspace.task, "subtitle_config", None)
+        if sub_config is not None:
+            sub_config.subtitle_layout = layout
+        signalBus.subtitle_layout_changed.emit(layout)
+
+    def review_position(self) -> dict:
+        row = self.subtitle_table.currentIndex().row()
+        return {
+            "row": row, "segment": self.workspace.segment_id_for_key(str(row + 1)) if row >= 0 else "",
+            "item": self._selected_item.item_id if self._selected_item else "",
+            "filter": self._queue_filter, "high_only": self.high_priority_only_checkbox.isChecked(),
+            "hide_low": self.hide_low_risk_checkbox.isChecked(),
+            "hide_dismissed": self.hide_dismissed_checkbox.isChecked(),
+            "layout": cfg.subtitle_layout.value,
+        }
+
+    def restore_review_position(self, saved: dict) -> None:
+        if not saved:
+            return
+        layout = saved.get("layout")
+        if layout in ("原文在上", "译文在上", "仅原文", "仅译文"):
+            self._set_delivery_layout(layout)
+        filters_changed = False
+        for control, field in ((self.high_priority_only_checkbox, "high_only"),
+                               (self.hide_low_risk_checkbox, "hide_low"),
+                               (self.hide_dismissed_checkbox, "hide_dismissed")):
+            if type(saved.get(field)) is bool and control.isChecked() != saved[field]:
+                with QSignalBlocker(control):
+                    control.setChecked(saved[field])
+                filters_changed = True
+        mode = str(saved.get("filter") or "all")
+        if filters_changed or mode != self._queue_filter:
+            self._set_queue_filter(mode)
+        selected = next((i for i, item in enumerate(self._visible_items) if item.item_id == saved.get("item")), -1)
+        if selected >= 0:
+            self.queue_table.setCurrentCell(selected, 0)
+            self.queue_table.scrollToItem(self.queue_table.item(selected, 0))
+            return
+        row = self.workspace.row_index_for_segment(str(saved.get("segment") or ""))
+        if row < 0 and type(saved.get("row")) is int:
+            row = saved["row"]
+        if 0 <= row < self.model.rowCount():
+            index = self.model.index(row, 2)
+            self.subtitle_table.setCurrentIndex(index)
+            self.subtitle_table.scrollTo(index)
 
     def _refresh_confirm_action_text(self, *_) -> None:
+        media_path = self._delivery_media()
+        self.link_video_button.setVisible(bool(self.workspace.subtitle_path and not media_path))
         if self.workspace.batch_review_file_path:
             self.confirm_synthesis_btn.setText(self.tr("保存并继续此批量任务"))
             return
-        soft_mode = self._is_subtitle_only_delivery()
-        auto_video = bool(cfg.need_video.value)
-        if soft_mode:
+        if not media_path:
+            text = self.tr("保存字幕")
+        elif self._is_subtitle_only_delivery(media_path):
             text = self.tr("确认字幕并完成")
-        elif auto_video:
+        elif cfg.need_video.value:
             text = self.tr("确认并合成视频")
         else:
             text = self.tr("保存并前往合成")
@@ -1278,7 +1357,9 @@ class SubtitleReviewInterface(QWidget):
         self.save_state_label.setStyleSheet(f"color: {color}; font-size: 11px; padding-right: 4px;")
 
     def _toggle_subtitle_table_visible(self) -> None:
-        show = self.subtitle_table.isHidden()
+        self._set_subtitle_table_visible(self.subtitle_table.isHidden())
+
+    def _set_subtitle_table_visible(self, show):
         self.subtitle_table.setVisible(show)
         self.toggle_table_btn.setText(self.tr("收起全片表") if show else self.tr("展开全片表"))
         self.toggle_table_btn.setIcon(FIF.UP if show else FIF.DOWN)
@@ -1291,8 +1372,8 @@ class SubtitleReviewInterface(QWidget):
             self.command_bar,
             self.batch_selection_panel,
             self.detail_actions_widget,
+            self.compact_review_bar,
             self.multipass_panel,
-            self.agent_advisory_panel,
         ):
             widget.setEnabled(not busy)
         self.subtitle_table.setEditTriggers(
@@ -1349,15 +1430,15 @@ class SubtitleReviewInterface(QWidget):
         self._populate_queue_table()
 
     def _refresh_queue(self) -> None:
-        if self._is_tab_sleeping():
+        if self.workspace.replacing_project_rows or self._is_tab_sleeping():
             self._queue_refresh_pending = True
             return
         self._queue_refresh_pending = False
         self._all_items = self.review_service.build_queue(scope=self._review_scope)
         self._include_agent_advisories()
         counts = self.model.review_counts()
-        self.adopt_all_action.setEnabled(counts["corrected"] > 0)
-        self.adopt_all_action.setText(
+        self.adopt_all_corrected_btn.setEnabled(counts["corrected"] > 0)
+        self.adopt_all_corrected_btn.setText(
             self.tr(f"采纳全部校正原文 ({counts['corrected']})")
             if counts["corrected"] > 0
             else self.tr("采纳全部校正原文")
@@ -1558,6 +1639,7 @@ class SubtitleReviewInterface(QWidget):
 
                 ts_cell = QTableWidgetItem(_fmt_ms_short(item.start_ms))
                 ts_cell.setFont(m_font)
+                ts_cell.setToolTip(_fmt_ms_short(item.start_ms) + " – " + _fmt_ms_short(item.end_ms))
                 ts_cell.setTextAlignment(Qt.AlignCenter)
                 self.queue_table.setItem(r, 1, ts_cell)
 
@@ -1766,9 +1848,6 @@ class SubtitleReviewInterface(QWidget):
         self.batch_retranslate_btn.setVisible(bool(editable_rows))
         self.batch_relisten_queue_btn.setText(self.tr(f"批量重听 ({len(editable_rows)})"))
         self.batch_relisten_queue_btn.setVisible(bool(editable_rows))
-        agent_count = len(self._agent_eligible_queue_items(items))
-        self.batch_agent_btn.setText(self.tr(f"Agent 裁判选中项 ({agent_count})"))
-        self.batch_agent_btn.setVisible(agent_count > 0)
         self.batch_ignore_btn.setText(self.tr(f"批量标为免译 ({len(editable_rows)})"))
         self.batch_ignore_btn.setVisible(bool(editable_rows))
         self.batch_dismiss_btn.setText(self.tr(f"批量忽略 ({dismissable_cnt})"))
@@ -1798,7 +1877,11 @@ class SubtitleReviewInterface(QWidget):
         self._selected_item = item
         self._syncing_selection = True
         try:
-            self.locate_subtitle_at(item.start_ms, item.segment_id, row_hint=item.row_index)
+            if item.is_verification_region:
+                self.subtitle_table.clearSelection()
+                self.subtitle_table.setCurrentIndex(QModelIndex())
+            else:
+                self.locate_subtitle_at(item.start_ms, item.segment_id, row_hint=item.row_index)
         finally:
             self._syncing_selection = False
         self._update_inspector(
@@ -1827,7 +1910,7 @@ class SubtitleReviewInterface(QWidget):
             title=f"第 {row + 1} 行 · 手动选中复查 ({dur_s:.1f}s / {n_chars}字){status_hint}",
             plain_reason=(
                 f"时长 {dur_s:.1f} 秒，原文 {n_chars} 字。"
-                "试听觉得不是字幕上的意思？直接点下方「不是这个意思 · 多路重听」，或一键删行 / 标为免译 / 标为待核对。"
+                "试听觉得不是字幕上的意思？直接点下方「多路重听」，或一键删行 / 标为免译 / 标为待核对。"
             ),
             start_ms=start_ms,
             end_ms=end_ms,
@@ -1876,7 +1959,12 @@ class SubtitleReviewInterface(QWidget):
         keys = list(self.model._data.keys())
         if not keys:
             return [], []
-        if 0 <= item.row_index < len(keys):
+        if item.is_verification_region:
+            before_rows = [idx for idx, k in enumerate(keys)
+                           if int(self.model._data[k]["end_time"]) <= item.start_ms][-window:]
+            after_rows = [idx for idx, k in enumerate(keys)
+                          if int(self.model._data[k]["start_time"]) >= item.end_ms][:window]
+        elif 0 <= item.row_index < len(keys):
             before_rows = range(max(0, item.row_index - window), item.row_index)
             after_rows = range(item.row_index + 1, min(len(keys), item.row_index + 1 + window))
         else:
@@ -1922,7 +2010,6 @@ class SubtitleReviewInterface(QWidget):
             self.context_curr_label.setText(self.tr("当前项：—"))
             self.context_next_label.setText(self.tr("后一句：—"))
             self.gap_editor_row.hide()
-            self.agent_advisory_panel.hide()
             self.multipass_panel.hide()
             self.compare_box.show()
             self.compare_result_label.setText(
@@ -1948,7 +2035,21 @@ class SubtitleReviewInterface(QWidget):
         self.detail_title_label.setText(
             f"[{badge_prefix}] {item.title}  ({_fmt_ms_short(item.start_ms)} – {_fmt_ms_short(item.end_ms)})"
         )
-        self.detail_reason_label.setText(item.plain_reason)
+        advisory = self.workspace.agent_advisories.get(item.item_id)
+        details = [item.plain_reason]
+        if advisory:
+            author = advisory.get("agent_name") or "Agent"
+            action = advisory.get("action_label") or advisory.get("action", "")
+            confidence = advisory.get("confidence_label") or "待核对"
+            audio = " · 已听原声" if advisory.get("audio_listened") else ""
+            details.append(f"{author} 建议{action}（{confidence}{audio}）")
+            if advisory.get("new_original"):
+                details.append(f"建议原文：{advisory['new_original']}")
+            if advisory.get("new_translation"):
+                details.append(f"建议译文：{advisory['new_translation']}")
+            if advisory.get("reason") and advisory["reason"] != item.plain_reason:
+                details.append(f"依据：{advisory['reason']}")
+        self.detail_reason_label.setText("\n".join(details))
 
         before, after = self._surrounding_context(item, window=2)
         self.context_prev_label.setText(self._format_context_line("前一句", before[-1] if before else None))
@@ -2001,20 +2102,21 @@ class SubtitleReviewInterface(QWidget):
                 )
             elif item.official_text or item.candidate_a_text or item.candidate_b_text:
                 self.compare_result_label.setText(
-                    self.tr("一听就不对？点「不是这个意思 · 多路重听」直接生成带中文参考的新候选，或点「用中文看大概意思」。")
+                    self.tr("一听就不对？点「多路重听」直接生成带中文参考的新候选，或点「看中文意思」。")
                 )
             else:
                 self.compare_result_label.setText(
                     self.tr("当前项暂无候选原文，可先点「试听此段」确认是否有人声。")
                 )
 
-        has_any_text = bool(item.official_text or item.candidate_a_text or item.candidate_b_text)
+        has_any_text = bool(item.candidate_a_text or item.candidate_b_text or
+                            (item.official_text and not item.is_verification_region))
         has_pair = bool(item.candidate_a_text and item.candidate_b_text and item.candidate_a_text != item.candidate_b_text)
         self.compare_chinese_btn.setText(
             self.tr("中文对比") if has_pair else self.tr("看中文意思")
         )
         # Contextual primary buttons (3-5 focused actions) + secondary actions in "更多" dropdown
-        show_multipass_primary = has_row and not has_corr
+        show_multipass_primary = (has_row and not has_corr) or bool(item.live_region_rows(self.model._data))
         show_compare_primary = has_any_text and (has_pair or is_gap or not has_note)
 
         self.detail_audition_btn.setVisible(True)
@@ -2023,39 +2125,55 @@ class SubtitleReviewInterface(QWidget):
         self.detail_adopt_btn.setVisible(has_corr)
         self.detail_reject_btn.setVisible(has_corr)
         self.detail_clear_note_btn.setVisible(has_note)
+        self.detail_multipass_btn.setText(self.tr("逐行重听区间") if item.region_members else self.tr("多路重听"))
         self.detail_multipass_btn.setVisible(show_multipass_primary)
         self.compare_chinese_btn.setVisible(show_compare_primary)
         self.detail_retranslate_btn.setVisible(has_row)
         self.detail_dismiss_btn.setVisible(item.source != "manual")
 
         self._rebuild_detail_more_menu(
+            item=item,
             has_row=has_row,
             has_any_text=has_any_text,
             is_ignored=is_ignored,
             show_multipass_primary=show_multipass_primary,
             show_compare_primary=show_compare_primary,
+            can_adopt_advisory=bool(advisory and advisory["adoptable"]),
         )
-        self._render_agent_advisory(item)
         self._render_multipass_panel(item, row_seg)
         has_active_compare = (
             (self._compare_request is not None and self._compare_request[:2] == (item.item_id, comparison_key))
             or bool(cached_text)
         )
-        self.compare_box.setVisible(
-            has_active_compare or (self.multipass_panel.isHidden() and self.agent_advisory_panel.isHidden())
-        )
+        self.compare_box.setVisible(has_active_compare or self.multipass_panel.isHidden())
 
     def _rebuild_detail_more_menu(
         self,
         *,
+        item: ReviewQueueItem,
         has_row: bool,
         has_any_text: bool,
         is_ignored: bool,
         show_multipass_primary: bool,
         show_compare_primary: bool,
+        can_adopt_advisory: bool,
     ) -> None:
-        menu = RoundMenu(parent=self.detail_actions_widget)
+        menu = self._detail_more_menu
+        menu.clear()
+        # RoundMenu.clear removes actions, but addSeparator inserts plain view items.
+        menu.view.clear()
         added = 0
+        if item.region_members:
+            for idx in item.live_region_rows(self.model._data, include_frozen=True):
+                locate = Action(FIF.LINK, self.tr(f"定位到第 {idx + 1} 行"))
+                locate.triggered.connect(lambda checked=False, row=idx: self._locate_region_member(item, row))
+                menu.addAction(locate)
+                added += 1
+        if can_adopt_advisory:
+            adopt = Action(FIF.ACCEPT, self.tr("采纳核查建议"))
+            adopt.triggered.connect(self._adopt_selected_agent_advisory)
+            menu.addAction(adopt)
+            added += 1
         if has_row and not show_multipass_primary:
             mp_act = Action(FIF.MICROPHONE, self.tr("多路重听此行"))
             mp_act.triggered.connect(self.start_inline_multipass_relisten)
@@ -2088,33 +2206,13 @@ class SubtitleReviewInterface(QWidget):
             del_act.triggered.connect(self._delete_selected_item_row)
             menu.addAction(del_act)
             added += 1
-        self._detail_more_menu = menu
-        self.detail_more_btn.setMenu(menu)
         self.detail_more_btn.setVisible(added > 0)
 
-    def _render_agent_advisory(self, item: Optional[ReviewQueueItem]) -> None:
-        if item is None:
-            self.agent_advisory_panel.hide()
+    def _locate_region_member(self, item, row):
+        if self._selected_item is not item or row not in item.live_region_rows(self.model._data, include_frozen=True):
             return
-        adv = self.workspace.agent_advisories.get(item.item_id)
-        if not adv:
-            self.agent_advisory_panel.hide()
-            return
-        agent_tag = adv.get("agent_name") or "Agent"
-        audio_tag = " · 已听原声" if adv.get("audio_listened") else ""
-        self.agent_advisory_title.setText(
-            f"{agent_tag} 建议（{adv.get('confidence_label', '中/低把握')}{audio_tag} · 待你拍板）：{adv.get('action_label', adv.get('action', ''))}"
-        )
-        body_parts = []
-        if adv.get("new_translation"):
-            body_parts.append(f"建议译文：{adv['new_translation']}")
-        if adv.get("new_original"):
-            body_parts.append(f"建议原文：{adv['new_original']}")
-        if adv.get("reason"):
-            body_parts.append(f"依据：{adv['reason']}")
-        self.agent_advisory_body.setText("\n".join(body_parts) or self.tr("Agent 认为此条拿不准，建议结合原声人工确认。"))
-        self.agent_adopt_advisory_btn.setVisible(adv["adoptable"])
-        self.agent_advisory_panel.show()
+        self._set_subtitle_table_visible(True)
+        self.locate_subtitle_at(item.start_ms, row_hint=row)
 
     def _clear_multipass_panel(self) -> None:
         while self.multipass_layout.count():
@@ -2124,10 +2222,12 @@ class SubtitleReviewInterface(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
 
-    def _multipass_key(self, row_index: int) -> Optional[tuple]:
+    def _multipass_key(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Optional[tuple]:
         row = self.model._data.get(str(row_index + 1))
         if row is None:
             return None
+        if audio_signature is _CURRENT_AUDIO:
+            audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
         context = tuple(
             (seg.get("original_subtitle"), seg.get("translated_subtitle"))
             for i in range(max(0, row_index - 2), min(self.model.rowCount(), row_index + 3))
@@ -2137,15 +2237,17 @@ class SubtitleReviewInterface(QWidget):
             self.workspace.project_generation, self.workspace.audition_media_path,
             row.get("segment_id"), row["start_time"], row["end_time"], context,
             self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
+            audio_signature,
         )
 
     def _reload_persisted_relisten_cache(self, *_args, refresh_inspector: bool = True) -> None:
+        self._persisted_relisten_audio = self.project_service.relisten_audio_signature()
         self._persisted_relisten_cache = self.project_service.load_relisten_cache()
         self._persisted_compare_cache = self.project_service.load_compare_cache()
         if self._persisted_relisten_cache:
             for row_idx in list(self._multipass_cache.keys()):
                 row = self.model._data.get(str(row_idx + 1))
-                if row is None or self._multipass_cache[row_idx][0] != self._multipass_key(row_idx):
+                if row is None or self._multipass_cache[row_idx][0] != self._multipass_key(row_idx, self._persisted_relisten_audio):
                     self._multipass_cache.pop(row_idx, None)
                     continue
                 span_key = relisten_span_key(
@@ -2159,14 +2261,14 @@ class SubtitleReviewInterface(QWidget):
         if refresh_inspector and self._selected_item is not None and len(self._selected_queue_items()) <= 1:
             self._update_inspector(self._selected_item, keep_gap_text=True)
 
-    def _resolve_multipass_for_row(self, row_index: int) -> Optional[tuple[tuple, MultiPassRowResult]]:
-        current_key = self._multipass_key(row_index)
+    def _resolve_multipass_for_row(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> Optional[tuple[tuple, MultiPassRowResult]]:
+        current_key = self._multipass_key(row_index, audio_signature)
         if current_key is None:
             return None
         cached = self._multipass_cache.get(row_index)
         if cached is not None and cached[0] == current_key:
             return cached
-        if not self._persisted_relisten_cache:
+        if not self._persisted_relisten_cache or self._persisted_relisten_audio != current_key[-1]:
             return None
         row = self.model._data.get(str(row_index + 1))
         if row is None:
@@ -2328,7 +2430,7 @@ class SubtitleReviewInterface(QWidget):
             return
 
         label_a = item.candidate_a_label or ("当前原文" if item.official_text else "候选原文")
-        text_a = item.candidate_a_text or item.official_text
+        text_a = item.candidate_a_text if item.is_verification_region else item.candidate_a_text or item.official_text
         label_b = item.candidate_b_label or ""
         text_b = item.candidate_b_text or ""
         if not text_a and text_b:
@@ -2432,7 +2534,8 @@ class SubtitleReviewInterface(QWidget):
         try:
             data = ASRData.from_json(self.model._data)
             config = TaskFactory.create_transcribe_task(media).transcribe_config
-            worker = GapReviewThread(media, data.segments, config, previous_records=self.workspace.gap_records)
+            worker = GapReviewThread(media, data.segments, config, previous_records=self.workspace.gap_records,
+                                     subtitle_path=self.workspace.subtitle_path)
             worker.status.connect(self._on_gap_scan_status)
             worker.ready.connect(self._on_gap_scan_ready)
             worker.error.connect(self._on_gap_scan_error)
@@ -2747,6 +2850,11 @@ class SubtitleReviewInterface(QWidget):
         if item is None or self.is_processing:
             return
         self._commit_subtitle_editor()
+        if item.region_members:
+            rows = item.live_region_rows(self.model._data)
+            if rows:
+                self.retranscribe_selected_rows(rows, multipass_mode=True)
+            return
         row_seg = self._editable_item_row(item)
         if row_seg is None:
             return
@@ -2776,8 +2884,10 @@ class SubtitleReviewInterface(QWidget):
             sub_cfg = TaskFactory.create_subtitle_task(
                 file_path=self.workspace.subtitle_path or "subtitle.srt"
             ).subtitle_config
+            audio = resolve_project_audio(self.workspace.subtitle_path, media)
+            audio_signature = self.project_service.relisten_audio_signature(media)
             worker = MultiPassRetranscribeThread(
-                media,
+                audio.path if audio else media,
                 rows_payload,
                 config,
                 subtitle_rows=snapshot,
@@ -2789,6 +2899,7 @@ class SubtitleReviewInterface(QWidget):
                 target_language=self.workspace.effective_target_language() or "简体中文",
             )
             self._multipass_target = (row_idx, target_key)
+            self._multipass_audio_signature = audio_signature
             worker.progress.connect(self._on_multipass_progress)
             worker.finished.connect(self._on_multipass_finished)
             worker.error.connect(self._on_multipass_error)
@@ -2796,6 +2907,7 @@ class SubtitleReviewInterface(QWidget):
             self._start_local_worker(worker)
         except Exception as error:
             self._multipass_target = None
+            self._multipass_audio_signature = None
             self._report_local_error(self.tr("多路重听失败"), str(error))
 
     @pyqtSlot(int, str)
@@ -2807,6 +2919,7 @@ class SubtitleReviewInterface(QWidget):
     def _on_multipass_cancelled(self) -> None:
         if self._is_current_operation():
             self._multipass_target = None
+            self._multipass_audio_signature = None
             self._finish_local_worker()
 
     @pyqtSlot(list)
@@ -2814,7 +2927,9 @@ class SubtitleReviewInterface(QWidget):
         if not self._is_current_operation():
             return
         target = self._multipass_target
+        audio_signature = self._multipass_audio_signature
         self._multipass_target = None
+        self._multipass_audio_signature = None
         if not self._finish_local_worker():
             return
         if not results:
@@ -2824,11 +2939,15 @@ class SubtitleReviewInterface(QWidget):
         if target is not None and isinstance(mp, MultiPassRowResult) and mp.decode_succeeded:
             row_idx, key = target
             if key == self._multipass_key(row_idx):
+                mp = with_verification_spans(
+                    mp, self.project_service.relisten_verification_spans(self.workspace.audition_media_path),
+                )
                 self._multipass_cache[row_idx] = (key, mp)
                 self.project_service.save_relisten_results(
                     [mp],
                     mode="multipass",
                     media_path=self.workspace.audition_media_path,
+                    audio_signature=audio_signature,
                 )
         note = getattr(mp, "status_note", "完成")
         self.task_progress.finish(self.tr(f"多路重听完成：{note}"))
@@ -2839,6 +2958,7 @@ class SubtitleReviewInterface(QWidget):
         if not self._is_current_operation():
             return
         self._multipass_target = None
+        self._multipass_audio_signature = None
         if self._finish_local_worker():
             self._report_local_error(self.tr("多路重听失败"), message)
 
@@ -2896,14 +3016,14 @@ class SubtitleReviewInterface(QWidget):
                 parent=self,
             )
 
-    def _has_multipass_cache(self, row_index: int) -> bool:
-        current_key = self._multipass_key(row_index)
+    def _has_multipass_cache(self, row_index: int, audio_signature=_CURRENT_AUDIO) -> bool:
+        current_key = self._multipass_key(row_index, audio_signature)
         if current_key is None:
             return False
         cached = self._multipass_cache.get(row_index)
         if cached is not None and cached[0] == current_key:
             return True
-        if not self._persisted_relisten_cache:
+        if not self._persisted_relisten_cache or self._persisted_relisten_audio != current_key[-1]:
             return False
         row = self.model._data.get(str(row_index + 1))
         if row is None:
@@ -2946,9 +3066,12 @@ class SubtitleReviewInterface(QWidget):
             preselected = set(table_selected)
         else:
             preselected = set()
+        for item in queue_items:
+            preselected.update(item.live_region_rows(self.model._data))
 
         hide_dismissed = self.hide_dismissed_checkbox.isChecked()
         by_row: dict[int, RelistenCandidateRow] = {}
+        audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
 
         def _ensure_candidate(row_index: int) -> Optional[RelistenCandidateRow]:
             if row_index in by_row:
@@ -2967,7 +3090,7 @@ class SubtitleReviewInterface(QWidget):
                 original_text=str(seg.get("original_subtitle") or "").strip(),
                 translated_text=str(seg.get("translated_subtitle") or "").strip(),
                 is_ignored=str(seg.get("review_status") or "") == "ignored",
-                is_cached=self._has_multipass_cache(row_index),
+                is_cached=self._has_multipass_cache(row_index, audio_signature),
                 is_preselected=row_index in preselected,
             )
             by_row[row_index] = cand
@@ -2975,6 +3098,13 @@ class SubtitleReviewInterface(QWidget):
 
         for item in self._all_items:
             if hide_dismissed and item.is_dismissed:
+                continue
+            if item.region_members:
+                for idx in item.live_region_rows(self.model._data):
+                    cand = _ensure_candidate(idx)
+                    if cand is not None:
+                        cand.category_priorities[RELISTEN_BUCKET_ASR] = item.priority
+                        cand.category_details[RELISTEN_BUCKET_ASR] = (item.title, cand.original_text)
                 continue
             if self._editable_item_row(item) is None:
                 continue
@@ -3204,8 +3334,7 @@ class SubtitleReviewInterface(QWidget):
         rows = self._editable_rows_from_items(self._selected_queue_items())
         if not rows:
             return 0
-        self.delete_selected_rows(rows)
-        return len(rows)
+        return self.delete_selected_rows(rows)
 
     def show_queue_context_menu(self, pos) -> None:
         if self.is_processing:
@@ -3228,7 +3357,7 @@ class SubtitleReviewInterface(QWidget):
 
         menu = RoundMenu(parent=self)
         if len(items) == 1:
-            aud_act = Action(FIF.VOLUME, self.tr("试听此段原声"))
+            aud_act = Action(FIF.VOLUME, self.tr("试听此段"))
             aud_act.triggered.connect(self._audition_selected_item)
             menu.addAction(aud_act)
             selected = items[0]
@@ -3264,11 +3393,6 @@ class SubtitleReviewInterface(QWidget):
             )
             clear_act.triggered.connect(self.clear_selected_queue_notes)
             menu.addAction(clear_act)
-
-        if multi and self._agent_eligible_queue_items(items):
-            ag_act = Action(FIF.ROBOT, self.tr("Agent 裁判选中项"))
-            ag_act.triggered.connect(lambda: self.start_agent_cli_review(queue_only=True))
-            menu.addAction(ag_act)
 
         if rows:
             rt_act = Action(FIF.SYNC, self.tr("重新翻译选中行") + suffix)
@@ -3320,9 +3444,7 @@ class SubtitleReviewInterface(QWidget):
         return self.workspace.effective_target_language() or "简体中文"
 
     def _sync_agent_undo_controls(self) -> None:
-        can_undo = self._has_agent_undo()
-        self.agent_undo_action.setEnabled(can_undo)
-        self.undo_agent_btn.setVisible(can_undo)
+        self.agent_undo_action.setEnabled(self._has_agent_undo())
 
     def _agent_eligible_queue_items(self, items: Sequence[ReviewQueueItem]) -> List[ReviewQueueItem]:
         eligible = []
@@ -3367,8 +3489,9 @@ class SubtitleReviewInterface(QWidget):
         else:
             selected = table_selected
         mp_by_row: dict[tuple[int, int, str], MultiPassRowResult] = {}
+        audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
         for row_idx in range(self.model.rowCount()):
-            resolved = self._resolve_multipass_for_row(row_idx)
+            resolved = self._resolve_multipass_for_row(row_idx, audio_signature)
             if resolved is None:
                 continue
             _cached_key, mp = resolved
@@ -3511,8 +3634,8 @@ class SubtitleReviewInterface(QWidget):
         InfoBar.success(
             self.tr("核查包已导出并复制指令"),
             self.tr(
-                f"已打包 {pack_info.item_count} 项（含 {pack_info.audio_clip_count} 段原声切片）至 {pack_info.pack_dir.name}。"
-                "直接粘贴到 Antigravity / Codex 对话中，完成后点「Agent 裁判 → 导入并应用裁决」即可！"
+                f"已打包 {pack_info.item_count} 项（含 {pack_info.audio_clip_count} 段音频切片）至 {pack_info.pack_dir.name}。"
+                "将指令粘贴到 Agent 对话中，完成后通过「更多工具 → 导入核查裁决」选择 decisions.json。"
             ),
             duration=6000,
             position=InfoBarPosition.BOTTOM,
@@ -3594,7 +3717,7 @@ class SubtitleReviewInterface(QWidget):
             if not isinstance(manifest, dict) or manifest.get("schema_version") != AGENT_PACK_SCHEMA_VERSION:
                 raise ValueError("旧版或无效核查包。请重新导出并生成带批次号的裁决。")
             if "cli_run" not in manifest and decisions_path is None and not choose_file:
-                raise ValueError("这份旧核查包缺少运行方式记录。请通过「选择其他裁决文件」确认要导入的文件。")
+                raise ValueError("这份旧核查包缺少运行方式记录。请通过「更多工具 → 导入核查裁决」选择文件。")
             if type(manifest.get("cli_run", False)) is not bool:
                 raise ValueError("核查包中的 CLI 运行标记无效。")
             self._check_agent_scope(manifest.get("project_id"), manifest.get("target_language"))
@@ -3899,18 +4022,19 @@ class SubtitleReviewInterface(QWidget):
             self.subtitle_table.setCurrentIndex(new_index)
             self.subtitle_table.edit(new_index)
 
-    def delete_selected_rows(self, rows) -> None:
-        if self.is_processing:
-            return
+    def delete_selected_rows(self, rows) -> int:
+        if self.is_processing or not confirm_batch_subtitle_delete(self, rows):
+            return 0
         self._commit_subtitle_editor()
         deleted = self.edit_service.delete_rows(rows)
         if deleted:
             InfoBar.success(
                 self.tr("删除成功"),
-                self.tr(f"已删除 {deleted} 行字幕"),
+                self.tr("已删除 {0} 行字幕 · Ctrl+Z 可撤销").format(deleted),
                 duration=1200,
                 parent=self,
             )
+        return deleted
 
     def merge_selected_rows(self, rows) -> None:
         if self.is_processing:
@@ -3932,6 +4056,7 @@ class SubtitleReviewInterface(QWidget):
     def _link_audition_media(self) -> None:
         self._commit_subtitle_editor()
         self.dialog_coordinator.link_media_interactive()
+        self._refresh_confirm_action_text()
 
     def _show_missing_audio(self) -> None:
         self.shortcut_hint_label.setText(self.tr("找不到对应的原声，可右键字幕行选择「关联原音视频」"))
@@ -3982,7 +4107,7 @@ class SubtitleReviewInterface(QWidget):
         self._stop_audition_shortcut.setEnabled(active)
         self.detail_audition_btn.setText(self.tr("停止试听") if active else self.tr("试听此段"))
         if active:
-            self.shortcut_hint_label.setText(self.tr("正在试听原声  ·  按 Esc 停止"))
+            self.shortcut_hint_label.setText(self.tr("正在试听  ·  按 Esc 停止"))
             muted = rgba_css(DesignTokens.text_muted())
             self.shortcut_hint_label.setStyleSheet(f"color: {muted}; font-size: 11px;")
         else:
@@ -4110,7 +4235,10 @@ class SubtitleReviewInterface(QWidget):
         except Exception as error:
             InfoBar.error(self.tr("导入失败"), str(error), duration=5000, parent=self)
             return False
-        self.on_activated()
+        # project_loaded already refreshed an active editor. A hidden page will
+        # load diagnostics when Home switches to it and calls on_activated().
+        if not self._is_tab_sleeping():
+            self._start_async_shadow_refresh(str(file_path))
         return True
 
     def save_current_subtitle(
@@ -4161,7 +4289,7 @@ class SubtitleReviewInterface(QWidget):
             default_path,
             f"{self.tr('字幕文件')} (*.{fmt})",
         )
-        if not file_path or self.is_processing:
+        if not file_path or self.is_processing or (fmt != "json" and not confirm_subtitle_output(self)):
             return
         try:
             self.project_service.export_subtitle_to_path(file_path)
@@ -4184,7 +4312,7 @@ class SubtitleReviewInterface(QWidget):
             else (Path(self.workspace.subtitle_path).parent if self.workspace.subtitle_path else Path.cwd())
         )
         folder = QFileDialog.getExistingDirectory(self, self.tr("选择导出文件夹"), default_dir)
-        if not folder or self.is_processing:
+        if not folder or self.is_processing or not confirm_subtitle_output(self, all_layouts=True):
             return
         try:
             asr_data = ASRData.from_json(self.model._data)
@@ -4221,37 +4349,7 @@ class SubtitleReviewInterface(QWidget):
             subprocess.run(["xdg-open", target_dir])
 
     def _confirm_untranslated_rows(self) -> bool:
-        sub_cfg = getattr(self.workspace.task, "subtitle_config", None)
-        needs_translation = sub_cfg.need_translate if sub_cfg is not None else cfg.need_translate.value
-        if not needs_translation or cfg.subtitle_layout.value == "仅原文":
-            return True
-        rows = [
-            int(key) - 1 for key, seg in self.model._data.items()
-            if seg.get("review_status") != "ignored" and (seg.get("original_subtitle") or "").strip()
-            and not (seg.get("translated_subtitle") or "").strip()
-        ]
-        # Also allow monolingual projects imported just for timing or transcription review.
-        if not rows or (sub_cfg is None and not any(seg.get("translated_subtitle") for seg in self.model._data.values())):
-            return True
-        prompt = QMessageBox(self)
-        prompt.setWindowTitle(self.tr("仍有字幕待翻译"))
-        prompt.setText(self.tr(f"还有 {len(rows)} 行原文没有译文。可以先补翻，或保留原文并继续输出。"))
-        translate = prompt.addButton(self.tr("补翻待译行"), QMessageBox.ActionRole)
-        vocal_rows = self._vocal_loop_rows()
-        ignore = None
-        if vocal_rows:
-            ignore = prompt.addButton(self.tr(f"将 {len(vocal_rows)} 行重复拟声标为免译"), QMessageBox.ActionRole)
-        proceed = prompt.addButton(self.tr("保留原文并继续"), QMessageBox.AcceptRole)
-        cancel = prompt.addButton(self.tr("取消"), QMessageBox.RejectRole)
-        prompt.setDefaultButton(cancel)
-        prompt.setEscapeButton(cancel)
-        prompt.exec_()
-        choice = prompt.clickedButton()
-        if choice is translate:
-            self.retranslate_selected_rows(rows)
-        elif ignore is not None and choice is ignore:
-            self.mark_rows_ignored(vocal_rows)
-        return choice is proceed
+        return confirm_subtitle_output(self)
 
     def confirm_and_proceed_to_synthesis(self) -> None:
         if self.is_processing:
@@ -4267,15 +4365,11 @@ class SubtitleReviewInterface(QWidget):
             self.task_progress.finish(self.tr("已保存字幕，正在返回批量队列继续合成"))
             self.batch_review_confirmed.emit(batch_file)
             return
-        video_path = (
-            self.workspace.pending_synthesis[0]
-            if self.workspace.pending_synthesis
-            else (getattr(self.workspace.task, "video_path", None) or self._resolve_audition_media())
-        )
+        video_path = self._delivery_media()
         output_path = self.save_current_subtitle(notify=False, freeze_all=True, publish=True)
         if not output_path:
             return
-        subtitle_only = self._is_subtitle_only_delivery()
+        subtitle_only = self._is_subtitle_only_delivery(video_path)
         self.workspace.pending_synthesis = None
         if subtitle_only:
             self.review_completed.emit(self.workspace.subtitle_path or "")
@@ -4309,10 +4403,13 @@ class SubtitleReviewInterface(QWidget):
         if not rows:
             return
         menu = RoundMenu(parent=self)
+        shift_action = Action(FIF.HISTORY, self.tr("平移选中行时间轴"))
+        shift_action.triggered.connect(lambda: prompt_shift_subtitle_rows(self, rows))
+        menu.addAction(shift_action)
         has_corrected = any(self.model._data.get(str(r + 1), {}).get("corrected_text") for r in rows)
         has_note = any(self.model._data.get(str(r + 1), {}).get("translation_note") for r in rows)
 
-        aud_act = Action(FIF.VOLUME, self.tr("试听当前行原声"))
+        aud_act = Action(FIF.VOLUME, self.tr("试听当前行"))
         aud_act.setShortcut("Alt+P")
         aud_act.triggered.connect(lambda: self.audition_row(rows[0]))
         menu.addAction(aud_act)

@@ -39,7 +39,7 @@ def main():
     help_result = subprocess.run([str(executable), "--help"], capture_output=True,
                                  encoding="utf-8", errors="replace", timeout=60, creationflags=flags)
     help_result.check_returncode()
-    for option in ("--batched", "--batch_size", "--ff_vocal_extract", "--vad_threshold"):
+    for option in ("--ff_vocal_extract", "--vad_threshold"):
         if option not in help_result.stdout:
             raise RuntimeError(f"Missing required engine option: {option}")
     version = subprocess.run([str(executable), "--version"], capture_output=True,

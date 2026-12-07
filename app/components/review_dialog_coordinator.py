@@ -22,6 +22,7 @@ from qfluentwidgets import InfoBar, InfoBarPosition
 
 from app.common.config import cfg
 from app.components.audition_controller import AuditionController
+from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.core.bk_asr.asr_data import ASRData
 from app.core.bk_asr.gap_review import replace_gap_scan_records
 from app.core.subtitle_media import MEDIA_SUFFIXES
@@ -59,6 +60,12 @@ class ReviewDialogCoordinator:
         self.workspace = workspace
         self.audition = audition
 
+    def _audio_context(self, media):
+        return (
+            self.workspace.project_generation, self.workspace.subtitle_path,
+            media, self.workspace.project_service.relisten_audio_signature(media),
+        )
+
     def open_shadow_verifier_dialog(
         self,
         *,
@@ -90,7 +97,7 @@ class ReviewDialogCoordinator:
         self.audition.stop()
         dialog = ShadowVerifierDialog(
             report,
-            media_path=self.audition.resolve_media(),
+            media_path=self.audition.resolve_audio(),
             parent=self.parent,
         )
         dialog.locate_requested.connect(on_locate)
@@ -150,16 +157,23 @@ class ReviewDialogCoordinator:
 
         config = TaskFactory.create_transcribe_task(media).transcribe_config
         sub_cfg = TaskFactory.create_subtitle_task(file_path=source_path or "subtitle.srt").subtitle_config
-        cached_results = self.workspace.project_service.load_relisten_cache(media_path=media)
+        audio = resolve_project_audio(source_path, media)
+        audio_context = self._audio_context(media)
+        verification_spans = self.workspace.project_service.relisten_verification_spans(media)
+        cached_results = self.workspace.project_service.load_relisten_cache(
+            media_path=media, verification_spans=verification_spans,
+        )
 
         def _persist_relisten(raw_results: list, mode: str) -> None:
+            if self._audio_context(self.audition.resolve_media()) != audio_context:
+                return
             self.workspace.project_service.save_relisten_results(
-                raw_results, mode=mode, media_path=media
+                raw_results, mode=mode, media_path=media, audio_signature=audio_context[-1],
             )
 
         target_lang = self.workspace.effective_target_language() or "简体中文"
         dialog = RowRetranscribeDialog(
-            media,
+            audio.path if audio else media,
             rows_payload,
             config,
             self.parent,
@@ -170,7 +184,9 @@ class ReviewDialogCoordinator:
             auto_chinese_gloss=auto_chinese_gloss,
             target_language=target_lang,
             cached_results=cached_results,
+            verification_spans=verification_spans,
             on_results_ready=_persist_relisten,
+            original_media_path=media if (audio and audio.audio_track == "bs_roformer") else None,
         )
         replacements: List[dict] = []
         should_retranslate = False
@@ -183,10 +199,10 @@ class ReviewDialogCoordinator:
 
         if not replacements:
             return RetranscribeDialogOutcome()
-        if self.workspace.is_processing or self.workspace.subtitle_path != source_path:
+        if self.workspace.is_processing or self._audio_context(self.audition.resolve_media()) != audio_context:
             InfoBar.warning(
                 self.parent.tr("重听识别"),
-                self.parent.tr("字幕已发生变化，请重新重听"),
+                self.parent.tr("字幕项目或音轨已更新，请重新重听"),
                 duration=3000,
                 parent=self.parent,
             )
@@ -288,8 +304,10 @@ class ReviewDialogCoordinator:
         config = TaskFactory.create_transcribe_task(media).transcribe_config
         previous_records = self.workspace.gap_records
         gap_revision = self.workspace.gap_review_revision
+        audio_context = self._audio_context(media)
         dialog = GapReviewDialog(
-            media, data.segments, config, self.parent, previous_records=previous_records
+            media, data.segments, config, self.parent, previous_records=previous_records,
+            subtitle_path=source_path,
         )
         inserted_rows: List[int] = []
         should_translate = False
@@ -300,7 +318,7 @@ class ReviewDialogCoordinator:
             records = dialog.gap_records()
             if (
                 self.workspace.is_processing
-                or self.workspace.subtitle_path != source_path
+                or self._audio_context(self.audition.resolve_media()) != audio_context
                 or self.workspace.model._data != snapshot
                 or self.workspace.gap_review_revision != gap_revision
             ):

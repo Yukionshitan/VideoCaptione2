@@ -41,8 +41,6 @@ def run_evidence_benchmark(
     sample_name: str,
     model: str = "large-v3",
     device: str = "cuda",
-    batched: bool = True,
-    batch_size: int = 4,
     vad_method: str = "silero_v4",
     vad_threshold: float = 0.4,
     language: str = "ja",
@@ -77,9 +75,6 @@ def run_evidence_benchmark(
                 vad_filter=True,
                 vad_threshold=vad_threshold,
                 vad_method=vad_method,
-                batched=batched,
-                batch_size=batch_size,
-                auto_reduce_batch=True,
                 source_name=audio_path.name,
                 audit_dir=audit_dir,
             )
@@ -167,7 +162,7 @@ def run_evidence_benchmark(
                 srt_path,
                 evidence_json=evidence_path,
                 audio_wav=audio_path,
-                run_id=f"{sample_name}-{model}-b{batch_size if batched else 'seq'}",
+                run_id=f"{sample_name}-{model}-seq",
             )
             eval_md = render_comparison_markdown(
                 [baseline_eval], title=f"Phase 1 实测基线评测：{sample_name}"
@@ -186,8 +181,6 @@ def run_evidence_benchmark(
                 "program": str(program.resolve()),
                 "model": model,
                 "device": device,
-                "batched": batched,
-                "batch_size": batch_size if batched else None,
                 "vad_method": vad_method,
                 "vad_threshold": vad_threshold,
                 "language": language,
@@ -247,8 +240,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sample-name", required=True)
     parser.add_argument("--model", default="large-v3")
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--no-batched", action="store_true")
     parser.add_argument("--vad-method", default="silero_v4")
     parser.add_argument("--vad-threshold", type=float, default=0.4)
     parser.add_argument("--language", default="ja")
@@ -266,8 +257,6 @@ def main(argv: list[str] | None = None) -> int:
         sample_name=args.sample_name,
         model=args.model,
         device=args.device,
-        batched=not args.no_batched,
-        batch_size=args.batch_size,
         vad_method=args.vad_method,
         vad_threshold=args.vad_threshold,
         language=args.language,

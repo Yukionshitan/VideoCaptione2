@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -558,6 +559,14 @@ def gap_store_path(subtitle_path) -> Path:
     return Path(f"{subtitle_path}.gap_review.json")
 
 
+def exported_gap_store_path(subtitle_path) -> Path:
+    from app.config import CACHE_PATH
+
+    identity = os.path.normcase(os.path.realpath(subtitle_path))
+    digest = hashlib.sha256(os.fsencode(identity)).hexdigest()
+    return CACHE_PATH / "exported_gap_reviews" / f"{digest}.json"
+
+
 def replace_gap_scan_records(
     previous: Sequence[dict], scanned: Sequence[dict], subtitles: Sequence[ASRDataSeg],
 ) -> List[dict]:
@@ -567,9 +576,12 @@ def replace_gap_scan_records(
     return sync_gap_records(records.values(), subtitles)
 
 
-def save_gap_store(subtitle_path, records: Sequence[dict], *, subtitles: Optional[Sequence[ASRDataSeg]] = None) -> Path:
-    """Atomically persist gap review records and segment<->gap links next to the subtitle file."""
-    target = gap_store_path(subtitle_path)
+def save_gap_store(
+    subtitle_path, records: Sequence[dict], *, subtitles: Optional[Sequence[ASRDataSeg]] = None,
+    detached: bool = False,
+) -> Path:
+    """Persist project review data or cache it locally for a standalone export."""
+    target = exported_gap_store_path(subtitle_path) if detached else gap_store_path(subtitle_path)
     synced_records = (
         sync_gap_records(records, subtitles)
         if subtitles is not None
@@ -595,8 +607,12 @@ def save_gap_store(subtitle_path, records: Sequence[dict], *, subtitles: Optiona
         "records": synced_records,
         "linked_segments": linked_segments,
     }
-    if subtitles is not None and not subtitles and Path(subtitle_path).is_file():
-        payload["empty_subtitle_sha256"] = hashlib.sha256(Path(subtitle_path).read_bytes()).hexdigest()
+    if detached or (subtitles is not None and not subtitles and Path(subtitle_path).is_file()):
+        digest = hashlib.sha256(Path(subtitle_path).read_bytes()).hexdigest()
+        if detached:
+            payload["export_sha256"] = digest
+        if subtitles is not None and not subtitles:
+            payload["empty_subtitle_sha256"] = digest
     from app.core.subtitle_processor.translation_state import atomic_write_json
 
     atomic_write_json(target, payload, keep_backup=False)
@@ -604,29 +620,40 @@ def save_gap_store(subtitle_path, records: Sequence[dict], *, subtitles: Optiona
 
 
 def load_gap_store(subtitle_path) -> dict:
-    """Load persisted gap review records and segment links from disk sidecar."""
+    """Read project metadata, falling back to a content-matched local export."""
     empty = {
         "schema_version": GAP_STORE_SCHEMA_VERSION,
         "subtitle_path": str(subtitle_path),
         "records": [],
         "linked_segments": [],
     }
-    target = gap_store_path(subtitle_path)
-    if not target.is_file():
-        return empty
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return empty
-        return {
-            "schema_version": int(data.get("schema_version", GAP_STORE_SCHEMA_VERSION)),
-            "subtitle_path": str(data.get("subtitle_path", subtitle_path)),
-            "records": list(data.get("records") or []),
-            "linked_segments": list(data.get("linked_segments") or []),
-            "empty_subtitle_sha256": str(data.get("empty_subtitle_sha256") or ""),
-        }
-    except (OSError, ValueError):
-        return empty
+    sidecar = gap_store_path(subtitle_path)
+    cached = exported_gap_store_path(subtitle_path)
+    candidates = []
+    for path in (sidecar, cached):
+        try:
+            candidates.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    for _, path in sorted(candidates, key=lambda entry: entry[0], reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            if path == cached:
+                current_hash = hashlib.sha256(Path(subtitle_path).read_bytes()).hexdigest()
+                if data.get("export_sha256") != current_hash:
+                    continue
+            return {
+                "schema_version": int(data.get("schema_version", GAP_STORE_SCHEMA_VERSION)),
+                "subtitle_path": str(data.get("subtitle_path", subtitle_path)),
+                "records": list(data.get("records") or []),
+                "linked_segments": list(data.get("linked_segments") or []),
+                "empty_subtitle_sha256": str(data.get("empty_subtitle_sha256") or ""),
+            }
+        except (OSError, ValueError, TypeError):
+            continue
+    return empty
 
 
 def is_saved_empty_subtitle(subtitle_path, store: dict) -> bool:

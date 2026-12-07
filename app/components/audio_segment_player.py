@@ -6,9 +6,11 @@ import tempfile
 import wave
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QProcess, QTimer, pyqtSignal
+from PyQt5.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, pyqtSignal
 
 from app.config import BIN_PATH
+from app.core.bk_asr.audio_clips import build_clip_args, read_mono16_clip, write_pcm16
+from app.core.bk_asr.gpu_runtime import app_temp_dir, worker_env
 
 
 class AudioSegmentPlayer(QObject):
@@ -30,6 +32,11 @@ class AudioSegmentPlayer(QObject):
         self._process.errorOccurred.connect(self._on_process_error)
         self._preload = QProcess(self)
         self._preload.finished.connect(self._on_preloaded)
+        env = QProcessEnvironment()
+        for key, value in worker_env().items():
+            env.insert(key, value)
+        self._process.setProcessEnvironment(env)
+        self._preload.setProcessEnvironment(env)
         self._preload_generation = 0
         self._window_source = None
         self._window_start = 0
@@ -43,7 +50,7 @@ class AudioSegmentPlayer(QObject):
     @property
     def preview_file(self) -> Path:
         if self._temp_dir is None:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix=self._prefix, ignore_cleanup_errors=True)
+            self._temp_dir = tempfile.TemporaryDirectory(prefix=self._prefix, dir=app_temp_dir(), ignore_cleanup_errors=True)
         return Path(self._temp_dir.name) / "preview.wav"
 
     def _set_state(self, state):
@@ -77,6 +84,11 @@ class AudioSegmentPlayer(QObject):
         if source:
             self._window_source = source
             self._window_start = max(0, start_ms - 5000)
+            if source[0].name == "dialogue_16k.wav":
+                pcm = read_mono16_clip(source[0], self._window_start, self._window_start + 60000)
+                if pcm is not None:
+                    self._pcm = pcm.tobytes()
+                    return
             self._preload.setProperty("_gen", self._preload_generation)
             args = ["-v", "error", "-nostdin", "-ss", f"{self._window_start / 1000:.3f}",
                     "-i", str(source[0]), "-t", "60", "-map", "0:a:0", "-ac", "1",
@@ -104,18 +116,8 @@ class AudioSegmentPlayer(QObject):
         boost_audio: bool = False,
     ) -> list[str]:
         start = max(0, int(start_ms) - pad_ms)
-        duration = max(0.2, (int(end_ms) + pad_ms - start) / 1000.0)
-        args = [
-            "-v", "error", "-nostdin", "-y",
-            "-ss", f"{start / 1000.0:.3f}",
-            "-i", str(media),
-            "-t", f"{duration:.3f}",
-            "-map", "0:a:0",
-        ]
-        if boost_audio:
-            args.extend(["-af", "speechnorm=e=6:r=0.0001:l=1"])
-        args.extend(["-ac", "1", "-ar", "16000", str(output_file)])
-        return args
+        end = max(start + 200, int(end_ms) + pad_ms)
+        return build_clip_args(media, start, end, output_file, boost_audio=boost_audio)
 
     def play_segment(self, media, start_ms, end_ms, *, pad_ms=350, boost_audio=False) -> bool:
         if self._closed or not media:
@@ -142,6 +144,14 @@ class AudioSegmentPlayer(QObject):
                 self._play_wav()
             else:
                 self._cache_key = None
+                if not boost_audio and source_key[0].name == "dialogue_16k.wav":
+                    start = max(0, start_ms - pad_ms)
+                    pcm = read_mono16_clip(source_key[0], start, max(start + 200, end_ms + pad_ms))
+                    if pcm:
+                        write_pcm16(self.preview_file, pcm)
+                        self._cache_key = key
+                        self._play_wav()
+                        return self.state != "idle"
                 self._request_key = key
                 args = self.build_ffmpeg_args(source_key[0], start_ms, end_ms, self.preview_file,
                                               pad_ms=pad_ms, boost_audio=boost_audio)

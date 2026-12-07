@@ -55,7 +55,9 @@ from app.components.page_style import (
 )
 from app.config import BIN_PATH
 from app.core.bk_asr.asr_data import ASRDataSeg
+from app.core.bk_asr.audio_clips import resolve_project_audio
 from app.core.bk_asr.faster_whisper import FasterWhisperASR
+from app.core.bk_asr.gpu_runtime import app_temp_dir, worker_env
 from app.core.bk_asr.gap_review import (
     assign_gap_ids,
     audio_sha256,
@@ -89,9 +91,10 @@ class GapReviewThread(CancellableThread):
     ready = pyqtSignal(list)
     error = pyqtSignal(str)
 
-    def __init__(self, media, subtitles, config, previous_records=None):
+    def __init__(self, media, subtitles, config, previous_records=None, *, subtitle_path=None):
         super().__init__()
         self.media = media
+        self.subtitle_path = subtitle_path
         self.subtitles = subtitles
         self.config = config
         self.previous_records = list(previous_records) if previous_records else []
@@ -100,20 +103,24 @@ class GapReviewThread(CancellableThread):
     @cancellable_run
     def run(self):
         try:
-            with tempfile.TemporaryDirectory(prefix="caption-gap-") as directory:
-                audio = Path(directory) / "source.wav"
-                result = run_process(
-                    [str(BIN_PATH / "ffmpeg.exe"), "-nostdin", "-v", "error", "-i",
-                     str(self.media), "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(audio)],
-                    capture_output=True,
-                    timeout=600,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
-                    heartbeat=lambda elapsed: self.status.emit(
-                        f"正在读取原声音轨（已耗时 {int(elapsed)} 秒）…"
-                    ),
-                )
-                if result.returncode:
-                    raise ValueError("无法读取音轨：" + result.stderr.decode("utf-8", "replace")[-400:])
+            with tempfile.TemporaryDirectory(prefix="caption-gap-", dir=app_temp_dir()) as directory:
+                source = resolve_project_audio(self.subtitle_path, self.media)
+                audio_track = source.audio_track if source else "original"
+                if source and audio_track == "bs_roformer":
+                    audio = Path(source.path)
+                else:
+                    audio = Path(directory) / "source.wav"
+                    result = run_process(
+                        [str(BIN_PATH / "ffmpeg.exe"), "-nostdin", "-v", "error", "-i",
+                         str(self.media), "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(audio)],
+                        capture_output=True, timeout=600, env=worker_env(),
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                        heartbeat=lambda elapsed: self.status.emit(
+                            f"正在读取原声音轨（已耗时 {int(elapsed)} 秒）…"
+                        ),
+                    )
+                    if result.returncode:
+                        raise ValueError("无法读取音轨：" + result.stderr.decode("utf-8", "replace")[-400:])
                 self.status.emit("正在查找字幕空档中的语音…")
                 t_vad0 = time.perf_counter()
                 raw_regions = find_speech_gaps(audio, self.subtitles)
@@ -121,7 +128,7 @@ class GapReviewThread(CancellableThread):
                 regions = assign_gap_ids(
                     raw_regions,
                     audio_hash=audio_sha256(audio),
-                    audio_track="original",
+                    audio_track=audio_track,
                     previous_records=self.previous_records,
                 )
                 rows = []
@@ -136,7 +143,7 @@ class GapReviewThread(CancellableThread):
                     engine = FasterWhisperASR(
                         str(audio), cfg.faster_whisper_program, cfg.faster_whisper_model,
                         cfg.faster_whisper_model_dir, language=language,
-                        device=cfg.faster_whisper_device, batched=False,
+                        device=cfg.faster_whisper_device,
                         vad_method=cfg.faster_whisper_vad_method,
                         vad_threshold=cfg.faster_whisper_vad_threshold,
                         hallucination_filter=cfg.hallucination_filter,
@@ -146,7 +153,7 @@ class GapReviewThread(CancellableThread):
                         regions,
                         lambda _, msg: self.status.emit(msg),
                         previous_records=self.previous_records,
-                        audio_track="original",
+                        audio_track=audio_track,
                         vad_seconds=vad_seconds,
                     )
                     self.last_stats = getattr(engine, "last_gap_review_stats", None) or {
@@ -158,6 +165,7 @@ class GapReviewThread(CancellableThread):
                         "vad_seconds": round(vad_seconds, 4),
                         "region_count": 0,
                     }
+                self.last_stats["audio_track"] = audio_track
                 check_cancelled()
                 self.ready.emit(rows)
         except Exception as error:
@@ -246,7 +254,7 @@ class _DraggableHeader(QWidget):
 
 
 class GapReviewDialog(QDialog):
-    def __init__(self, media, subtitles, config, parent, previous_records=None):
+    def __init__(self, media, subtitles, config, parent, previous_records=None, *, subtitle_path=None):
         super().__init__(parent)
         self.setWindowTitle("漏句复查")
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
@@ -257,6 +265,7 @@ class GapReviewDialog(QDialog):
         self.setMinimumSize(760, 480)
 
         self.media = media
+        self.subtitle_path = subtitle_path
         self.subtitles = sorted(
             (cue for cue in (subtitles or ()) if getattr(cue, "end_time", 0) > getattr(cue, "start_time", 0)),
             key=lambda cue: cue.start_time,
@@ -312,7 +321,7 @@ class GapReviewDialog(QDialog):
         header_layout.addWidget(self.header_close_btn)
         layout.addWidget(self.header_bar)
 
-        self.status = CaptionLabel("正在读取原声音轨…", self.container)
+        self.status = CaptionLabel("正在读取音轨…", self.container)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
@@ -333,6 +342,11 @@ class GapReviewDialog(QDialog):
         self.boost_audio.setChecked(True)
         self.boost_audio.setToolTip("使用 FFmpeg 动态音量放大（speechnorm），便于听清轻声或耳语对白")
         toolbar.addWidget(self.boost_audio)
+        self.original_audio = CheckBox("试听原声轨", self.toolbar_card)
+        source = resolve_project_audio(subtitle_path, media)
+        self.original_audio.setVisible(bool(source and source.audio_track == "bs_roformer"))
+        self.original_audio.toggled.connect(lambda _: self.audio_player.stop())
+        toolbar.addWidget(self.original_audio)
         self.context_preview = CheckBox("含前后 1.5 秒上下文", self.toolbar_card)
         self.context_preview.setChecked(False)
         self.context_preview.setToolTip("试听时向前后各多播 1.5 秒，帮助结合邻句确认语境")
@@ -432,7 +446,8 @@ class GapReviewDialog(QDialog):
         _connect_theme_listener(self, self._apply_theme_style)
         apply_page_font(self)
 
-        self.worker = GapReviewThread(media, subtitles, config, previous_records=previous_records)
+        self.worker = GapReviewThread(media, subtitles, config, previous_records=previous_records,
+                                      subtitle_path=subtitle_path)
         self.worker.ready.connect(self._show_rows)
         self.worker.status.connect(self.status.setText)
         self.worker.error.connect(self._on_worker_error)
@@ -521,7 +536,9 @@ class GapReviewDialog(QDialog):
             meta.append(f"音量 {signals['rms_db']:.1f} dB")
         track = getattr(cue, "audio_track", "")
         if track:
-            track_name = {"original": "原声", "mdx": "分离人声", "both": "双轨"}.get(track, track)
+            track_name = {
+                "original": "原声", "mdx": "分离人声", "bs_roformer": "分离人声", "both": "双轨",
+            }.get(track, track)
             meta.append(f"来源 {track_name}")
         if meta:
             details.append(" · ".join(meta))
@@ -783,10 +800,14 @@ class GapReviewDialog(QDialog):
     def gap_records(self):
         return [cue.to_record() for cue in self.rows if hasattr(cue, "to_record")]
 
+    def _preview_media(self):
+        source = resolve_project_audio(self.subtitle_path, self.media, prefer_dialogue=not self.original_audio.isChecked())
+        return source.path if source else self.media
+
     def _build_preview_args(self, cue):
         pad_ms = 1500 if self.context_preview.isChecked() else 350
         return AudioSegmentPlayer.build_ffmpeg_args(
-            self.media,
+            self._preview_media(),
             cue.start_time,
             cue.end_time,
             self.preview_file,
@@ -801,7 +822,7 @@ class GapReviewDialog(QDialog):
         cue = self.rows[row]
         pad_ms = 1500 if self.context_preview.isChecked() else 350
         self.audio_player.play_segment(
-            self.media,
+            self._preview_media(),
             cue.start_time,
             cue.end_time,
             pad_ms=pad_ms,

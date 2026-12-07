@@ -16,7 +16,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "windows")
 os.environ.setdefault("QT_QPA_PLATFORM_PLUGIN_PATH", str(ROOT / "runtime/Lib/site-packages/PyQt5/Qt5/plugins"))
 
 from app.core.bk_asr.faster_whisper import FasterWhisperASR, _parse_progress, _read_output
-from app.core.entities import TranscribeConfig
 from app.core.utils.faster_whisper_runtime import ProgramInfo, resolve_program
 
 
@@ -28,7 +27,7 @@ class EngineTests(unittest.TestCase):
         self.audio.write_bytes(b"test wav")
         self.executable = self.root / "独立引擎.exe"
         self.executable.touch()
-        self.info = ProgramInfo(str(self.executable), "r245.4", "--batched --vad_method --ff_vocal_extract", "r245.4:123:1")
+        self.info = ProgramInfo(str(self.executable), "r245.4", "--vad_method --ff_vocal_extract", "r245.4:123:1")
         self.inspection = patch("app.core.bk_asr.faster_whisper.inspect_program", return_value=self.info)
         self.inspection.start()
         self.cache = patch("app.core.bk_asr.base.CacheManager")
@@ -66,18 +65,18 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(EnvironmentError):
             resolve_program(str(self.root / "missing.exe"), "cuda")
 
-    def test_cpu_and_nonbatched_commands_do_not_get_gpu_batch_flags(self):
+    def test_cpu_and_cuda_commands_use_sequential_decoding(self):
         cpu = self.engine(device="cpu")._build_command(str(self.audio))
+        cuda = self.engine()._build_command(str(self.audio))
         self.assertNotIn("--compute_type", cpu)
-        self.assertNotIn("--batched", cpu)
-        sequential = self.engine(batched=False)._build_command(str(self.audio))
-        self.assertNotIn("--batch_size", sequential)
-        self.assertIn("float16", sequential)
+        self.assertEqual(cuda[cuda.index("--compute_type") + 1], "float16")
+        for command in (cpu, cuda):
+            self.assertNotIn("--batched", command)
+            self.assertNotIn("--batch_size", command)
 
-    def test_batch_32_and_both_mdx_interfaces(self):
-        engine = self.engine(batch_size=32, ff_mdx_kim2=True)
+    def test_both_mdx_interfaces(self):
+        engine = self.engine(ff_mdx_kim2=True)
         command = engine._build_command(str(self.audio))
-        self.assertEqual(command[command.index("--batch_size") + 1], "32")
         self.assertIn("--ff_vocal_extract", command)
         self.assertIn("mdx_kim2", command)
         engine.program_info = replace(self.info, help_text="--ff_mdx_kim2")
@@ -94,7 +93,7 @@ class EngineTests(unittest.TestCase):
         events = []
         output = (
             "100% | model download | 2 GB/s\n"
-            "Starting batched faster-whisper inference.\n"
+            "Starting sequential faster-whisper inference.\n"
             "4% | 430/10698 | 00:19<<07:53 | 21.70 audio seconds/s\r"
             "37.5% | 4000/10698 | 01:30<<02:40 | 40.0 audio seconds/s\r"
             "100% | 10698/10698 | 03:49<<00:00 | 46.65 audio seconds/s\r"
@@ -121,7 +120,7 @@ Path(sys.argv[1]).with_suffix('.srt').write_text('1\n00:00:00,100 --> 00:00:01,2
 sys.stdout.write("\r100% | 10698/10698 | 03:49<<00:00 | 46.65 audio seconds/s\n")
 sys.stdout.flush()
 '''
-        def command(wav, batch_size=None, *, native_words=False):
+        def command(wav, *, native_words=False):
             return [sys.executable, "-u", "-c", script, str(wav), str(acknowledgement)]
         def receive(value, message):
             if value == 4:
@@ -150,49 +149,27 @@ sys.stdout.flush()
             with self.assertRaises(RuntimeError):
                 engine._run()
 
-    def test_oom_halves_batch_and_partial_output_is_removed(self):
-        engine = self.engine(batch_size=32)
-        seen = []
-        events = []
-        def start(cmd, **kwargs):
-            size = int(cmd[cmd.index("--batch_size") + 1])
-            seen.append(size)
-            output = Path(cmd[cmd.index("-l") - 1]).with_suffix(".srt")
-            self.assertFalse(output.exists())
-            if size > 8:
-                return self.fake_process(code=1, text="CUDA failed with error out of memory", output=True)(cmd)
-            return self.fake_process()(cmd)
-        with patch("app.core.bk_asr.faster_whisper.subprocess.Popen", side_effect=start):
-            engine._run(lambda value, text: events.append(text))
-        self.assertEqual(seen, [32, 16, 8])
-        self.assertEqual(engine.last_run["actual_batch_size"], 8)
-        self.assertEqual(engine.batch_size, 32)
-        self.assertTrue(any("批量 8" in event for event in events))
-
-    def test_benchmark_oom_does_not_retry(self):
-        engine = self.engine(batch_size=32, auto_reduce_batch=False)
-        with patch("app.core.bk_asr.faster_whisper.subprocess.Popen", side_effect=self.fake_process(code=1, text="out of memory", output=False)) as start:
-            with self.assertRaises(RuntimeError):
+    def test_sequential_oom_is_reported_as_an_error(self):
+        engine = self.engine()
+        with patch(
+            "app.core.bk_asr.faster_whisper.subprocess.Popen",
+            side_effect=self.fake_process(code=1, text="CUDA out of memory"),
+        ) as start:
+            with self.assertRaisesRegex(RuntimeError, "CUDA out of memory"):
                 engine._run()
         self.assertEqual(start.call_count, 1)
-
-    def test_oom_stops_at_batch_one(self):
-        engine = self.engine(batch_size=2)
-        with patch("app.core.bk_asr.faster_whisper.subprocess.Popen", side_effect=self.fake_process(code=1, text="out of memory", output=False)) as start:
-            with self.assertRaises(RuntimeError):
-                engine._run()
-        self.assertEqual(start.call_count, 2)
-        self.assertEqual(engine.last_run["actual_batch_size"], 1)
+        self.assertFalse(engine.last_run["success"])
+        self.assertTrue(engine.last_run["attempts"][0]["oom"])
 
     def test_word_timestamp_mode_preserved(self):
         command = self.engine(need_word_time_stamp=True)._build_command(str(self.audio))
         self.assertEqual(command[command.index("--one_word") + 1], "1")
         self.assertNotIn("--sentence", command)
 
-    def test_cache_changes_for_engine_batch_vad_and_model(self):
+    def test_cache_changes_for_engine_vad_and_model(self):
         engine = self.engine()
         original = engine._get_key()
-        for field, value in [("batch_size", 32), ("vad_threshold", 0.35), ("model_path", "large-v3")]:
+        for field, value in [("vad_threshold", 0.35), ("model_path", "large-v3")]:
             previous = getattr(engine, field)
             setattr(engine, field, value)
             self.assertNotEqual(original, engine._get_key())
@@ -200,11 +177,31 @@ sys.stdout.flush()
         engine.program_info = replace(self.info, fingerprint="r245.2:122:0")
         self.assertNotEqual(original, engine._get_key())
 
-    def test_legacy_task_defaults_preserved(self):
-        config = TranscribeConfig()
-        self.assertTrue(config.faster_whisper_batched)
-        self.assertEqual(config.faster_whisper_batch_size, 4)
-        self.assertTrue(config.faster_whisper_auto_reduce_batch)
+    def test_legacy_profile_loads_model_and_vad_without_retired_options(self):
+        from app.common.config import Config, load_config_with_backup
+        from app.core.entities import FasterWhisperModelEnum
+
+        config = Config()
+        items = (config.faster_whisper_preset, config.faster_whisper_model, config.faster_whisper_vad_threshold)
+        original = [item.value for item in items]
+        settings = self.root / "settings.json"
+        settings.write_text(json.dumps({"FasterWhisper": {
+            "Preset": "均衡候选",
+            "Model": "large-v3",
+            "VadThreshold": 0.35,
+            "Batched": True,
+            "BatchSize": 16,
+            "AutoReduceBatch": True,
+        }}), encoding="utf-8")
+        try:
+            load_config_with_backup(settings, config)
+            self.assertEqual(config.faster_whisper_preset.value, "自定义")
+            self.assertEqual(config.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
+            self.assertEqual(config.faster_whisper_vad_threshold.value, 0.35)
+            self.assertTrue({"Batched", "BatchSize", "AutoReduceBatch"}.isdisjoint(config.toDict()["FasterWhisper"]))
+        finally:
+            for item, value in zip(items, original):
+                item.value = value
 
 
 class OutputParserTests(unittest.TestCase):
@@ -248,7 +245,7 @@ class UITests(unittest.TestCase):
                     sip.delete(page)
                 cfg.set(cfg.faster_whisper_preset, previous)
 
-    def test_batch_controls_presets_and_task_configuration(self):
+    def test_sequential_presets_and_task_configuration(self):
         from PyQt5.QtWidgets import QApplication
         from PyQt5 import sip
         from qfluentwidgets.common.config import QConfig
@@ -268,36 +265,25 @@ class UITests(unittest.TestCase):
         with patch.object(QConfig, "save"), patch("app.components.FasterWhisperSettingWidget.MODEL_PATH", model_root):
             widget = FasterWhisperSettingWidget()
             try:
+                for card in ("batched_card", "batch_size_card", "auto_reduce_card"):
+                    self.assertFalse(hasattr(widget, card))
+                cfg.set(cfg.faster_whisper_preset, "自定义")
                 cfg.set(cfg.faster_whisper_preset, "兼容")
                 self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V1)
                 cfg.set(cfg.faster_whisper_preset, "快速候选")
                 self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3_TURBO)
-                self.assertTrue(cfg.faster_whisper_batched.value)
-                self.assertEqual(cfg.faster_whisper_batch_size.value, 4)
-                cfg.set(cfg.faster_whisper_preset, "均衡候选")
-                self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
-                self.assertTrue(cfg.faster_whisper_batched.value)
-                self.assertEqual(cfg.faster_whisper_batch_size.value, 16)
                 cfg.set(cfg.faster_whisper_preset, "精度候选")
                 self.assertEqual(cfg.faster_whisper_model.value, FasterWhisperModelEnum.LARGE_V3)
-                self.assertFalse(cfg.faster_whisper_batched.value)
-                cfg.set(cfg.faster_whisper_preset, "兼容")
-                cfg.set(cfg.faster_whisper_batch_size, 32)
+                cfg.set(cfg.faster_whisper_vad_threshold, 0.35)
                 self.assertEqual(cfg.faster_whisper_preset.value, "自定义")
                 cfg.set(cfg.faster_whisper_device, "cpu")
-                self.assertFalse(widget.batched_card.isEnabled())
-                self.assertFalse(widget.batch_size_card.isEnabled())
-                cfg.set(cfg.faster_whisper_device, "cuda")
-                cfg.set(cfg.faster_whisper_batched, True)
-                self.assertTrue(widget.batch_size_card.isEnabled())
                 cfg.set(cfg.transcribe_model, TranscribeModelEnum.FASTER_WHISPER)
                 task = TaskFactory.create_transcribe_task(str(ROOT / "example.mp4"))
-                self.assertEqual(task.transcribe_config.faster_whisper_batch_size, 32)
-                cfg.set(cfg.faster_whisper_batched, False)
-                self.assertFalse(widget.batch_size_card.isEnabled())
+                self.assertEqual(task.transcribe_config.faster_whisper_model, FasterWhisperModelEnum.LARGE_V3.value)
+                self.assertEqual(task.transcribe_config.faster_whisper_device, "cpu")
+                self.assertEqual(task.transcribe_config.faster_whisper_vad_threshold, 0.35)
                 self.assertEqual(widget.vad_threshold_card.spinBox.singleStep(), 0.05)
                 self.assertEqual(widget.vad_threshold_card.spinBox.decimals(), 2)
-                cfg.set(cfg.faster_whisper_batched, True)
                 from PyQt5.QtCore import Qt
                 widget.setAttribute(Qt.WA_DontShowOnScreen, True)
                 widget.setStyleSheet("FasterWhisperSettingWidget { background-color: #202020; }")

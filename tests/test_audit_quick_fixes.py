@@ -42,7 +42,6 @@ from app.core.subtitle_processor.pipeline_runner import (
     SubtitlePipelineRunner,
 )
 from app.core.subtitle_processor.translate import (
-    BingTranslator,
     DeepLXTranslator,
     GoogleTranslator,
     OpenAITranslator,
@@ -722,7 +721,7 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
                         need_split=True,
                         need_optimize=False,
                         need_translate=True,
-                        translator_service=TranslatorServiceEnum.BING,
+                        translator_service=TranslatorServiceEnum.GOOGLE,
                         deeplx_endpoint="",
                         target_language="简体中文",
                         subtitle_layout="原文在上",
@@ -768,7 +767,7 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
                     need_optimize=False,
                     need_translate=True,
                     export_all_layouts=True,
-                    translator_service=TranslatorServiceEnum.BING,
+                    translator_service=TranslatorServiceEnum.GOOGLE,
                     target_language="简体中文",
                     subtitle_layout="原文在上",
                 ),
@@ -809,28 +808,9 @@ class TestQuickFixesTranslationAndPipeline(unittest.TestCase):
         self.assertEqual(g_cache.cache_manager.get_translation.call_args.args[0], truncated)
         self.assertEqual(g_cache.cache_manager.set_translation.call_args.args[0], truncated)
 
-        with patch.object(BingTranslator, "_init_session", lambda self: None):
-            b_no_cache = BingTranslator(thread_num=1, target_language="Chinese", use_cache=False)
-            self.addCleanup(b_no_cache.stop)
-            b_no_cache.cache_manager = MagicMock()
-            fake_bing_resp = SimpleNamespace(
-                status_code=200,
-                raise_for_status=lambda: None,
-                json=lambda: [{"translations": [{"text": "必应译文"}]}],
-            )
-            with patch.object(b_no_cache.session, "post", return_value=fake_bing_resp):
-                out_b = b_no_cache._translate_chunk({"1": "hi"})
-            self.assertEqual(out_b["1"], "必应译文")
-            b_no_cache.cache_manager.set_translation.assert_not_called()
-
-            b_cache = BingTranslator(thread_num=1, target_language="Chinese", use_cache=True)
-            self.addCleanup(b_cache.stop)
-            b_cache.cache_manager = MagicMock()
-            b_cache.cache_manager.get_translation.return_value = None
-            with patch.object(b_cache.session, "post", return_value=fake_bing_resp):
-                b_cache._translate_chunk({"1": long_text})
-            self.assertEqual(b_cache.cache_manager.get_translation.call_args.args[0], truncated)
-            self.assertEqual(b_cache.cache_manager.set_translation.call_args.args[0], truncated)
+        with patch.dict(os.environ, {"DEEPLX_ENDPOINT": ""}, clear=False):
+            with self.assertRaises(ValueError):
+                DeepLXTranslator(thread_num=1, target_language="Chinese", use_cache=False, endpoint="")
 
         d_no_cache = DeepLXTranslator(
             thread_num=1,
@@ -901,7 +881,7 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
                         need_split=True,
                         need_optimize=False,
                         need_translate=True,
-                        translator_service=TranslatorServiceEnum.BING,
+                        translator_service=TranslatorServiceEnum.GOOGLE,
                         target_language="简体中文",
                         subtitle_layout="原文在上",
                     ),
@@ -952,7 +932,7 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
                     need_optimize=False,
                     need_translate=True,
                     export_all_layouts=True,
-                    translator_service=TranslatorServiceEnum.BING,
+                    translator_service=TranslatorServiceEnum.GOOGLE,
                     target_language="简体中文",
                     subtitle_layout="原文在上",
                 ),
@@ -1168,7 +1148,7 @@ class TestFollowupP1P2Fixes(unittest.TestCase):
                     need_split=False,
                     need_optimize=False,
                     need_translate=True,
-                    translator_service=TranslatorServiceEnum.BING,
+                    translator_service=TranslatorServiceEnum.GOOGLE,
                     target_language="简体中文",
                     subtitle_layout="原文在上",
                 ),

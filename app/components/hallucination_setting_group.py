@@ -29,6 +29,8 @@ REASONS = {
     "phrase_repeated_by_whisper": "仅 Whisper 重听结果相同，保留原文待独立复核",
     "whisper_retry_diverged": "Whisper 重听与原文不一致，保留原文待独立复核",
     "whisper_retry_empty_unconfirmed": "Whisper 重听未识别出对白，保留原文待独立复核",
+    "qwen_retry_diverged": "Qwen3-ASR 复核与原文不一致，保留原文待审校",
+    "qwen_retry_empty_unconfirmed": "Qwen3-ASR 复核未识别出对白，保留原文待审校",
     "isolated_greeting_with_anomalous_timing": "孤立问候/客套幻觉（词时长或静音间隔异常），已过滤",
     "unlisted_hallucination_unconfirmed_on_retry": "极端异常低置信片段经二次复查未证实，已过滤",
     "suspicious_unlisted_retry_failed": "极端异常片段复查失败，保守保留原文",

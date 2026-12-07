@@ -81,6 +81,54 @@ class _IsolatedAuditCase(unittest.TestCase):
 
 
 class SoftSubtitlePublishTimingTests(_IsolatedAuditCase):
+    def test_publishing_staged_srt_honors_new_layout_and_rolls_back_failed_commit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stage = root / "work" / "subtitle"
+            stage.mkdir(parents=True)
+            video = root / "episode.mp4"
+            video.write_bytes(b"publish media")
+            raw, draft = stage / "episode.raw.srt", stage / "episode.srt"
+            ASRData([ASRDataSeg("hello", 0, 1000)]).to_srt(save_path=str(raw))
+            hidden = ASRDataSeg("ignore", 1100, 2000, review_status="ignored")
+            ASRData([ASRDataSeg("hello", 0, 1000, "你好"), hidden]).to_srt("译文在上", str(draft))
+            task = BatchTask(str(video), BatchTaskType.FULL_PROCESS)
+            task.source_subtitle_path = str(raw)
+            config = SubtitleConfig(need_translate=True, subtitle_layout="仅原文", export_all_layouts=True)
+            publish = BatchProcessThread._publish_staged_soft_subtitle
+            dest = Path(publish(task, str(video), str(draft), subtitle_config=config))
+            self.assertEqual(dest.read_text(encoding="utf-8").splitlines()[2:], ["hello"])
+            self.assertEqual(len(ASRData.from_subtitle_file(str(dest), include_ignored=True).segments), 2)
+            expected = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.glob("*.srt")}
+            state, state_file = ProjectTranslationState.load(str(raw), str(video))
+            self.assertEqual(state.reviewed_output_for(raw), dest.resolve())
+            state_bytes = state_file.read_bytes()
+
+            config.subtitle_layout = "译文在上"
+            ASRData([ASRDataSeg("hello", 0, 1000, "新译文"), hidden]).to_srt("译文在上", str(draft))
+            from app.core.subtitle_processor import translation_state
+            save_json = translation_state.atomic_write_json
+
+            def fail_state(path, *args, **kwargs):
+                if Path(path) == state_file:
+                    raise OSError("cannot commit state")
+                return save_json(path, *args, **kwargs)
+
+            with patch.object(translation_state, "atomic_write_json", side_effect=fail_state), \
+                    self.assertRaisesRegex(OSError, "cannot commit state"):
+                publish(task, str(video), str(draft), subtitle_config=config)
+            self.assertEqual(state_file.read_bytes(), state_bytes)
+            for path, snapshot in expected.items():
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), snapshot)
+                self.assertEqual(len(ASRData.from_subtitle_file(str(path), include_ignored=True).segments), 2)
+
+            # A downloaded subtitle beside its video must survive publishing the reviewed translation.
+            task.source_subtitle_path = str(dest)
+            original = dest.read_bytes()
+            delivery = Path(publish(task, str(video), str(draft), subtitle_config=config))
+            self.assertNotEqual(delivery, dest)
+            self.assertEqual(dest.read_bytes(), original)
+
     def test_soft_subtitle_with_review_stages_in_workdir_and_publishes_only_on_confirm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -359,6 +407,39 @@ class ProjectTargetLanguagePersistenceTests(_IsolatedAuditCase):
 
 
 class BatchReviewPauseAndPerRowTypeTests(_IsolatedAuditCase):
+    def test_resume_keeps_review_rows_when_subtitles_cannot_be_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "review.mp4"
+            video.write_bytes(b"review media")
+            sub = video.with_suffix(".srt")
+            worker = BatchProcessThread()
+            task = BatchTask(str(video), BatchTaskType.FULL_PROCESS, review_before_synthesis=True)
+            task.source_subtitle_path = task.subtitle_output_path = str(sub)
+            task.subtitle_config = SubtitleConfig(need_translate=True, subtitle_layout="译文在上")
+            task.status = BatchTaskStatus.NEEDS_REVIEW
+            task.synthesis_only = True
+            task.untranslated_rows = ["1"]
+            worker.current_tasks[str(video)] = task
+            with patch.object(worker, "isRunning", return_value=True):
+                for content in (None, b"\xff\xff\xff", b"not a subtitle"):
+                    if content is not None:
+                        sub.write_bytes(content)
+                    for force in (False, True):
+                        with self.subTest(content=content, force=force):
+                            self.assertFalse(worker.resume_synthesis(str(video), force=force))
+                            self.assertEqual(task.untranslated_rows, ["1"])
+                            self.assertTrue(worker.task_queue.empty())
+                            self.assertIn("字幕", task.error_message)
+
+                ASRData([ASRDataSeg("hello", 0, 1000, "你好")]).to_srt(save_path=str(sub), layout="译文在上")
+                self.assertTrue(worker.resume_synthesis(str(video)))
+                sub.write_text("damaged after enqueue", encoding="utf-8")
+                with patch.object(worker, "_start_full_process_synthesis") as synth:
+                    worker._process_task(worker.task_queue.get_nowait())
+                    synth.assert_not_called()
+                self.assertEqual(task.status, BatchTaskStatus.FAILED)
+                self.assertEqual(task.untranslated_rows, ["1"])
+
     def test_batch_full_process_pauses_at_needs_review_on_missing_translation_and_resumes_synthesis_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -143,7 +143,7 @@ class ReviewFixTests(unittest.TestCase):
                             raise response
                         return response
                 translator = Translator(thread_num=1)
-                task = self.task(need_translate=True, translator_service=TranslatorServiceEnum.BING)
+                task = self.task(need_translate=True, translator_service=TranslatorServiceEnum.GOOGLE)
                 Path(task.output_path).write_text("EXISTING RESULT", encoding="utf-8")
                 worker = SubtitleThread(task)
                 errors, done, progress = [], [], []

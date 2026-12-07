@@ -9,7 +9,7 @@ from .asr_data import ASRDataSeg
 from .hallucination_phrases import load_phrase_catalog, looks_looping, normalize
 from .hallucination_settings import HallucinationConfig
 
-FILTER_VERSION = "whisper-evidence-v14"
+FILTER_VERSION = "whisper-evidence-v15"
 REPEATED_PHRASE = re.compile(r"(.{3,60}?)\1+")
 REPETITION_REASON = "repetition_with_anomalous_alignment"
 CUE_PADDING_MS = 120
@@ -561,6 +561,8 @@ def filter_hallucinations(
                             kept_override = "whisper_retry_empty_unconfirmed"
                     elif confirmed:
                         kept_override = "unlisted_phrase_verified_real" if unlisted_verification else "known_phrase_verified_real"
+                    elif verifier == "qwen":
+                        kept_override = "qwen_retry_diverged" if retry_norm else "qwen_retry_empty_unconfirmed"
                     else:
                         reason = (
                             "unlisted_hallucination_unconfirmed_on_retry"

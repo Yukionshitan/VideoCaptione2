@@ -852,6 +852,7 @@ def build_from_faster_whisper(
     detected_language: str = "",
     audio_duration_seconds: Optional[float] = None,
     asr_run_id: Optional[str] = None,
+    vad_speech_spans: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> ASREvidenceTrack:
     """Build a three-layer ASREvidenceTrack from Faster-Whisper raw JSON & production output."""
     run_id = asr_run_id or new_asr_run_id()
@@ -925,11 +926,19 @@ def build_from_faster_whisper(
             )
         )
 
+    clean_vad_spans = tuple(
+        dict(span)
+        for span in (vad_speech_spans or ())
+        if isinstance(span, dict)
+        and isinstance(span.get("start_ms"), (int, float))
+        and isinstance(span.get("end_ms"), (int, float))
+        and int(span["end_ms"]) > int(span["start_ms"])
+    )
     track_origin = TIMING_ORIGIN_REAL_WORD if raw_words else TIMING_ORIGIN_UNKNOWN
     raw_layer = RawASREvidence(
         words=tuple(raw_words),
         raw_segments=tuple(raw_segments),
-        vad_speech_spans=(),
+        vad_speech_spans=clean_vad_spans,
         raw_srt_sha256=compute_text_sha256(raw_srt),
     )
     raw_layer = RawASREvidence(

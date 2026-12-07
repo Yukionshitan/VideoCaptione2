@@ -89,6 +89,7 @@ class ReviewService:
             self.model._data,
             row_errors=self.model._row_errors,
             shadow_report=self.workspace.shadow_report,
+            verification_regions=(self.workspace.project_service.verification_regions() or ()) if scope != "translation" else (),
             gap_scan_rows=gaps,
             dismissed_ids=self.workspace.dismissed_review_ids,
             error_revision=self.model.row_error_revision,

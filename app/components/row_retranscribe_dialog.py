@@ -50,6 +50,7 @@ from app.core.bk_asr.row_retranscriber import (
     audition_placeholder,
     relisten_span_key,
     retranscribe_subtitle_rows,
+    with_verification_spans,
 )
 from app.core.bk_asr.relisten_groups import group_relisten_rows, relisten_targets
 from app.core.entities import SubtitleConfig, TranscribeConfig
@@ -192,10 +193,17 @@ class RowRetranscribeDialog(QDialog):
         auto_chinese_gloss: bool = True,
         target_language: str = "",
         cached_results: Optional[dict] = None,
+        verification_spans=None,
         on_results_ready: Optional[Callable[[list, str], None]] = None,
+        original_media_path: Optional[str] = None,
     ):
         super().__init__(parent)
         self.media_path = media_path
+        self.original_media_path = (
+            str(original_media_path)
+            if original_media_path and str(original_media_path) != str(media_path)
+            else None
+        )
         self.rows_payload = list(rows_payload)
         self.transcribe_config = transcribe_config
         self.subtitle_rows = dict(subtitle_rows or {})
@@ -206,6 +214,7 @@ class RowRetranscribeDialog(QDialog):
         self._default_multipass = bool(multipass_mode)
         self._default_auto_gloss = bool(auto_chinese_gloss and subtitle_config is not None)
         self._cached_results: dict = dict(cached_results or {})
+        self._verification_spans = verification_spans
         self._on_results_ready = on_results_ready
         self._pending_cached_entries: list = []
         self._active_run_mode: str = ""
@@ -242,7 +251,7 @@ class RowRetranscribeDialog(QDialog):
         self.title_label = BodyLabel(self.tr("本地双模型重听识别"), self)
         setFont(self.title_label, 16, QFont.DemiBold)
         self.status_label = CaptionLabel(
-            self.tr(f"准备重听 {len(self.rows_payload)} 行原声（Whisper 非批量模式 + Qwen3-ASR）…"),
+            self.tr(f"准备重听 {len(self.rows_payload)} 行原声（Whisper + Qwen3-ASR）…"),
             self,
         )
         self.status_label.setWordWrap(True)
@@ -289,6 +298,12 @@ class RowRetranscribeDialog(QDialog):
         self.context_preview = CheckBox(self.tr("试听含前后 1s 语境"), self.toolbar_card)
         self.context_preview.setChecked(True)
         tb.addWidget(self.context_preview)
+
+        self.original_audio = CheckBox(self.tr("试听原声轨"), self.toolbar_card)
+        self.original_audio.setToolTip(self.tr("项目有分离人声时，勾选可改听原声进行对比"))
+        self.original_audio.setVisible(bool(self.original_media_path))
+        self.original_audio.toggled.connect(lambda _: self.audio_player.stop())
+        tb.addWidget(self.original_audio)
 
         tb.addStretch(1)
 
@@ -658,7 +673,7 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.stop()
         self.busy_bar.hide()
         self.rerun_btn.setEnabled(True)
-        fresh_results = list(results or ())
+        fresh_results = [with_verification_spans(entry, self._verification_spans) for entry in results or ()]
         mode = self._active_run_mode or self._current_cache_mode()
         self._persist_results(fresh_results, mode)
         pending = list(self._pending_cached_entries)
@@ -969,8 +984,13 @@ class RowRetranscribeDialog(QDialog):
                     start, end = group[0][2], max(row[3] for row in group)
                     break
         pad = 1000 if self.context_preview.isChecked() else 250
+        preview_media = (
+            self.original_media_path
+            if (self.original_media_path and self.original_audio.isChecked())
+            else self.media_path
+        )
         self.audio_player.play_segment(
-            self.media_path,
+            preview_media,
             start, end,
             pad_ms=pad,
             boost_audio=self.boost_relisten.isChecked(),

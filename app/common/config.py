@@ -23,6 +23,7 @@ from qfluentwidgets import (
 from app.config import MODEL_PATH, WORK_PATH, SETTINGS_PATH
 from app.core.bk_asr.hallucination_settings import HallucinationConfig
 from app.core.utils.atomic_io import atomic_write_json
+from app.core.utils.faster_whisper_runtime import PRESETS as FASTER_WHISPER_PRESETS
 from app.core.utils.logger import setup_logger
 from ..core.entities import (
     LLMServiceEnum,
@@ -77,7 +78,7 @@ class Config(QConfig):
     llm_service = OptionsConfigItem(
         "LLM",
         "LLMService",
-        LLMServiceEnum.PUBLIC,
+        LLMServiceEnum.OPENAI,
         OptionsValidator(LLMServiceEnum),
         EnumSerializer(LLMServiceEnum),
     )
@@ -86,7 +87,7 @@ class Config(QConfig):
     openai_api_key = ConfigItem("LLM", "OpenAI_API_Key", "")
     openai_api_base = ConfigItem("LLM", "OpenAI_API_Base", "https://api.openai.com/v1")
 
-    silicon_cloud_model = ConfigItem("LLM", "SiliconCloud_Model", "gpt-4o-mini")
+    silicon_cloud_model = ConfigItem("LLM", "SiliconCloud_Model", "deepseek-ai/DeepSeek-V3.2")
     silicon_cloud_api_key = ConfigItem("LLM", "SiliconCloud_API_Key", "")
     silicon_cloud_api_base = ConfigItem(
         "LLM", "SiliconCloud_API_Base", "https://api.siliconflow.cn/v1"
@@ -98,7 +99,7 @@ class Config(QConfig):
         "LLM", "DeepSeek_API_Base", "https://api.deepseek.com/v1"
     )
 
-    ollama_model = ConfigItem("LLM", "Ollama_Model", "llama2")
+    ollama_model = ConfigItem("LLM", "Ollama_Model", "qwen2.5:7b")
     ollama_api_key = ConfigItem("LLM", "Ollama_API_Key", "ollama")
     ollama_api_base = ConfigItem("LLM", "Ollama_API_Base", "http://localhost:11434/v1")
 
@@ -108,7 +109,7 @@ class Config(QConfig):
         "LLM", "LmStudio_API_Base", "http://localhost:1234/v1"
     )
 
-    gemini_model = ConfigItem("LLM", "Gemini_Model", "gemini-pro")
+    gemini_model = ConfigItem("LLM", "Gemini_Model", "gemini-3.5-flash-lite")
     gemini_api_key = ConfigItem("LLM", "Gemini_API_Key", "")
     gemini_api_base = ConfigItem(
         "LLM",
@@ -122,18 +123,11 @@ class Config(QConfig):
         "LLM", "ChatGLM_API_Base", "https://open.bigmodel.cn/api/paas/v4"
     )
 
-    # 公益模型
-    public_model = ConfigItem("LLM", "Public_Model", "gpt-4o-mini")
-    public_api_key = ConfigItem(
-        "LLM", "Public_API_Key", "please-do-not-use-for-personal-purposes"
-    )
-    public_api_base = ConfigItem("LLM", "Public_API_Base", "https://ddg.bkfeng.top/v1")
-
     # ------------------- 翻译配置 -------------------
     translator_service = OptionsConfigItem(
         "Translate",
         "TranslatorServiceEnum",
-        TranslatorServiceEnum.BING,
+        TranslatorServiceEnum.OPENAI,
         OptionsValidator(TranslatorServiceEnum),
         EnumSerializer(TranslatorServiceEnum),
     )
@@ -194,14 +188,7 @@ class Config(QConfig):
     )
     faster_whisper_preset = OptionsConfigItem(
         "FasterWhisper", "Preset", "自定义",
-        OptionsValidator(["自定义", "兼容", "快速候选", "均衡候选", "精度候选", "轻声对白"]),
-    )
-    faster_whisper_batched = ConfigItem("FasterWhisper", "Batched", True, BoolValidator())
-    faster_whisper_batch_size = OptionsConfigItem(
-        "FasterWhisper", "BatchSize", 4, OptionsValidator([1, 2, 4, 8, 16, 32])
-    )
-    faster_whisper_auto_reduce_batch = ConfigItem(
-        "FasterWhisper", "AutoReduceBatch", True, BoolValidator()
+        OptionsValidator(["自定义", *FASTER_WHISPER_PRESETS]),
     )
     # VAD 参数
     faster_whisper_vad_filter = ConfigItem(
@@ -340,6 +327,7 @@ class Config(QConfig):
 
     # ------------------- 保存配置 -------------------
     work_dir = ConfigItem("Save", "Work_Dir", WORK_PATH, FolderValidator())
+    last_media_directory = ConfigItem("Save", "LastMediaDirectory", "")
     auto_save_on_exit = ConfigItem("Save", "AutoSaveOnExit", True, BoolValidator())
 
     # ------------------- 软件页面配置 -------------------
@@ -358,11 +346,6 @@ class Config(QConfig):
         OptionsValidator(Language),
         LanguageSerializer(),
         restart=True,
-    )
-
-    # ------------------- 更新配置 -------------------
-    checkUpdateAtStartUp = ConfigItem(
-        "Update", "CheckUpdateAtStartUp", False, BoolValidator()
     )
 
 
@@ -422,5 +405,11 @@ cfg = Config()
 cfg.themeMode.value = Theme.DARK
 cfg.themeColor.value = QColor(DEFAULT_THEME_COLOR)
 load_config_with_backup(SETTINGS_PATH, cfg, use_global=True)
+for model, base, obsolete in (
+    (cfg.silicon_cloud_model, cfg.silicon_cloud_api_base, ("gpt-4o-mini",)),
+    (cfg.gemini_model, cfg.gemini_api_base, ("gemini-pro", "gemini-2.0-flash-exp")),
+):
+    if base.value.rstrip("/") == base.defaultValue.rstrip("/") and model.value in obsolete:
+        model.value = model.defaultValue
 if cfg.themeColor.value.name(QColor.HexArgb).lower() == LEGACY_DEFAULT_THEME_COLOR:
     cfg.themeColor.value = QColor(DEFAULT_THEME_COLOR)

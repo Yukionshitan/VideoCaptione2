@@ -5,7 +5,6 @@ from pathlib import Path
 VERSION = "v1.3.4-local.1"
 YEAR = 2025
 APP_NAME = "VideoCaptioner"
-AUTHOR = "Weifeng"
 
 # 路径
 ROOT_PATH = Path(__file__).parent

@@ -173,10 +173,9 @@ class BaseASR:
 
     def run(self, callback=None, **kwargs) -> ASRData:
         check_cancelled()
-        cache_key = self._get_key()
         self.last_segmentation_outcome = None
         if self.use_cache:
-            cached = self._restore_cached_data(cache_key)
+            cached = self._restore_cached_data(self._get_key())
             if cached is not None:
                 return cached
 
@@ -191,6 +190,8 @@ class BaseASR:
         # Persist raw ASR evidence BEFORE applying any experimental segmentation projection so
         # toggling `legacy` <-> `dp_experimental` reuses cached raw ASR without GPU re-execution.
         if self.use_cache and self._can_cache_result():
+            # A fallback decoder may produce a different identity from the initial lookup.
+            cache_key = raw_track.cache_key
             try:
                 self.cache_manager.set_asr_result(
                     cache_key, self.__class__.__name__, resp_data

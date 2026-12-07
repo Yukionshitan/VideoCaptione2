@@ -116,6 +116,7 @@ class SubtitleWorkspace(QObject):
         self.agent_advisories: dict[str, dict] = {}
         self.agent_undo_snapshot: Optional[dict] = None
         self.project_generation = 0
+        self.replacing_project_rows = False
         self.evidence_revision = 0
         self._segment_index: Dict[str, str] = {}
         self._source_revisions: Dict[str, int] = {}

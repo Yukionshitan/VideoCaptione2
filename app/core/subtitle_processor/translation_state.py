@@ -311,6 +311,7 @@ class ProjectTranslationState:
     agent_review_dismissals: Set[str] = field(default_factory=set)
     reviewed_subtitle: Dict[str, Any] = field(default_factory=dict)
     target_language: str = ""
+    auto_glossary_prompt: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         payload = {
@@ -335,6 +336,8 @@ class ProjectTranslationState:
             payload["reviewed_subtitle"] = self.reviewed_subtitle
         if self.target_language:
             payload["target_language"] = self.target_language
+        if self.auto_glossary_prompt:
+            payload["auto_glossary_prompt"] = self.auto_glossary_prompt
         return payload
 
     @classmethod
@@ -395,6 +398,7 @@ class ProjectTranslationState:
             agent_review_dismissals={key for key in dismissals if isinstance(key, str)} if isinstance(dismissals, list) else set(),
             reviewed_subtitle=reviewed_subtitle if isinstance(reviewed_subtitle, dict) else {},
             target_language=target_language,
+            auto_glossary_prompt=str(data.get("auto_glossary_prompt") or "").strip(),
         )
 
     def resolved_target_language(self, segments: Optional[Sequence[ASRDataSeg]] = None) -> str:
@@ -742,12 +746,15 @@ class ProjectTranslationState:
         *,
         freeze_all: bool = False,
         action: str = "sync",
+        prune_missing: bool = False,
     ) -> None:
         """Update persisted segment entries without ever overwriting immutable original_asr_text."""
         ensure_segment_ids(segments)
         now = datetime.now().isoformat(timespec="seconds")
+        active_ids: Set[str] = set()
         for seg in segments:
             sid = seg.segment_id
+            active_ids.add(sid)
             prev = self.segments.get(sid) if isinstance(self.segments.get(sid), dict) else {}
             orig_asr = prev.get("original_asr_text") or seg.original_asr_text or seg.text
             history = list(prev.get("revision_history") or [])
@@ -872,11 +879,27 @@ class ProjectTranslationState:
                 "review_status": review_status,
                 "correction_decision": prev.get("correction_decision", "pending"),
                 "source_gap_id": seg.source_gap_id or prev.get("source_gap_id", ""),
-                "timing_origin": seg.timing_origin,
-                "source_word_ids": seg.source_word_ids,
+                "timing_origin": seg.timing_origin or prev.get("timing_origin", ""),
+                "source_word_ids": seg.source_word_ids or prev.get("source_word_ids", []),
                 "updated_at": now,
                 "revision_history": history,
             }
+        if prune_missing and active_ids:
+            stale_ids = [
+                sid
+                for sid, rec in self.segments.items()
+                if sid not in active_ids
+                and (
+                    freeze_all
+                    or (
+                        isinstance(rec, dict)
+                        and rec.get("review_status") != "frozen"
+                        and rec.get("edit_origin") not in ("user_edited", "user_requested")
+                    )
+                )
+            ]
+            for sid in stale_ids:
+                self.segments.pop(sid, None)
 
     @contextmanager
     def saving(

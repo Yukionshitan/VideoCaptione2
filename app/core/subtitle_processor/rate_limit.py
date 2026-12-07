@@ -133,28 +133,104 @@ def compute_backoff(attempt: int, *, base: float, cap: float, jitter: float = 0.
     return round(min(cap, delay), 3)
 
 
-class RateLimitBucket:
-    """Share cooldown, request spacing and adaptive concurrency per endpoint and key."""
+@dataclass(frozen=True)
+class AcquirePermit:
+    """Permit metadata bound to one `RateLimitBucket.acquire()` invocation."""
 
-    def __init__(self, bucket_key: str, max_concurrency: int = 4, recovery_threshold: int = 12):
+    is_probe: bool = False
+    circuit_generation: int = 0
+
+
+class RateLimitBucket:
+    """Share cooldown, pacing, AIMD adaptive concurrency, and circuit-breaker probing per endpoint/key.
+
+    Separates three concerns:
+    1. Concurrency control (`effective_limit`, AIMD additive increase / multiplicative decrease,
+       plus circuit-breaker single-probe admission after sustained overload).
+    2. Request pacing & shared cooldown (`request_interval`, `_next_request_at`, `cooldown_until`,
+       plus fail-fast server `blocked_until` for excessive `Retry-After` deadlines).
+    3. Single-request transient retry (handled by `LLMRequestRunner` without global downgrade
+       on an isolated HTTP 503 lacking explicit `Retry-After`).
+    """
+
+    def __init__(
+        self,
+        bucket_key: str,
+        max_concurrency: int = 4,
+        recovery_threshold: int = 12,
+        *,
+        overload_recovery_threshold: int = 5,
+        circuit_breaker_threshold: int = 5,
+        circuit_cooldown_seconds: float = 30.0,
+    ):
         self.bucket_key = bucket_key
         self._cond = threading.Condition()
         self.max_concurrency = max(1, int(max_concurrency))
         self.effective_limit = self.max_concurrency
         self.recovery_threshold = max(1, int(recovery_threshold))
+        self.overload_recovery_threshold = max(1, min(self.recovery_threshold, int(overload_recovery_threshold)))
+        self.circuit_breaker_threshold = max(2, int(circuit_breaker_threshold))
+        self.circuit_cooldown_seconds = max(5.0, float(circuit_cooldown_seconds))
         self.in_flight = 0
         self.cooldown_until = 0.0
+        self.blocked_until = 0.0
+        self.blocked_status: Optional[int] = None
         self.consecutive_successes = 0
+        self.consecutive_503 = 0
+        self.consecutive_overloads = 0
         self.request_interval = 0.0
         self._next_request_at = 0.0
         self._recover_after = 0.0
+        self._halve_cooldown_until = 0.0
+        self._pressure_mode: Optional[str] = None  # None | "overload" | "quota"
+        self._circuit_state: str = "closed"        # "closed" | "open" | "half_open"
+        self._circuit_generation: int = 0
+        self._circuit_open_count: int = 0
+        self._probe_in_flight: bool = False
+
+    @property
+    def circuit_state(self) -> str:
+        with self._cond:
+            return self._circuit_state
+
+    def blocked_remaining(self) -> tuple[float, Optional[int]]:
+        with self._cond:
+            remaining = self.blocked_until - time.monotonic()
+            if remaining <= 0:
+                self.blocked_until = 0.0
+                self.blocked_status = None
+                return 0.0, None
+            return remaining, self.blocked_status
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._cond:
+            now = time.monotonic()
+            return {
+                "bucket_key": self.bucket_key,
+                "max_concurrency": self.max_concurrency,
+                "effective_limit": self.effective_limit,
+                "in_flight": self.in_flight,
+                "request_interval": round(self.request_interval, 3),
+                "cooldown_remaining": round(max(0.0, self.cooldown_until - now), 3),
+                "blocked_remaining": round(max(0.0, self.blocked_until - now), 3),
+                "consecutive_503": self.consecutive_503,
+                "consecutive_overloads": self.consecutive_overloads,
+                "consecutive_successes": self.consecutive_successes,
+                "pressure_mode": self._pressure_mode,
+                "circuit_state": self._circuit_state,
+                "circuit_generation": self._circuit_generation,
+            }
 
     def update_ceiling(self, max_concurrency: int) -> None:
         ceiling = max(1, int(max_concurrency))
         with self._cond:
             if ceiling == self.max_concurrency:
                 return
-            if self.effective_limit == self.max_concurrency and not self.request_interval:
+            if (
+                self._circuit_state == "closed"
+                and self.effective_limit == self.max_concurrency
+                and not self.request_interval
+            ):
                 self.effective_limit = ceiling
             else:
                 self.effective_limit = min(self.effective_limit, ceiling)
@@ -162,7 +238,15 @@ class RateLimitBucket:
             self._cond.notify_all()
 
     @contextmanager
-    def acquire(self, stop_event: threading.Event, *, cancel_message: str = "翻译已取消", check_admission=None):
+    def acquire(
+        self,
+        stop_event: threading.Event,
+        *,
+        cancel_message: str = "翻译已取消",
+        check_admission=None,
+        max_wait_seconds: Optional[float] = None,
+    ):
+        permit = AcquirePermit()
         while True:
             if check_admission is not None:
                 check_admission()
@@ -170,53 +254,268 @@ class RateLimitBucket:
                 raise RuntimeError(cancel_message)
             with self._cond:
                 now = time.monotonic()
-                wait_seconds = max(self.cooldown_until, self._next_request_at) - now
-                if wait_seconds <= 0 and self.in_flight < self.effective_limit:
-                    self.in_flight += 1
-                    self._next_request_at = now + self.request_interval
-                    break
+                blocked_remaining = self.blocked_until - now
+                if blocked_remaining > 0:
+                    if max_wait_seconds is not None and blocked_remaining > max_wait_seconds:
+                        status = self.blocked_status or 429
+                        raise BatchTransportError(
+                            f"LLM 服务限流等待时间过长（HTTP {status}，共享桶禁发剩余 {int(round(blocked_remaining))} 秒，超过上限 {int(round(max_wait_seconds))} 秒）",
+                            status_code=status,
+                            retryable=False,
+                        )
+                elif self.blocked_until > 0:
+                    self.blocked_until = 0.0
+                    self.blocked_status = None
+
+                wait_seconds = max(self.cooldown_until, self.blocked_until, self._next_request_at) - now
                 if wait_seconds <= 0:
+                    if self._circuit_state == "open":
+                        self._circuit_state = "half_open"
+                        self._probe_in_flight = False
+                    if self._circuit_state == "half_open":
+                        if not self._probe_in_flight and self.in_flight == 0:
+                            self._probe_in_flight = True
+                            self.in_flight += 1
+                            self._next_request_at = now + self.request_interval
+                            permit = AcquirePermit(
+                                is_probe=True,
+                                circuit_generation=self._circuit_generation,
+                            )
+                            break
+                        self._cond.wait(timeout=0.1)
+                        continue
+                    if self.in_flight < self.effective_limit:
+                        self.in_flight += 1
+                        self._next_request_at = now + self.request_interval
+                        permit = AcquirePermit(
+                            is_probe=False,
+                            circuit_generation=self._circuit_generation,
+                        )
+                        break
                     self._cond.wait(timeout=0.1)
                     continue
             if stop_event.wait(wait_seconds):
                 raise RuntimeError(cancel_message)
         try:
-            yield
+            yield permit
         finally:
             with self._cond:
                 self.in_flight = max(0, self.in_flight - 1)
+                if permit.is_probe and permit.circuit_generation == self._circuit_generation:
+                    self._probe_in_flight = False
                 self._cond.notify_all()
 
-    def on_rate_limit(self, delay_seconds: float, *, status_code: int = 429) -> int:
-        """Apply bucket-wide cooldown and halve effective concurrency (floor = 1)."""
+    def _set_pressure_locked(self, mode: str, now: float, *, recovery_wait: Optional[float] = None) -> None:
+        if mode == "quota":
+            self._pressure_mode = "quota"
+        elif self._pressure_mode != "quota":
+            self._pressure_mode = "overload"
+        if recovery_wait is None:
+            recovery_wait = 180.0 if self._pressure_mode == "quota" else 20.0
+        self._recover_after = max(self._recover_after, max(now, self.cooldown_until) + recovery_wait)
+
+    def _is_matching_probe_locked(self, permit: Optional[AcquirePermit]) -> bool:
+        if self._circuit_state != "half_open":
+            return False
+        if permit is None:
+            return True
+        return permit.is_probe and permit.circuit_generation == self._circuit_generation
+
+    def _apply_windowed_halve_locked(self, now: float, delay: float) -> None:
+        already_halved_in_window = now < self._halve_cooldown_until
+        target = now + delay
+        if target > self.cooldown_until:
+            self.cooldown_until = target
+        if already_halved_in_window:
+            self._halve_cooldown_until = max(self._halve_cooldown_until, self.cooldown_until)
+        else:
+            self.effective_limit = max(1, self.effective_limit // 2)
+            self._halve_cooldown_until = max(self._halve_cooldown_until, self.cooldown_until)
+
+    def _open_circuit_locked(self, now: float, delay_seconds: float, *, status_code: int) -> None:
+        self._circuit_state = "open"
+        self._circuit_generation += 1
+        self._probe_in_flight = False
+        self.effective_limit = 1
+        probe_step = min(60.0, self.circuit_cooldown_seconds * (2 ** min(1, self._circuit_open_count)))
+        self._circuit_open_count += 1
+        target = now + max(max(0.0, float(delay_seconds)), probe_step)
+        if target > self.cooldown_until:
+            self.cooldown_until = target
+        self._halve_cooldown_until = max(self._halve_cooldown_until, self.cooldown_until)
+        min_interval = 4.1 if status_code == 429 else 2.0
+        self.request_interval = max(self.request_interval, min_interval)
+        self._next_request_at = max(self._next_request_at, now + self.request_interval)
+        self._set_pressure_locked("quota" if status_code == 429 else "overload", now)
+
+    def on_excessive_retry_after(
+        self,
+        retry_after_seconds: float,
+        *,
+        status_code: Optional[int] = 429,
+        permit: Optional[AcquirePermit] = None,
+    ) -> None:
+        """Record a server-mandated long Retry-After deadline on the shared bucket without locking `cooldown_until`."""
         with self._cond:
             now = time.monotonic()
-            if now >= self.cooldown_until:
-                self.effective_limit = max(1, self.effective_limit // 2)
-            target = now + max(0.0, float(delay_seconds))
-            if target > self.cooldown_until:
-                self.cooldown_until = target
-            self.request_interval = max(self.request_interval, 4.1 if status_code == 429 else 2.0)
-            self._next_request_at = max(self._next_request_at, now + self.request_interval)
-            recovery_wait = 300.0 if status_code == 429 else 60.0
-            self._recover_after = max(self._recover_after, self.cooldown_until + recovery_wait)
+            delay = max(0.0, float(retry_after_seconds))
+            deadline = now + delay
+            if deadline > self.blocked_until:
+                self.blocked_until = deadline
+                self.blocked_status = status_code or 429
+            self.effective_limit = 1
             self.consecutive_successes = 0
+            if self._is_matching_probe_locked(permit):
+                self._circuit_state = "open"
+                self._circuit_generation += 1
+                self._probe_in_flight = False
+            self._cond.notify_all()
+
+    def on_probe_failure(
+        self,
+        delay_seconds: float,
+        *,
+        status_code: Optional[int] = None,
+        permit: Optional[AcquirePermit] = None,
+    ) -> tuple[bool, int]:
+        """Reopen the circuit with escalated cooldown when a half-open probe fails with any 5xx/connection error."""
+        with self._cond:
+            if not self._is_matching_probe_locked(permit):
+                return False, self.effective_limit
+            now = time.monotonic()
+            self.consecutive_overloads += 1
+            self.consecutive_successes = 0
+            self._open_circuit_locked(now, max(0.0, float(delay_seconds)), status_code=status_code or 503)
+            self._cond.notify_all()
+            return True, self.effective_limit
+
+    def on_transient_503(
+        self,
+        delay_seconds: float,
+        *,
+        has_retry_after: bool = False,
+        permit: Optional[AcquirePermit] = None,
+    ) -> tuple[bool, int]:
+        """Handle HTTP 503 with AIMD escalation:
+        - Isolated 1st 503 without Retry-After: request-level retry only (no global downgrade).
+        - Isolated 1st 503 with explicit Retry-After: share server-requested cooldown without halving concurrency.
+        - Consecutive 503s (>= 2): halve concurrency (floor 1), short shared cooldown, mild pacing, fast recovery.
+        - Sustained overload (>= circuit_breaker_threshold or failed probe): open circuit with single-probe recovery.
+        Returns `(applied_shared_cooldown, effective_limit)`.
+        """
+        with self._cond:
+            now = time.monotonic()
+            delay = max(0.0, float(delay_seconds))
+            self.consecutive_503 += 1
+            self.consecutive_overloads += 1
+            self.consecutive_successes = 0
+
+            if self._is_matching_probe_locked(permit) or (
+                self._circuit_state == "closed" and self.consecutive_overloads >= self.circuit_breaker_threshold
+            ):
+                self._open_circuit_locked(now, delay, status_code=503)
+                self._cond.notify_all()
+                return True, self.effective_limit
+
+            if self._circuit_state != "closed":
+                # Stale pre-circuit failure while open/half_open: do not clobber active circuit state
+                return True, self.effective_limit
+
+            if self.consecutive_503 == 1:
+                if has_retry_after:
+                    target = now + delay
+                    if target > self.cooldown_until:
+                        self.cooldown_until = target
+                    self.request_interval = max(self.request_interval, 2.0)
+                    self._next_request_at = max(self._next_request_at, now + self.request_interval)
+                    self._set_pressure_locked("overload", now, recovery_wait=15.0)
+                    self._cond.notify_all()
+                    return True, self.effective_limit
+                return False, self.effective_limit
+
+            self._apply_windowed_halve_locked(now, delay)
+            self.request_interval = max(self.request_interval, 1.5)
+            self._next_request_at = max(self._next_request_at, now + self.request_interval)
+            self._set_pressure_locked("overload", now, recovery_wait=20.0)
+            self._cond.notify_all()
+            return True, self.effective_limit
+
+    def on_rate_limit(
+        self,
+        delay_seconds: float,
+        *,
+        status_code: int = 429,
+        has_retry_after: bool = False,
+        permit: Optional[AcquirePermit] = None,
+    ) -> int:
+        """Apply quota/overload backoff and multiplicative concurrency decrease (floor = 1)."""
+        if status_code == 503:
+            _, limit = self.on_transient_503(
+                delay_seconds, has_retry_after=has_retry_after, permit=permit
+            )
+            return limit
+        with self._cond:
+            now = time.monotonic()
+            delay = max(0.0, float(delay_seconds))
+            self.consecutive_overloads += 1
+            self.consecutive_successes = 0
+            if self._is_matching_probe_locked(permit) or (
+                self._circuit_state == "closed" and self.consecutive_overloads >= self.circuit_breaker_threshold
+            ):
+                self._open_circuit_locked(now, delay, status_code=status_code)
+            elif self._circuit_state == "closed":
+                self._apply_windowed_halve_locked(now, delay)
+                self.request_interval = max(self.request_interval, 4.1)
+                self._next_request_at = max(self._next_request_at, now + self.request_interval)
+                self._set_pressure_locked("quota", now, recovery_wait=180.0)
             self._cond.notify_all()
             return self.effective_limit
 
-    def on_success(self) -> int:
-        """Gradually recover concurrency after consecutive clean calls."""
+    def on_success(self, *, permit: Optional[AcquirePermit] = None) -> int:
+        """Reset transient streaks, close half-open circuit only on matching probe, and recover via AIMD."""
         with self._cond:
             now = time.monotonic()
-            if now < self.cooldown_until or (not self.request_interval and self.effective_limit == self.max_concurrency):
+            if self._circuit_state == "open":
+                # Pre-open in-flight requests completing after the circuit opened MUST NOT close it
+                return self.effective_limit
+            if self._circuit_state == "half_open":
+                valid_probe = (
+                    (permit is not None and permit.is_probe and permit.circuit_generation == self._circuit_generation)
+                    or (permit is None and self._probe_in_flight)
+                )
+                if not valid_probe:
+                    return self.effective_limit
+                self._circuit_state = "closed"
+                self._circuit_open_count = 0
+                self._probe_in_flight = False
+                self.consecutive_503 = 0
+                self.consecutive_overloads = 0
+                step_wait = 60.0 if self._pressure_mode == "quota" else 15.0
+                self._recover_after = max(self._recover_after, now + step_wait)
+                self._cond.notify_all()
+                return self.effective_limit
+
+            self.consecutive_503 = 0
+            self.consecutive_overloads = 0
+            if now < self.cooldown_until:
+                return self.effective_limit
+            if not self.request_interval and self.effective_limit == self.max_concurrency:
+                self._pressure_mode = None
                 return self.effective_limit
             self.consecutive_successes += 1
-            if self.consecutive_successes >= self.recovery_threshold and now >= self._recover_after:
+            is_quota = self._pressure_mode == "quota"
+            threshold = self.recovery_threshold if is_quota else self.overload_recovery_threshold
+            step_wait = 60.0 if is_quota else 15.0
+            if self.consecutive_successes >= threshold and now >= self._recover_after:
                 self.effective_limit = min(self.max_concurrency, self.effective_limit + 1)
-                self.request_interval *= 0.9
+                self.request_interval *= 0.5
                 if self.request_interval < 0.25:
                     self.request_interval = 0.0
-                self._recover_after = now + 60.0
+                if self.effective_limit == self.max_concurrency and self.request_interval == 0.0:
+                    self._pressure_mode = None
+                    self._recover_after = 0.0
+                else:
+                    self._recover_after = now + step_wait
                 self.consecutive_successes = 0
                 self._cond.notify_all()
             return self.effective_limit
@@ -287,6 +586,16 @@ class LLMRequestRunner:
                 status_code=self._overload_status,
                 retryable=self._overload_retryable,
             )
+        blocked_remaining, blocked_status = self.bucket.blocked_remaining()
+        if blocked_remaining > self.max_retry_after:
+            status = blocked_status or 429
+            self._overload_status = status
+            self._overload_retryable = False
+            raise BatchTransportError(
+                f"LLM 服务限流等待时间过长（HTTP {status}，共享桶禁发剩余 {int(round(blocked_remaining))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）",
+                status_code=status,
+                retryable=False,
+            )
 
     def invoke(
         self, send, *, metrics=None, metric_field="batch_requests",
@@ -297,8 +606,11 @@ class LLMRequestRunner:
             self._check_admission()
             try:
                 with self.bucket.acquire(
-                    self.stop_event, cancel_message=self.cancel_message, check_admission=self._check_admission,
-                ):
+                    self.stop_event,
+                    cancel_message=self.cancel_message,
+                    check_admission=self._check_admission,
+                    max_wait_seconds=self.max_retry_after,
+                ) as permit:
                     self._check_admission()
                     if metrics is not None:
                         metrics.inc("total_requests")
@@ -318,12 +630,16 @@ class LLMRequestRunner:
                         if status not in (408, 409, 429, 500, 502, 503, 504) and not isinstance(error, APIConnectionError):
                             raise
                         rate_limited = status == 429
-                        shared_cooldown = status in OVERLOAD_STATUSES
+                        is_overload = status in OVERLOAD_STATUSES
                         attempts = rate_retries if rate_limited else transient_retries
                         budget = max_rate_limit_retries if rate_limited else max_transient_retries
                         raw_retry_after = parse_retry_after(error, max_delay=threading.TIMEOUT_MAX - 1)
+                        has_retry_after = raw_retry_after is not None
                         if raw_retry_after is not None and raw_retry_after > self.max_retry_after:
-                            if shared_cooldown:
+                            self.bucket.on_excessive_retry_after(
+                                raw_retry_after, status_code=status, permit=permit
+                            )
+                            if is_overload:
                                 self._overload_status = status
                                 self._overload_retryable = False
                             self.logger.warning(
@@ -338,16 +654,34 @@ class LLMRequestRunner:
                             ) from error
                         delay = raw_retry_after
                         if delay is None:
-                            base = {429: 8.0, 503: 15.0}.get(status, 1.5)
-                            delay = compute_backoff(attempts, base=base, cap=90.0 if shared_cooldown else 8.0)
-                        if shared_cooldown:
-                            limit = self.bucket.on_rate_limit(delay, status_code=status)
-                        if attempts >= budget or (shared_cooldown and self._replay):
-                            if shared_cooldown:
+                            if status == 429:
+                                delay = compute_backoff(attempts, base=8.0, cap=90.0)
+                            elif status == 503:
+                                base_503 = 2.0 if self.bucket.consecutive_503 == 0 else 4.0
+                                delay = compute_backoff(attempts, base=base_503, cap=30.0, jitter=0.25)
+                            else:
+                                delay = compute_backoff(attempts, base=1.5, cap=8.0)
+                        shared_cooldown = False
+                        limit = self.bucket.effective_limit
+                        if status == 429:
+                            limit = self.bucket.on_rate_limit(
+                                delay, status_code=429, has_retry_after=has_retry_after, permit=permit
+                            )
+                            shared_cooldown = True
+                        elif status == 503:
+                            shared_cooldown, limit = self.bucket.on_transient_503(
+                                delay, has_retry_after=has_retry_after, permit=permit
+                            )
+                        elif permit.is_probe:
+                            shared_cooldown, limit = self.bucket.on_probe_failure(
+                                delay, status_code=status, permit=permit
+                            )
+                        if attempts >= budget or (is_overload and self._replay):
+                            if is_overload:
                                 self._overload_status = status
                                 self.logger.warning(
-                                    "LLM 暂停待发请求 stage=%s kind=%s status=%d cooldown=%.2fs replay=%s",
-                                    self.stage, metric_field, status, delay, self._replay,
+                                    "LLM 暂停待发请求 stage=%s kind=%s status=%d cooldown=%.2fs replay=%s circuit=%s",
+                                    self.stage, metric_field, status, delay, self._replay, self.bucket.circuit_state,
                                 )
                             reason = f"HTTP {status}" if status else type(error).__name__
                             raise BatchTransportError(
@@ -355,7 +689,7 @@ class LLMRequestRunner:
                             ) from error
                     else:
                         self.check_running()
-                        self.bucket.on_success()
+                        self.bucket.on_success(permit=permit)
                         if metrics is not None:
                             metrics.record_usage(response)
                         return response
@@ -370,10 +704,9 @@ class LLMRequestRunner:
             if metrics is not None:
                 metrics.inc("rate_limit_retries" if rate_limited else "transient_retries")
             self.logger.info(
-                "LLM 请求重试 stage=%s kind=%s status=%s attempt=%d/%d delay=%.2fs shared=%s concurrency=%s interval=%.2fs",
+                "LLM 请求重试 stage=%s kind=%s status=%s attempt=%d/%d delay=%.2fs shared=%s concurrency=%s interval=%.2fs circuit=%s",
                 self.stage, metric_field, status or "connection", attempts + 1, budget,
-                delay, shared_cooldown, limit if shared_cooldown else self.bucket.effective_limit,
-                self.bucket.request_interval,
+                delay, shared_cooldown, limit, self.bucket.request_interval, self.bucket.circuit_state,
             )
             if not shared_cooldown and self.stop_event.wait(delay):
                 self.check_running()

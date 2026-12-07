@@ -13,13 +13,31 @@ PHRASE_DIRECTORY = RESOURCE_PATH / "hallucination_phrases"
 _LOOP_PATTERNS = (
     re.compile(r"([^\s、。,.!?！？]{3,30})(?:[\s、。,.!?！？]*\1){2,}"),
     re.compile(r"([^\s、。,.!?！？]{1,2})(?:[\s、。,.!?！？]+\1){3,}"),
-    re.compile(r"([^\s、。,.!?！？]{2})(?:[\s、。,.!?！？]*\1){4,}"),
+    re.compile(r"([^\s、。,.!?！？]{2})(?:[\s、。,.!?！？]*\1){5,}"),
     re.compile(r"([^\s\d、。,.!?！？…ー〜~])\1{5,}"),
 )
+_TWO_CHAR_REPEAT_RE = re.compile(r"([^\s、。,.!?！？]{2})(?:[\s、。,.!?！？]*\1){4,}")
+_NORM_SENTENCE_LOOP_RE = re.compile(r"(.{4,40}?)\1{2,}")
 
 
 def looks_looping(text: str) -> bool:
-    return any(pattern.search(text) for pattern in _LOOP_PATTERNS)
+    if any(pattern.search(text) for pattern in _LOOP_PATTERNS):
+        return True
+    norm = normalize(text)
+    if not norm:
+        return False
+    # Catch 5x two-char loops only when the loop dominates the utterance (avoids natural
+    # emphatic prefixes like `そうそうそうそうそう、遠隔ご褒美。`).
+    two_match = _TWO_CHAR_REPEAT_RE.search(text)
+    if two_match:
+        span_norm = normalize(two_match.group(0))
+        if len(span_norm) * 4 >= len(norm) * 3:
+            return True
+    # Catch comma-containing repeated sentences (e.g. `あなたは、私のために、…` x3+).
+    sent_match = _NORM_SENTENCE_LOOP_RE.search(norm)
+    if sent_match and len(set(sent_match.group(1))) >= 2:
+        return True
+    return False
 
 
 def normalize(text: str) -> str:

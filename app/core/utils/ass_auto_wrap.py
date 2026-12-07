@@ -159,6 +159,10 @@ def auto_wrap_ass_file(
     if video_width is None:
         video_width = play_res_x
 
+    if video_height is not None:
+        ass_content = re.sub(r"(?im)^PlayResX:[^\r\n]*", f"PlayResX: {video_width}", ass_content)
+        ass_content = re.sub(r"(?im)^PlayResY:[^\r\n]*", f"PlayResY: {video_height}", ass_content)
+
     # 计算最大文本宽度（考虑边距）
     max_text_width = int(video_width * 0.99)  # 留出1%的边距
 

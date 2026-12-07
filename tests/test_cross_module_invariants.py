@@ -147,7 +147,6 @@ class ASREvidenceAndCacheRecoveryTests(unittest.TestCase):
                 str(root),
                 language="ja",
                 device="cuda",
-                batch_size=4,
                 use_cache=use_cache,
                 audit_dir=root / "audit",
             )

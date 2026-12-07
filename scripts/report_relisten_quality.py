@@ -19,7 +19,11 @@ def read_json(path):
 
 
 def summarize(state_path, replay):
-    from app.core.bk_asr.row_retranscriber import MultiPassCandidate, MultiPassRowResult, RowRetranscribeResult
+    from app.core.bk_asr.asr_evidence import ASREvidenceTrack
+    from app.core.bk_asr.hallucination_audit import unresolved_verification_spans
+    from app.core.bk_asr.row_retranscriber import (
+        MultiPassCandidate, MultiPassRowResult, RowRetranscribeResult, with_verification_spans,
+    )
     from app.core.bk_asr.relisten_groups import group_relisten_rows
 
     state = read_json(state_path)
@@ -35,10 +39,24 @@ def summarize(state_path, replay):
     if not raw_count:
         raise ValueError("没有可计数的原始 SRT 行")
     entries = read_json(state_path.parent / "relisten_cache" / state_path.name)["entries"]
+    verification_spans = None
+    if replay and state.get("project_id"):
+        track = ASREvidenceTrack.load(state_path.with_name(f"asr_evidence.{state['project_id']}.json"))
+        if track and (not state.get("audio_sha256") or track.audio_sha256 == state["audio_sha256"]):
+            verification_spans = unresolved_verification_spans(track.derived_verification.decisions)
     windows, historical = set(), defaultdict(set)
     stats = Counter()
     for entry in entries.values():
-        d = entry["data"]
+        if not isinstance(entry, dict):
+            continue
+        data = entry.get("data")
+        kind = entry.get("kind") or (data.get("kind") if isinstance(data, dict) else None)
+        if kind not in ("row", "multipass"):
+            continue
+        if not isinstance(data, dict):
+            raise ValueError(f"{kind} 重听记录缺少有效的 data")
+        d = data
+        stats["readings"] += 1
         span = (d["start_ms"], d["end_ms"])
         if not d.get("is_merged"):
             windows.add(span)
@@ -47,7 +65,7 @@ def summarize(state_path, replay):
         else:
             stats["old_merged"] += 1
         old_text = d.get("recommended_text", "")
-        if d.get("kind") == "row":
+        if kind == "row":
             old = RowRetranscribeResult.from_dict(d)
             mp = old.to_multipass_result()
             rec = mp.candidate_for(old_text)
@@ -59,6 +77,7 @@ def summarize(state_path, replay):
             historical[span].add(rec.text)
             stats["old_unlikely"] += 1
         if replay:
+            mp = with_verification_spans(mp, verification_spans)
             best = mp.candidate_for(mp.recommended_text)
             if mp.needs_audition:
                 stats["audition"] += 1
@@ -89,7 +108,7 @@ def summarize(state_path, replay):
     if stats["old_merged"]:
         print(f"  {stats['old_merged']} 个旧合并记录缺少成员时间，单行统计仅计有时间记录的成员")
     if replay:
-        print(f"  回放 {len(entries)} 项；原推荐评为疑幻觉 {stats['old_unlikely']}，"
+        print(f"  回放 {stats['readings']} 项重听记录；原推荐评为疑幻觉 {stats['old_unlikely']}，"
               f"改推 good 备选 {stats['good_alternative']}，需试听 {stats['audition']}，"
               f"高风险仍默认选中 {stats['unsafe_default']}")
         print(f"  仍可复用的疑幻觉或含假名译文 {stats['unsafe_gloss']}/{stats['suspect_gloss']}")

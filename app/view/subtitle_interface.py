@@ -54,6 +54,10 @@ from app.common.signal_bus import signalBus
 from app.components.SubtitleSettingDialog import SubtitleSettingDialog
 from app.components.audition_controller import AuditionController
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
+from app.components.subtitle_edit_controls import (
+    bind_subtitle_edit_shortcuts, confirm_batch_subtitle_delete, confirm_subtitle_output,
+    prompt_shift_subtitle_rows,
+)
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -69,7 +73,7 @@ from app.components.page_style import (
     mono_font,
     rgba_css,
 )
-from app.config import SUBTITLE_STYLE_PATH
+from app.core.utils.get_subtitle_style import get_subtitle_style
 from app.core.bk_asr.asr_data import (
     ASRData,
     ASRDataSeg,
@@ -304,10 +308,13 @@ class SubtitleInterface(QWidget):
 
     def set_values(self):
         self.layout_button.setText(cfg.subtitle_layout.value)
-        self.translate_button.setChecked(cfg.need_translate.value)
         self.optimize_button.setChecked(cfg.need_optimize.value)
         self.target_language_button.setText(cfg.target_language.value.value)
-        self.target_language_button.setEnabled(cfg.need_translate.value)
+        self._sync_translation_controls(cfg.need_translate.value)
+
+    def _sync_translation_controls(self, checked: bool):
+        self.translate_button.setChecked(checked)
+        self.target_language_button.setEnabled(checked)
         self._update_optimize_hint()
 
     def _update_optimize_hint(self):
@@ -1129,6 +1136,7 @@ class SubtitleInterface(QWidget):
         signalBus.subtitle_translation_changed.connect(
             self.on_subtitle_translation_changed
         )
+        cfg.need_translate.valueChanged.connect(self._sync_translation_controls)
         cfg.translator_service.valueChanged.connect(self._update_optimize_hint)
         cfg.soft_subtitle.valueChanged.connect(self._refresh_confirm_banner)
         cfg.need_video.valueChanged.connect(self._refresh_confirm_banner)
@@ -1149,6 +1157,7 @@ class SubtitleInterface(QWidget):
         self._save_shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
         self._save_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self._save_shortcut.activated.connect(self._on_shortcut_save)
+        bind_subtitle_edit_shortcuts(self)
 
     def _on_shortcut_audition(self):
         if self.isVisible() or not self._delegate_review_to_parent:
@@ -1570,6 +1579,9 @@ class SubtitleInterface(QWidget):
         """人工审校确认后，同步保存最新字幕并进入视频合成阶段。"""
         if self.is_processing:
             return
+        self._commit_subtitle_editor()
+        if not confirm_subtitle_output(self):
+            return
         video_path = (
             self._pending_synthesis[0]
             if self._pending_synthesis
@@ -1608,7 +1620,7 @@ class SubtitleInterface(QWidget):
             else (Path(self.subtitle_path).parent if self.subtitle_path else Path.cwd())
         )
         folder = QFileDialog.getExistingDirectory(self, self.tr("选择导出文件夹"), default_dir)
-        if not folder or self.is_processing:
+        if not folder or self.is_processing or not confirm_subtitle_output(self, all_layouts=True):
             return
         try:
             asr_data = ASRData.from_json(self.model._data)
@@ -1793,7 +1805,7 @@ class SubtitleInterface(QWidget):
             default_path,
             f"{self.tr('字幕文件')} (*.{format})",
         )
-        if not file_path or self.is_processing:
+        if not file_path or self.is_processing or (format != "json" and not confirm_subtitle_output(self)):
             return
 
         try:
@@ -1895,6 +1907,7 @@ class SubtitleInterface(QWidget):
 
     def closeEvent(self, event):
         for cfg_item, slot in (
+            (cfg.need_translate, self._sync_translation_controls),
             (cfg.translator_service, self._update_optimize_hint),
             (cfg.soft_subtitle, self._refresh_confirm_banner),
             (cfg.need_video, self._refresh_confirm_banner),
@@ -1984,12 +1997,7 @@ class SubtitleInterface(QWidget):
         def signal_update():
             if not self.model._data:
                 return
-            ass_style_name = cfg.subtitle_style_name.value
-            ass_style_path = SUBTITLE_STYLE_PATH / f"{ass_style_name}.txt"
-            if ass_style_path.exists():
-                subtitle_style_srt = ass_style_path.read_text(encoding="utf-8")
-            else:
-                subtitle_style_srt = None
+            subtitle_style_srt = get_subtitle_style(cfg.subtitle_style_name.value)
             temp_srt_path = os.path.join(tempfile.gettempdir(), "temp_subtitle.ass")
             asr_data = ASRData.from_json(self.model._data)
             asr_data.save(
@@ -2102,6 +2110,9 @@ class SubtitleInterface(QWidget):
         if self.is_processing:
             return
         menu = RoundMenu(parent=self)
+        shift_action = Action(FIF.HISTORY, self.tr("平移选中行时间轴"))
+        shift_action.triggered.connect(lambda: prompt_shift_subtitle_rows(self, rows))
+        menu.addAction(shift_action)
 
         # 获取选中的行
         indexes = self.subtitle_table.selectedIndexes()
@@ -2414,7 +2425,7 @@ class SubtitleInterface(QWidget):
 
     def delete_selected_rows(self, rows):
         """删除选中的字幕行"""
-        if self.is_processing:
+        if self.is_processing or not confirm_batch_subtitle_delete(self, rows):
             return
         self._commit_subtitle_editor()
         deleted = self.edit_service.delete_rows(rows)
@@ -2520,10 +2531,6 @@ class SubtitleInterface(QWidget):
     def on_subtitle_translation_changed(self, checked: bool):
         """处理字幕翻译开关变更"""
         cfg.set(cfg.need_translate, checked)
-        self.translate_button.setChecked(checked)
-        # 控制翻译语言选择按钮的启用状态
-        self.target_language_button.setEnabled(checked)
-        self._update_optimize_hint()
 
     def on_subtitle_layout_changed(self, layout: str):
         """处理字幕排布变更"""

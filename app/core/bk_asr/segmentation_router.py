@@ -88,6 +88,16 @@ def is_dp_segmented_track(track: Optional[ASREvidenceTrack]) -> bool:
     return False
 
 
+def should_skip_llm_split_for_dp(
+    track: Optional[ASREvidenceTrack],
+    segments: Sequence[ASRDataSeg],
+) -> bool:
+    """Single source of truth for skipping LLM `split.py` when DP projection matches `segments`."""
+    if not segments or not is_dp_segmented_track(track):
+        return False
+    return bool(track.subtitle_projection.matches_segments(segments))
+
+
 def extract_protected_segment_ids(project_state: Any) -> List[str]:
     """Extract segment_ids that are frozen or manually edited across any language track."""
     if project_state is None:

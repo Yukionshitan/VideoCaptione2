@@ -1,17 +1,25 @@
 """Offline regression cases for cached and freshly graded re-listening results."""
+from contextlib import redirect_stdout
 from dataclasses import replace
+from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
 from app.application.subtitle_edit_service import SubtitleEditService
 from app.core.bk_asr.gap_verifier import _read_whisper_json_cues
+from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
+from app.core.bk_asr.hallucination_audit import unresolved_verification_regions, unresolved_verification_spans
 from app.core.bk_asr.relisten_groups import group_relisten_rows, relisten_targets
 from app.core.bk_asr.row_retranscriber import (
     MultiPassCandidate, MultiPassRowResult, RowRetranscribeResult, apply_multipass_context_ranking,
+    with_verification_spans,
 )
+from app.core.subtitle_processor.review_assistant import PRIORITY_HIGH, build_review_queue
 
 
 def ranked(candidates):
@@ -42,6 +50,148 @@ class RelistenContextTests(unittest.TestCase):
         self.assertFalse(result.needs_audition)
         self.assertEqual(result.whisper_text, result.qwen_text)
         self.assertEqual(result.qwen_text, agreed.text)
+
+    def test_corroborated_original_beats_a_single_family_edge_cut(self):
+        old = MultiPassCandidate("扉を開けてください。", ["Whisper", "Qwen"], matches_rejected=True, fit="good")
+        cut = MultiPassCandidate("を開けてください", ["扩窗±1s·Whisper"], fit="good")
+        row = MultiPassRowResult(0, "1", 0, 1000, old.text, [cut, old], recommended_text=cut.text)
+        for result in (apply_multipass_context_ranking(row), MultiPassRowResult.from_dict(row.to_dict())):
+            self.assertTrue(result.needs_audition)
+            self.assertFalse(result.recommended_text)
+            self.assertIn("建议保留旧文", result.status_note)
+            self.assertEqual(result.whisper_text, cut.text)
+        unrelated = replace(cut, text="窓を閉めてください")
+        self.assertFalse(apply_multipass_context_ranking(replace(row, candidates=[unrelated, old])).needs_audition)
+        others = [replace(cut, text=f"候補{i}") for i in range(4)]
+        selected = replace(row, candidates=[*others, cut, old]).texts_for_context()
+        self.assertEqual(len(selected), 5)
+        self.assertIn(old.text, selected)
+        self.assertIn(cut.text, selected)
+
+    def test_unresolved_region_follows_children_and_respects_member_gaps(self):
+        decisions = [
+            dict(start_ms=1000, end_ms=7000, decision="kept", reason="suspicious_known_phrase_retry_failed"),
+            dict(start_ms=9000, end_ms=10000, decision="retranscribed", repair_candidate=True),
+        ]
+        spans = unresolved_verification_spans(decisions)
+        self.assertEqual(spans, ((1000, 7000),))
+        c = MultiPassCandidate("この前から", ["Whisper"], fit="possible")
+        row = MultiPassRowResult(0, "1", 1000, 4000, "旧文", [c], recommended_text=c.text)
+        for start, end in ((1000, 4000), (4000, 7000)):
+            result = with_verification_spans(replace(row, start_ms=start, end_ms=end), spans)
+            restored = MultiPassRowResult.from_dict(result.to_dict())
+            self.assertTrue(restored.needs_audition)
+            self.assertEqual(restored.recommended_text, c.text)
+            self.assertFalse(with_verification_spans(restored, ()).needs_audition)
+        for alternative in (replace(c, fit="good"), replace(c, sources=["Whisper", "Qwen"])):
+            self.assertFalse(with_verification_spans(replace(row, candidates=[alternative]), spans).needs_audition)
+        for other in (replace(row, start_ms=6800, end_ms=8000),
+                      replace(row, is_merged=True, member_spans=((0, 900), (7100, 8000)))):
+            self.assertFalse(with_verification_spans(other, spans).unresolved_verification)
+        single = RowRetranscribeResult(0, "1", 4000, 7000, "旧文", whisper_text=c.text)
+        saved = with_verification_spans(single, spans).to_dict()
+        self.assertTrue(RowRetranscribeResult.from_dict(saved).to_multipass_result().needs_audition)
+
+    def test_queue_promotes_double_signals_with_actionable_row_bounds(self):
+        def row(start, end, text):
+            return dict(start_time=start, end_time=end, original_subtitle=text, translated_subtitle="译")
+        data = {"1": row(0, 1500, "前"), "2": row(54000, 57000, "短い返事"),
+                "3": row(58000, 72300, "ほら、めぐみ。")}
+        weak = ASRVerificationEvidence("weak", start_ms=54000, end_ms=57000, primary_text="短い返事",
+            error_category="recognition_error", suspect_type="weak_speech", reason_codes=["low_mean_word_probability"])
+        stretch = ASRVerificationEvidence("stretch", start_ms=58600, end_ms=71000, primary_text="ら、",
+            error_category="alignment_anomaly", suspect_type="alignment_anomaly", reason_codes=["stretched_short_word"])
+        report = SimpleNamespace(evidence=[weak, stretch], audio_hash="")
+        def promoted():
+            return [(i.row_index, i.start_ms, i.end_ms) for i in build_review_queue(data, shadow_report=report)
+                    if i.source == "verifier" and i.priority == PRIORITY_HIGH]
+        self.assertEqual(promoted(), [(1, 54000, 57000), (2, 58000, 72300)])
+        data["1"]["end_time"] = 53000
+        data["4"] = row(60000, 65000, "別の字幕")
+        self.assertEqual(promoted(), [])
+
+    def test_unresolved_single_model_good_requires_audition_on_risky_readings(self):
+        spans = ((0, 25_000),)
+        row = ranked([self.good])
+        expanded = replace(self.good, text="ここに座ってください。お茶を飲みましょう。")
+        disagreement = MultiPassCandidate("バスが遅れます。", ["Qwen"], fit="possible")
+        for sample in (replace(row, end_ms=24_290), replace(row, candidates=[expanded]),
+                       replace(row, candidates=[self.good, disagreement])):
+            pending = with_verification_spans(sample, spans)
+            for result in (pending, MultiPassRowResult.from_dict(pending.to_dict())):
+                self.assertTrue(result.needs_audition)
+                self.assertTrue(result.recommended_text)
+        self.assertFalse(with_verification_spans(row, spans).needs_audition)
+        both = replace(self.good, sources=["Whisper", "Qwen"])
+        self.assertFalse(with_verification_spans(replace(row, candidates=[both], end_ms=24_290), spans).needs_audition)
+
+    def test_unresolved_interval_preserves_readings_members_and_orphaned_span(self):
+        decision = dict(start_ms=1000, end_ms=7000, decision="kept", repair_candidate=True,
+                        reason="repetition_retry_not_corroborated", text="旧文",
+                        evidence=dict(retry_text="もっと。ぐるぐる回して。", verification_engine="qwen",
+                                      verification_text="ぐるぐる回して。すごいね。"))
+        regions = unresolved_verification_regions([
+            dict(decision, evidence={}), decision, dict(decision, start_ms=9000, end_ms=11000),
+        ], "run-1")
+        def row(sid, start, end, text, status):
+            return dict(segment_id=sid, start_time=start, end_time=end, original_subtitle=text, review_status=status)
+        data = {"1": row("a", 1000, 3800, "私", ""), "2": row("b", 3800, 7000, "好き", "frozen"),
+                "3": row("c", 6900, 8300, "次", "")}
+        items = [i for i in build_review_queue(data, verification_regions=regions) if i.is_verification_region]
+        interval, orphan = items
+        self.assertEqual((interval.row_index, interval.start_ms, interval.end_ms), (-1, 1000, 7000))
+        self.assertEqual(interval.priority, PRIORITY_HIGH)
+        self.assertEqual((interval.candidate_a_text, interval.candidate_b_text),
+                         (decision["evidence"]["retry_text"], decision["evidence"]["verification_text"]))
+        self.assertIn("ぐるぐる回して", interval.plain_reason)
+        self.assertEqual(interval.live_region_rows(data), [0])
+        self.assertEqual(interval.live_region_rows(data, include_frozen=True), [0, 1])
+        self.assertEqual(orphan.live_region_rows(data, include_frozen=True), [])
+        data["1"]["original_subtitle"] = "新しい字幕"
+        self.assertEqual(interval.live_region_rows(data), [])
+        refreshed = build_review_queue(data, verification_regions=regions, dismissed_ids={interval.dismissal_key})
+        self.assertFalse(next(i for i in refreshed if i.item_id == interval.item_id).is_dismissed)
+        fallback = dict(decision, evidence=dict(decision["evidence"], verification_engine="whisper"))
+        self.assertEqual(unresolved_verification_regions([fallback])[0].shared, ())
+
+    def test_display_timing_uses_translation_density_and_normalized_word(self):
+        data = {"1": dict(start_time=0, end_time=200, original_subtitle="え", translated_subtitle="你在做什么呢"),
+                "2": dict(start_time=1000, end_time=19910, original_subtitle="しません!", translated_subtitle="不会")}
+        flag = ASRVerificationEvidence("short", start_ms=0, end_ms=200, primary_text="え",
+                                      error_category="recognition_error", reason_codes=["low_mean_word_probability"])
+        tail = ASRVerificationEvidence("tail", start_ms=3000, end_ms=19910, primary_text="ん。",
+                                      error_category="alignment_anomaly", reason_codes=["stretched_short_word"])
+        items = build_review_queue(data, shadow_report=SimpleNamespace(evidence=[flag, tail], audio_hash=""))
+        high = {i.row_index: i for i in items if i.priority == PRIORITY_HIGH and i.category == "alignment_anomaly"}
+        self.assertIn("6 字", high[0].plain_reason)
+        self.assertEqual((high[1].start_ms, high[1].end_ms), (1000, 19910))
+
+    def test_report_counts_only_relistens_in_mixed_cache(self):
+        from scripts.report_relisten_quality import summarize
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srt = root / "a.srt"
+            srt.write_bytes(b"1\n00:00:00,000 --> 00:00:02,000\nOK\n")
+            digest = sha256(srt.read_bytes()).hexdigest()
+            state = root / "translation_state.json"
+            state.write_text(json.dumps({"subtitle_path": str(srt), "segments": {}, "reviewed_subtitle": {
+                "source_sha256": digest, "output_sha256": digest, "output_path": str(srt), "segment_ids": [],
+            }}), encoding="utf-8")
+            cache = root / "relisten_cache"
+            cache.mkdir()
+            single = RowRetranscribeResult(0, "1", 0, 2000, "旧文", whisper_text=self.good.text)
+            (cache / state.name).write_text(json.dumps({"entries": {
+                "compare|id": {"kind": "compare", "text": "诊断"},
+                "single|id": {"data": single.to_dict()},
+                "multipass|id": {"kind": "multipass", "data": ranked([self.good]).to_dict()},
+            }}), encoding="utf-8")
+            for replay in (False, True):
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertTrue(summarize(state, replay))
+                self.assertIn("（1 行）", output.getvalue())
+                if replay:
+                    self.assertIn("回放 2 项重听记录", output.getvalue())
 
     def test_all_bad_or_only_unrated_alternative_withdraws_recommendation(self):
         for candidates in ([self.bad], [self.bad, replace(self.good, fit="")]):

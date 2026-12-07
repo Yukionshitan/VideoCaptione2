@@ -15,15 +15,19 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import datetime
 from itertools import groupby
-import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.core.bk_asr.asr_data import ASRData
 from app.core.bk_asr.asr_evidence import load_project_evidence
-from app.core.bk_asr.segmentation_router import is_dp_segmented_track
+from app.core.bk_asr.asr_verifier import (
+    load_project_shadow_verifier,
+    save_project_shadow_verifier,
+)
+from app.core.bk_asr.segmentation_router import should_skip_llm_split_for_dp
 from app.core.entities import SubtitleConfig, SubtitleTask, TranslatorServiceEnum
 from app.core.subtitle_media import remember_media
+from app.core.subtitle_processor.auto_glossary import build_auto_glossary_prompt
 from app.core.subtitle_processor.errors import (
     RowFailure,
     SubtitleProcessError,
@@ -46,7 +50,7 @@ from app.core.subtitle_processor.translation_state import (
     resolve_project_source,
 )
 from app.core.task_factory import clean_subtitle_stem
-from app.core.utils.atomic_io import atomic_write_bytes
+from app.core.utils.atomic_io import restore_file, snapshot_file
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 from app.core.utils.performance import measure_stage
@@ -59,30 +63,6 @@ def _norm_resolved_path(path: Any) -> str:
         return str(Path(path).resolve()).casefold()
     except OSError:
         return str(Path(path)).casefold()
-
-
-def _snapshot_file(path: Path):
-    try:
-        with path.open("rb") as source:
-            stamp = os.fstat(source.fileno())
-            return source.read(), (stamp.st_atime_ns, stamp.st_mtime_ns)
-    except FileNotFoundError:
-        return None
-
-
-def _restore_file(path: Path, snapshot) -> None:
-    if snapshot is None:
-        path.unlink(missing_ok=True)
-        return
-    content, times = snapshot
-    try:
-        unchanged = path.read_bytes() == content
-    except FileNotFoundError:
-        unchanged = False
-    if not unchanged:
-        atomic_write_bytes(path, content)
-    if path.stat().st_mtime_ns != times[1]:
-        os.utime(path, ns=times)
 
 
 @dataclass
@@ -253,11 +233,7 @@ class SubtitlePipelineRunner:
                 raise ValueError("字幕文件中没有有效字幕")
 
             project_evidence_track, _pre_ev_path = load_project_evidence(subtitle_path, media_path)
-            if (
-                need_split
-                and is_dp_segmented_track(project_evidence_track)
-                and project_evidence_track.subtitle_projection.matches_segments(asr_data.segments)
-            ):
+            if need_split and should_skip_llm_split_for_dp(project_evidence_track, asr_data.segments):
                 logger.info(
                     "当前字幕已由 DP 实验后端 (%s) 完成全局分句，自动跳过 LLM split.py 再次自动分句",
                     project_evidence_track.subtitle_projection.projection_version,
@@ -458,7 +434,6 @@ class SubtitlePipelineRunner:
             translator_map = {
                 TranslatorServiceEnum.OPENAI: TranslatorType.OPENAI,
                 TranslatorServiceEnum.DEEPLX: TranslatorType.DEEPLX,
-                TranslatorServiceEnum.BING: TranslatorType.BING,
                 TranslatorServiceEnum.GOOGLE: TranslatorType.GOOGLE,
             }
             if need_translate:
@@ -484,13 +459,41 @@ class SubtitlePipelineRunner:
                     )
                     if p
                 )
+                effective_custom_prompt = custom_prompt
+                if llm_translation:
+                    active_texts = [
+                        seg.text for seg in asr_data.segments
+                        if seg.review_status != "ignored" and (seg.text or "").strip()
+                    ]
+                    if len(active_texts) >= 40:
+                        self._emit_progress(2, "正在预提取全片人名与术语以保持译名一致…")
+                        _entries, auto_block = build_auto_glossary_prompt(
+                            active_texts,
+                            target_language=str(
+                                getattr(subtitle_config.target_language, "value", subtitle_config.target_language)
+                                or "简体中文"
+                            ),
+                            existing_prompt=custom_prompt or "",
+                            model=subtitle_config.llm_model,
+                            base_url=subtitle_config.base_url,
+                            api_key=subtitle_config.api_key,
+                            thread_num=subtitle_config.thread_num,
+                            use_cache=subtitle_config.use_cache,
+                        )
+                        if auto_block:
+                            project_state.auto_glossary_prompt = auto_block
+                            effective_custom_prompt = (
+                                f"{custom_prompt.strip()}\n\n{auto_block}"
+                                if (custom_prompt or "").strip()
+                                else auto_block
+                            )
                 translator = self.deps.translator_factory.create_translator(
                     translator_type=translator_map[service],
                     thread_num=subtitle_config.thread_num,
                     batch_num=subtitle_config.batch_size,
                     target_language=subtitle_config.target_language,
                     model=subtitle_config.llm_model,
-                    custom_prompt=custom_prompt,
+                    custom_prompt=effective_custom_prompt,
                     is_reflect=subtitle_config.need_reflect,
                     update_callback=self.callbacks.on_row_callback,
                     skip_keys=getattr(task, "skip_translate_keys", ()),
@@ -536,7 +539,27 @@ class SubtitlePipelineRunner:
             if subtitle_config.need_translate and subtitle_config.target_language:
                 lang = subtitle_config.target_language
                 project_state.target_language = str(getattr(lang, "value", lang) or "").strip()
-            project_state.sync_from_segments(asr_data.segments, action="translate")
+            if project_evidence_track is not None:
+                # Propagate Layer 3 timing_origin & source_word_ids onto segments before persisting state.
+                cues = project_evidence_track.subtitle_projection.cues
+                cue_by_key: Dict[Tuple[int, int, str], Any] = {}
+                key_counts: Dict[Tuple[int, int, str], int] = {}
+                for cue in cues:
+                    k = (int(cue.start_ms), int(cue.end_ms), (cue.text or "").strip())
+                    key_counts[k] = key_counts.get(k, 0) + 1
+                    cue_by_key[k] = cue
+                for seg in asr_data.segments:
+                    orig_txt = evidence_source_texts.get(seg.segment_id, seg.text).strip()
+                    k = (int(seg.start_time), int(seg.end_time), orig_txt)
+                    matched_cue = cue_by_key.get(k) if key_counts.get(k) == 1 else None
+                    if matched_cue is not None:
+                        if not seg.timing_origin:
+                            seg.timing_origin = matched_cue.timing_origin
+                        if not seg.source_word_ids and matched_cue.source_word_ids:
+                            seg.source_word_ids = list(matched_cue.source_word_ids)
+                    elif not seg.timing_origin:
+                        seg.timing_origin = project_evidence_track.timing_origin
+            project_state.sync_from_segments(asr_data.segments, action="translate", prune_missing=True)
             bound_evidence = None
 
             def save_bound_evidence():
@@ -547,6 +570,14 @@ class SubtitlePipelineRunner:
                     track.save(path)
                 except OSError as exc:
                     logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
+                    return
+                try:
+                    shadow_rep, _s_path = load_project_shadow_verifier(subtitle_path, media_path)
+                    if shadow_rep is not None and shadow_rep.asr_run_id == track.asr_run_id:
+                        if shadow_rep.rebind_segment_ids_from_track(track):
+                            save_project_shadow_verifier(shadow_rep, subtitle_path, media_path)
+                except OSError as exc:
+                    logger.debug("同步 Shadow Verifier segment_id 失败：%s", exc)
 
             Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
             output_path = Path(task.output_path).resolve()
@@ -559,7 +590,7 @@ class SubtitlePipelineRunner:
                 errors = []
                 for path, snapshot in output_snapshots.items():
                     try:
-                        _restore_file(path, snapshot)
+                        restore_file(path, snapshot)
                     except OSError as exc:
                         errors.append(f"{path}: {exc}")
                 if errors:
@@ -571,7 +602,7 @@ class SubtitlePipelineRunner:
                 on_rollback=rollback_output,
             ):
                 output_snapshots = {
-                    path: _snapshot_file(path) for path in (output_path, ignored_file)
+                    path: snapshot_file(path) for path in (output_path, ignored_file)
                 }
                 asr_data.save(
                     save_path=task.output_path,

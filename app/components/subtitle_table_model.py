@@ -521,6 +521,12 @@ class SubtitleTableModel(QAbstractTableModel):
         self.dataChanged.emit(self.index(first_row, 0), self.index(last_row, 1), [Qt.DisplayRole, Qt.EditRole])
 
     def setData(self, index, value, role=Qt.EditRole):
+        if self._workspace is not None and role == Qt.EditRole and index.isValid():
+            with self._workspace.edit_service.record_edit():
+                return self._set_cell_data(index, value, role)
+        return self._set_cell_data(index, value, role)
+
+    def _set_cell_data(self, index, value, role):
         if not index.isValid() or not self._data:
             return False
 

@@ -205,7 +205,7 @@ class ShadowVerifierDialog(QDialog):
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
-        self.audition_btn = PushButton(FIF.VOLUME, self.tr("试听选中原声"), self)
+        self.audition_btn = PushButton(FIF.VOLUME, self.tr("试听选中片段"), self)
         self.audition_btn.setEnabled(bool(self.media_path))
         self.audition_btn.clicked.connect(self.audition_selected)
         action_row.addWidget(self.audition_btn)

@@ -125,7 +125,6 @@ class TranslatorType(Enum):
 
     OPENAI = "openai"
     GOOGLE = "google"
-    BING = "bing"
     DEEPLX = "deeplx"
 
 
@@ -1852,132 +1851,6 @@ class GoogleTranslator(BaseTranslator):
         return result
 
 
-class BingTranslator(BaseTranslator):
-    """必应翻译器"""
-
-    def __init__(
-        self,
-        thread_num: int = 10,
-        batch_num: int = 20,
-        target_language: str = "Chinese",
-        retry_times: int = 1,
-        timeout: int = 20,
-        update_callback: Optional[Callable] = None,
-        skip_keys: Optional[Iterable[str]] = None,
-        skip_failed: bool = False,
-        use_cache: bool = True,
-    ):
-        self.target_code = _target_code(target_language, "Bing", "zh-Hans", "zh-Hant", {"no": "nb", "tl": "fil", "jw": "jv"})
-        super().__init__(
-            thread_num=thread_num,
-            batch_num=batch_num,
-            target_language=target_language,
-            retry_times=retry_times,
-            timeout=timeout,
-            update_callback=update_callback,
-            skip_keys=skip_keys,
-            skip_failed=skip_failed,
-            use_cache=use_cache,
-        )
-        self.session = requests.Session()
-        self.auth_endpoint = "https://edge.microsoft.com/translate/auth"
-        self.translate_endpoint = (
-            "https://api-edge.cognitive.microsofttranslator.com/translate"
-        )
-        self.headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-        }
-        self._auth_lock = threading.Lock()
-        self._init_session()
-
-    def _init_session(self):
-        """初始化会话，获取必要的token"""
-        try:
-            response = self.session.get(self.auth_endpoint, timeout=self.timeout)
-            response.raise_for_status()
-            self.auth_token = response.text
-            self.headers["authorization"] = f"Bearer {self.auth_token}"
-        except Exception as e:
-            logger.error(f"初始化必应翻译会话失败: {str(e)}")
-            raise RuntimeError(f"初始化必应翻译会话失败: {str(e)}")
-
-    def _translate_chunk(self, subtitle_chunk: Dict[str, str]) -> Dict[str, str]:
-        """翻译字幕块"""
-        result = {}
-        target_lang = self.target_code
-
-        # 准备批量翻译的数据
-        texts_to_translate = []
-        idx_map = []
-
-        for idx, text in subtitle_chunk.items():
-            lookup_text = text[:5000]  # 限制文本长度，读写缓存使用相同 key
-            # 检查缓存
-            cache_params = {"target_language": target_lang}
-            cache_result = (
-                self.cache_manager.get_translation(
-                    lookup_text, TranslatorType.BING.value, **cache_params
-                )
-                if self.use_cache
-                else None
-            )
-
-            if cache_result:
-                result[idx] = cache_result
-                logger.debug(f"使用缓存的Bing翻译结果：{idx}")
-            else:
-                texts_to_translate.append({"Text": lookup_text})
-                idx_map.append(idx)
-
-        if texts_to_translate:
-            try:
-                params = {
-                    "to": target_lang,
-                    "api-version": "3.0",
-                    "includeSentenceLength": "true",
-                }
-
-                for attempt in range(2):
-                    headers = self.headers.copy()
-                    response = self.session.post(self.translate_endpoint, params=params,
-                                                 headers=headers, json=texts_to_translate, timeout=self.timeout)
-                    if response.status_code not in (401, 403) or attempt:
-                        break
-                    with self._auth_lock:
-                        if self.headers.get("authorization") == headers.get("authorization"):
-                            self._init_session()
-                response.raise_for_status()
-                translations = response.json()
-                if not isinstance(translations, list) or len(translations) != len(idx_map):
-                    raise ValueError("必应返回的译文数与请求行数不一致")
-
-                # 处理翻译结果
-                for i, translation in enumerate(translations):
-                    idx = idx_map[i]
-                    translated_text = translation["translations"][0]["text"]
-
-                    # 保存到缓存
-                    original_text = texts_to_translate[i]["Text"]
-                    if self.use_cache:
-                        self.cache_manager.set_translation(
-                            original_text,
-                            translated_text,
-                            TranslatorType.BING.value,
-                            **{"target_language": target_lang},
-                        )
-
-                    result[idx] = translated_text
-
-            except Exception as e:
-                logger.error(f"必应翻译失败: {str(e)}")
-                for idx in idx_map:
-                    if idx not in result:
-                        result[idx] = RowFailure(row_key=idx, stage="translate", original_text=subtitle_chunk[idx],
-                                                 reason=f"Bing 翻译到 {target_lang} 失败：{e}")
-
-        return result
-
-
 class DeepLXTranslator(BaseTranslator):
     """DeepLX翻译器"""
 
@@ -2007,7 +1880,10 @@ class DeepLXTranslator(BaseTranslator):
             use_cache=use_cache,
         )
         self.session = requests.Session()
-        self.endpoint = endpoint or os.getenv("DEEPLX_ENDPOINT") or "https://api.deeplx.org/translate"
+        resolved_endpoint = (endpoint or os.getenv("DEEPLX_ENDPOINT") or "").strip()
+        if not resolved_endpoint:
+            raise ValueError("未配置 DeepLx 后端地址，请在设置中填写自建 DeepLx 接口地址")
+        self.endpoint = resolved_endpoint
 
     def _translate_chunk(self, subtitle_chunk: Dict[str, str]) -> Dict[str, str]:
         """翻译字幕块"""
@@ -2120,17 +1996,6 @@ class TranslatorFactory:
             elif translator_type == TranslatorType.GOOGLE:
                 batch_num = 5
                 return GoogleTranslator(
-                    thread_num=thread_num,
-                    batch_num=batch_num,
-                    target_language=target_language,
-                    update_callback=update_callback,
-                    skip_keys=skip_keys,
-                    skip_failed=skip_failed,
-                    use_cache=use_cache,
-                )
-            elif translator_type == TranslatorType.BING:
-                batch_num = 10
-                return BingTranslator(
                     thread_num=thread_num,
                     batch_num=batch_num,
                     target_language=target_language,

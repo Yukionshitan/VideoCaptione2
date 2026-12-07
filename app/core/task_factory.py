@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Optional
 
 from app.common.config import SubtitleLayoutEnum, cfg
-from app.config import MODEL_PATH, SUBTITLE_STYLE_PATH
+from app.config import MODEL_PATH
+from app.core.utils.get_subtitle_style import get_subtitle_style
 from app.core.utils.video_utils import is_audio_only_media
 from app.core.entities import (
     LANGUAGES,
@@ -42,19 +43,8 @@ class TaskFactory:
     """任务工厂类，用于创建各种类型的任务"""
 
     @staticmethod
-    def get_subtitle_style(style_name: str) -> str:
-        """获取字幕样式内容
-
-        Args:
-            style_name: 样式名称
-
-        Returns:
-            str: 样式内容字符串，如果样式文件不存在则返回None
-        """
-        style_path = SUBTITLE_STYLE_PATH / f"{style_name}.txt"
-        if style_path.exists():
-            return style_path.read_text(encoding="utf-8")
-        return None
+    def get_subtitle_style(style_name: str) -> str | None:
+        return get_subtitle_style(style_name)
 
     @staticmethod
     def _legacy_work_dir_matches_media(legacy_dir: Path, file_path: str, media_fp: str) -> bool:
@@ -164,9 +154,6 @@ class TaskFactory:
             faster_whisper_preserve_source_audio=cfg.faster_whisper_preserve_source_audio.value,
             faster_whisper_one_word=cfg.faster_whisper_one_word.value,
             faster_whisper_prompt=cfg.faster_whisper_prompt.value,
-            faster_whisper_batched=cfg.faster_whisper_batched.value,
-            faster_whisper_batch_size=cfg.faster_whisper_batch_size.value,
-            faster_whisper_auto_reduce_batch=cfg.faster_whisper_auto_reduce_batch.value,
             hallucination_filter=cfg.hallucination_filter_values(),
             segmentation_backend=cfg.segmentation_backend.value,
         )
@@ -272,10 +259,6 @@ class TaskFactory:
             base_url = cfg.chatglm_api_base.value
             api_key = cfg.chatglm_api_key.value
             llm_model = cfg.chatglm_model.value
-        elif current_service == LLMServiceEnum.PUBLIC:
-            base_url = cfg.public_api_base.value
-            api_key = cfg.public_api_key.value
-            llm_model = cfg.public_model.value
         else:
             base_url = ""
             api_key = ""
@@ -345,21 +328,8 @@ class TaskFactory:
         if video_path and is_audio_only_media(video_path) and not config.soft_subtitle:
             config = replace(config, soft_subtitle=True)
         video = Path(video_path)
-        output_path = None
-        if config.should_render_video:
-            if subtitle_config is None:
-                language = cfg.target_language.value
-            elif (subtitle_config.need_translate
-                  and subtitle_config.subtitle_layout != SubtitleLayoutEnum.ONLY_ORIGINAL.value):
-                language = subtitle_config.target_language
-            else:
-                language = None
-            if isinstance(language, TargetLanguageEnum):
-                language = language.value
-            if language == TargetLanguageEnum.CHINESE_SIMPLIFIED.value:
-                language = "中文"
-            output_path = str(video.with_name(f"{video.stem}{language or ''}字幕{config.video_extension}"))
-        elif config.soft_subtitle and need_next_task and (not subtitle_path or not Path(subtitle_path).is_file()):
+        output_path = TaskFactory.synthesis_output_path(video_path, config, subtitle_config)
+        if config.soft_subtitle and need_next_task and (not subtitle_path or not Path(subtitle_path).is_file()):
             sidecar = video.with_suffix(".srt")
             if sidecar.is_file():
                 subtitle_path = str(sidecar)
@@ -372,6 +342,23 @@ class TaskFactory:
             synthesis_config=config,
             need_next_task=need_next_task,
         )
+
+    @staticmethod
+    def synthesis_output_path(video_path, config: SynthesisConfig, subtitle_config=None) -> Optional[str]:
+        if not video_path or not config.should_render_video:
+            return None
+        if subtitle_config is None:
+            language = cfg.target_language.value
+        elif subtitle_config.need_translate and subtitle_config.subtitle_layout != SubtitleLayoutEnum.ONLY_ORIGINAL.value:
+            language = subtitle_config.target_language
+        else:
+            language = None
+        if isinstance(language, TargetLanguageEnum):
+            language = language.value
+        if language == TargetLanguageEnum.CHINESE_SIMPLIFIED.value:
+            language = "中文"
+        video = Path(video_path)
+        return str(video.with_name(f"{video.stem}{language or ''}字幕{config.video_extension}"))
 
     @staticmethod
     def create_transcript_and_subtitle_task(

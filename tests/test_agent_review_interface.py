@@ -24,7 +24,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from qt_test_support import application as qt_application
 from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QEvent
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QAbstractButton, QApplication, QFrame
 from qfluentwidgets import PrimaryPushButton
 from qfluentwidgets.common.config import QConfig
 
@@ -483,7 +483,9 @@ class AgentReviewerUITests(_IsolatedCase):
             })
             # Strictly 1 solid PrimaryPushButton on the page
             self.assertEqual(review.findChildren(PrimaryPushButton), [review.confirm_synthesis_btn])
-            self.assertTrue(review.undo_agent_btn.isHidden())
+            self.assertFalse(any("Agent 裁判" in b.text() for b in review.findChildren(QAbstractButton)))
+            self.assertIsNone(review.findChild(QFrame, "ReviewAgentAdvisoryPanel"))
+            self.assertFalse(review.agent_undo_action.isEnabled())
 
             # 1. Export pack for interactive chat Agent
             copied_texts = []
@@ -541,18 +543,16 @@ class AgentReviewerUITests(_IsolatedCase):
                 encoding="utf-8",
             )
 
-            # 3. Import decisions -> high auto-applied, medium shown in advisory panel, undo enabled
+            # 3. Import decisions -> high auto-applied, medium stays in the inspector for confirmation
             with patch("app.view.subtitle_review_interface.InfoBar.success"):
                 self.assertTrue(review.import_agent_decisions())
             self.assertEqual(review.model.rowCount(), 2)
             self.assertEqual(review.model._data["1"]["translated_subtitle"], "破灭之刃")
             self.assertEqual(review.model._data["2"]["translated_subtitle"], "有点微妙")
-            self.assertFalse(review.undo_agent_btn.isHidden())
             self.assertTrue(review.agent_undo_action.isEnabled())
-            # Only the 1 deferred medium item remains in the queue, with advisory banner visible
             self.assertEqual(review.queue_table.rowCount(), 1)
-            self.assertFalse(review.agent_advisory_panel.isHidden())
-            self.assertIn("可能有点微妙", review.agent_advisory_body.text())
+            self.assertIn("可能有点微妙", review.detail_reason_label.text())
+            self.assertIn("采纳核查建议", [a.text() for a in review._detail_more_menu.actions()])
             self.assertEqual(review.findChildren(PrimaryPushButton), [review.confirm_synthesis_btn])
 
             # 4. 1-click undo restores exact pre-Agent state (all 3 rows + original texts)
@@ -561,12 +561,12 @@ class AgentReviewerUITests(_IsolatedCase):
             self.assertEqual(review.model.rowCount(), 3)
             self.assertEqual(review.model._data["1"]["translated_subtitle"], "雨之刃")
             self.assertEqual(review.model._data["2"]["original_subtitle"], "ご視聴ありがとうございました")
-            self.assertTrue(review.undo_agent_btn.isHidden())
+            self.assertFalse(review.agent_undo_action.isEnabled())
 
             # 5. Re-import and test 1-click adoption of the deferred medium-confidence advisory
             with patch("app.view.subtitle_review_interface.InfoBar.success"):
                 self.assertTrue(review.import_agent_decisions())
-                review._adopt_selected_agent_advisory()
+                next(a for a in review._detail_more_menu.actions() if a.text() == "采纳核查建议").trigger()
             self.assertEqual(review.model._data["2"]["original_subtitle"], "ちょっと微妙かも")
             self.assertEqual(review.model._data["2"]["translated_subtitle"], "可能有点微妙")
             self.assertEqual(review.queue_table.rowCount(), 0)
@@ -620,7 +620,7 @@ class AgentReviewerUITests(_IsolatedCase):
 
             self.assertEqual(review.model.rowCount(), 1)
             self.assertEqual(review.model._data["1"]["original_subtitle"], "おはよう")
-            self.assertFalse(review.undo_agent_btn.isHidden())
+            self.assertTrue(review.agent_undo_action.isEnabled())
 
 
 class AgentReviewerAuditRegressionTests(_IsolatedCase):
@@ -779,11 +779,11 @@ class AgentReviewerAuditRegressionTests(_IsolatedCase):
             self.assertEqual(review.model.rowCount(), 2)
             self.assertIn("1", review.model._row_errors)
             self.assertEqual(review.model._row_errors["1"]["reason"], "HTTP 503")
-            self.assertFalse(review.undo_agent_btn.isHidden())
+            self.assertTrue(review.agent_undo_action.isEnabled())
 
             # P1 #5: user manually edits remaining row 2 -> undo MUST invalidate and never wipe manual edit
             review.model.setData(review.model.index(1, 3), "用户手工定稿")
-            self.assertTrue(review.undo_agent_btn.isHidden())
+            self.assertFalse(review.agent_undo_action.isEnabled())
             self.assertFalse(review.undo_last_agent_review())
             self.assertEqual(review.model._data["2"]["translated_subtitle"], "用户手工定稿")
 

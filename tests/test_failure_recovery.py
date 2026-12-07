@@ -230,7 +230,7 @@ class SubtitleThreadAndUIFailureRecoveryTests(unittest.TestCase):
         task = SubtitleTask(subtitle_path=str(self.srt_path), subtitle_data=rows, video_path=str(video),
                             output_path=str(self.root / "out.srt"), need_next_task=True,
                             subtitle_config=SubtitleConfig(need_split=False, need_optimize=False, subtitle_layout="原文在上",
-                                                          need_translate=True, translator_service=TranslatorServiceEnum.BING))
+                                                          need_translate=True, translator_service=TranslatorServiceEnum.GOOGLE))
         class PartialTranslator(BaseTranslator):
             def _translate_chunk(self, chunk, **options):
                 return {key: f"translated {key}" for key in chunk if key != "2"}

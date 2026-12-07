@@ -83,7 +83,6 @@ class LLMServiceEnum(Enum):
     LM_STUDIO = "LM Studio"
     GEMINI = "Gemini"
     CHATGLM = "ChatGLM"
-    PUBLIC = "软件公益模型"
 
 
 class TranscribeModelEnum(Enum):
@@ -101,7 +100,6 @@ class TranslatorServiceEnum(Enum):
 
     OPENAI = "LLM 大模型翻译"
     DEEPLX = "DeepLx 翻译"
-    BING = "微软翻译"
     GOOGLE = "谷歌翻译"
 
 
@@ -532,9 +530,6 @@ class TranscribeConfig:
     faster_whisper_ff_speechnorm: bool = False
     faster_whisper_one_word: bool = True
     faster_whisper_prompt: Optional[str] = None
-    faster_whisper_batched: bool = True
-    faster_whisper_batch_size: int = 4
-    faster_whisper_auto_reduce_batch: bool = True
     hallucination_filter: dict = field(default_factory=dict)
     faster_whisper_preserve_source_audio: bool = True
     segmentation_backend: str = SEGMENTATION_BACKEND_LEGACY
@@ -685,6 +680,7 @@ class SynthesisTask:
     need_next_task: bool = False
 
     synthesis_config: Optional[SynthesisConfig] = None
+    overwrite_output: bool = False
 
 
 @dataclass

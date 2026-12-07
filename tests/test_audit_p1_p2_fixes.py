@@ -336,7 +336,7 @@ class AuditP2FixesTests(_IsolatedCase):
                 need_split=False,
                 need_optimize=False,
                 need_translate=True,
-                translator_service=TranslatorServiceEnum.BING,
+                translator_service=TranslatorServiceEnum.GOOGLE,
                 target_language="简体中文",
                 subtitle_layout="译文在上",
                 export_all_layouts=True,

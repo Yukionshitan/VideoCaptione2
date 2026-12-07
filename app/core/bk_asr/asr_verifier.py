@@ -18,18 +18,13 @@ Architecture (ASR Core v2 Constraint #6):
 
 from __future__ import annotations
 
-from array import array
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 import hashlib
 import json
-import math
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -37,7 +32,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import uuid
 import wave
 
-from app.config import APPDATA_PATH, CACHE_PATH, MODEL_PATH, ROOT_PATH
+from app.config import APPDATA_PATH, CACHE_PATH
 from app.core.bk_asr.asr_diagnostics import (
     DiagnosticsConfig,
     compute_word_coverage_gaps,
@@ -48,9 +43,10 @@ from app.core.bk_asr.asr_evidence import (
     ASREvidenceTrack,
     ASRVerificationEvidence,
     DerivedVerificationEvidence,
-    SubtitleCueProjection,
     compute_config_hash,
 )
+from app.core.bk_asr.audio_clips import is_pcm16_mono, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16
+from app.core.bk_asr.gpu_runtime import app_temp_dir
 from app.core.bk_asr.hallucination_phrases import (
     load_phrase_catalog,
     normalize as normalize_asr_text,
@@ -61,11 +57,7 @@ from app.core.subtitle_processor.translation_state import (
     resolve_project_source,
     resolve_project_store_dir,
 )
-from app.core.bk_asr.qwen_runner import (
-    QwenLocalRunner,
-    normalize_pcm16_bounded,
-    resolve_qwen_model_dir,
-)
+from app.core.bk_asr.qwen_runner import QwenLocalRunner
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 
@@ -73,15 +65,66 @@ logger = setup_logger("asr_verifier")
 
 SHADOW_VERIFIER_SCHEMA_VERSION = 1
 ASR_VERIFIER_VERSION = "asr-verifier-v1-shadow"
-QWEN_MODEL_FOLDER = "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
-_HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+DETECTOR_POLICY_VERSION = "v2"
 
 _SINGLE_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}")
-_PHRASE_REPEAT_RE = re.compile(r"(.{1,4})\1{3,}")
+_PHRASE_REPEAT_RE = re.compile(r"(?:(.{1,4})\1{3,}|(.{4,24}?)\2{2,})")
 _PURE_FILLER_RE = re.compile(r"^[はいうんあおおえっふうーぁぃぅぇぉん]+$")
 _NON_JA_ALPHA_RE = re.compile(r"[A-Za-zА-Яа-яЁё가-힣]")
+_STRICT_FOREIGN_SCRIPT_RE = re.compile(r"[\uac00-\ud7af\u0590-\u05ff\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f]")
+_MIXED_LATIN_GIBBERISH_RE = re.compile(r"(?:[ぁ-ゖァ-ヺ][a-z]{2,}|[a-z]{2,}[ぁ-ゖァ-ヺ]|\b\d+[a-z]{2,}\b)")
 _JA_SCRIPT_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龥]")
 _KATA_TO_HIRA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
+
+_COMMON_BACKCHANNEL_NORMS = frozenset(
+    normalize_asr_text(item)
+    for item in (
+        "はい",
+        "はーい",
+        "うん",
+        "ううん",
+        "ええ",
+        "え",
+        "えっ",
+        "あ",
+        "ああ",
+        "あっ",
+        "ん",
+        "んっ",
+        "うーん",
+        "おい",
+        "お",
+        "おお",
+        "は",
+        "はあ",
+        "はっ",
+        "ふう",
+        "ふーん",
+        "へえ",
+        "ほら",
+        "そう",
+        "そっか",
+        "ねえ",
+        "ね",
+        "よし",
+        "いいよ",
+        "いい",
+        "だめ",
+        "ありがとう",
+        "ありがとうございます",
+        "ありがとうございました",
+        "ごめん",
+        "ごめんなさい",
+        "すみません",
+        "お願いします",
+        "失礼します",
+        "いらっしゃいませ",
+        "お疲れ様",
+        "お疲れ様でした",
+        "乾杯",
+        "了解",
+    )
+)
 
 _QWEN_SILENCE_STEMS = {
     normalize_asr_text(item)
@@ -152,69 +195,10 @@ def measure_wav_acoustics(wav_path: str | Path, start_ms: int, end_ms: int) -> D
 
 
 def _measure_open_wav_acoustics(audio: wave.Wave_read, start_ms: int, end_ms: int) -> Dict[str, float]:
-    empty = {"rms_db": -99.0, "peak_db": -99.0, "voiced_frame_ratio": 0.0, "dynamic_range_db": 0.0}
-    if end_ms <= start_ms or audio.getsampwidth() != 2:
-        return empty
-    sr = audio.getframerate()
-    ch = audio.getnchannels()
-    total = audio.getnframes()
-    s = max(0, min(total, int(start_ms * sr / 1000)))
-    e = max(s, min(total, int(end_ms * sr / 1000)))
-    if e <= s:
-        return empty
-
-    audio.setpos(s)
-    pcm = array("h")
-    pcm.frombytes(audio.readframes(e - s))
-    if sys.byteorder != "little":
-        pcm.byteswap()
-    if not pcm:
-        return empty
-    if ch > 1:
-        # Downmix interleaved channels to mono samples
-        mono = array("h", (int(sum(pcm[i : i + ch]) / ch) for i in range(0, len(pcm) - ch + 1, ch)))
-        pcm = mono
-
-    n = len(pcm)
-    if n == 0:
-        return empty
-
-    peak = max((abs(x) for x in pcm), default=0)
-    mean_sq = sum(x * x for x in pcm) / n
-    rms = math.sqrt(mean_sq) if mean_sq > 0 else 0.0
-    rms_db = round(20.0 * math.log10(rms / 32768.0), 1) if rms > 0 else -99.0
-    peak_db = round(20.0 * math.log10(peak / 32768.0), 1) if peak > 0 else -99.0
-
-    frame_samples = max(1, int(sr * 0.03))
-    n_frames = n // frame_samples
-    if n_frames > 0:
-        threshold_sq = 33956.0  # -45 dBFS
-        voiced = 0
-        frame_dbs: List[float] = []
-        for off in range(0, n_frames * frame_samples, frame_samples):
-            chunk = pcm[off : off + frame_samples]
-            msq = sum(x * x for x in chunk) / frame_samples
-            if msq >= threshold_sq:
-                voiced += 1
-            frame_dbs.append(10.0 * math.log10(msq / (32768.0**2)) if msq > 0 else -99.0)
-        voiced_ratio = round(voiced / n_frames, 3)
-        frame_dbs.sort()
-        if len(frame_dbs) >= 4:
-            p90 = frame_dbs[int(0.9 * (len(frame_dbs) - 1))]
-            p10 = frame_dbs[int(0.1 * (len(frame_dbs) - 1))]
-            dyn_db = round(p90 - p10, 1)
-        else:
-            dyn_db = 0.0
-    else:
-        voiced_ratio = 0.0
-        dyn_db = 0.0
-
-    return {
-        "rms_db": rms_db,
-        "peak_db": peak_db,
-        "voiced_frame_ratio": voiced_ratio,
-        "dynamic_range_db": dyn_db,
-    }
+    pcm = read_pcm16(audio, start_ms, end_ms) if audio.getsampwidth() == 2 else []
+    metrics = pcm16_metrics(pcm, sample_rate=audio.getframerate())
+    metrics.pop("raw_rms")
+    return metrics
 
 
 @dataclass(frozen=True)
@@ -328,6 +312,7 @@ class AnomalyDetector:
         cfg = self.config
         candidates: List[AnomalyCandidate] = []
         telemetry: Dict[str, Any] = {
+            "detector_policy_version": DETECTOR_POLICY_VERSION,
             "raw_gap_count": 0,
             "gated_gap_passed": 0,
             "gated_gap_rejected": 0,
@@ -467,6 +452,20 @@ class AnomalyDetector:
                     else {}
                 )
 
+                cue_dur_ms = max(0, int(cue.end_ms) - int(cue.start_ms))
+                probs = [w.probability for w in mapped_words if w.probability is not None]
+                mean_prob = (sum(probs) / len(probs)) if probs else None
+                seg_indices = {w.raw_seg_index for w in mapped_words}
+                min_logprob = min(
+                    (
+                        rs.avg_logprob
+                        for si in seg_indices
+                        if (rs := raw_seg_by_idx.get(si)) is not None and rs.avg_logprob is not None
+                    ),
+                    default=None,
+                )
+                has_collapsed_word = any((w.end_ms - w.start_ms) <= 40 for w in mapped_words)
+
                 # 2a. Repetition detection (catches single-kana loops >= 8 chars like おおおおおおおおおお)
                 rep_reasons: List[str] = []
                 if _SINGLE_KANA_LOOP_RE.search(norm_text):
@@ -483,6 +482,22 @@ class AnomalyDetector:
                                 break
                         else:
                             run_len = 1
+
+                # Suppress short, acoustically clean emphatic speech repeats (e.g. こっちこっちこっち / ちょちょちょちょ),
+                # but NEVER suppress multi-char clause loops (e.g. `お尻が無い...お尻が無い...お尻が無い...`).
+                is_clause_loop = bool(re.search(r"(.{4,40}?)\1{2,}", norm_text))
+                if (
+                    rep_reasons
+                    and "single_kana_loop" not in rep_reasons
+                    and not is_clause_loop
+                    and mean_prob is not None
+                    and mean_prob >= 0.55
+                    and (min_logprob is None or min_logprob > -0.70)
+                    and not has_collapsed_word
+                    and cue_dur_ms < 7000
+                    and len(norm_text) <= 14
+                ):
+                    rep_reasons = []
 
                 if rep_reasons:
                     candidates.append(
@@ -510,7 +525,6 @@ class AnomalyDetector:
                 hal_reasons: List[str] = []
                 if phrase_catalog.matches(cue.text) or phrase_catalog.matches_isolated(cue.text):
                     hal_reasons.append("known_hallucination_phrase")
-                seg_indices = {w.raw_seg_index for w in mapped_words}
                 for si in seg_indices:
                     rs = raw_seg_by_idx.get(si)
                     if rs is None:
@@ -546,11 +560,22 @@ class AnomalyDetector:
                     )
                     continue
 
-                # 2c. Language anomaly (unexpected non-Japanese script drift on Japanese track)
-                if is_ja and len(norm_text) >= 4:
-                    non_ja_cnt = len(_NON_JA_ALPHA_RE.findall(norm_text))
-                    ja_cnt = len(_JA_SCRIPT_RE.findall(norm_text))
-                    if non_ja_cnt >= 4 and (non_ja_cnt / max(1, non_ja_cnt + ja_cnt)) >= cfg.language_non_ja_min_ratio:
+                # 2c. Language anomaly (any foreign script char, mixed Latin gibberish, pure digit counting, or high non-JA ratio)
+                if is_ja:
+                    has_foreign_script = bool(
+                        _STRICT_FOREIGN_SCRIPT_RE.search(cue.text)
+                        or _MIXED_LATIN_GIBBERISH_RE.search(cue.text)
+                        or re.fullmatch(r"(\d{1,3})\1{2,}|\d{8,}", norm_text)
+                    )
+                    high_non_ja_ratio = False
+                    if not has_foreign_script and len(norm_text) >= 4:
+                        non_ja_cnt = len(_NON_JA_ALPHA_RE.findall(norm_text))
+                        ja_cnt = len(_JA_SCRIPT_RE.findall(norm_text))
+                        high_non_ja_ratio = (
+                            non_ja_cnt >= 4
+                            and (non_ja_cnt / max(1, non_ja_cnt + ja_cnt)) >= cfg.language_non_ja_min_ratio
+                        )
+                    if has_foreign_script or high_non_ja_ratio:
                         candidates.append(
                             AnomalyCandidate(
                                 candidate_id=f"cand-lang-{cue.cue_index:04d}",
@@ -572,28 +597,39 @@ class AnomalyDetector:
                         )
                         continue
 
-                # 2d. Weak speech (low mean word probability)
-                probs = [w.probability for w in mapped_words if w.probability is not None]
-                if probs and (sum(probs) / len(probs)) < cfg.weak_speech_mean_prob_threshold:
-                    candidates.append(
-                        AnomalyCandidate(
-                            candidate_id=f"cand-weak-{cue.cue_index:04d}",
-                            suspect_type="weak_speech",
-                            error_category="recognition_error",
-                            start_ms=cue.start_ms,
-                            end_ms=cue.end_ms,
-                            primary_text=cue.text,
-                            segment_id=cue.segment_id or None,
-                            cue_index=cue.cue_index,
-                            source_word_ids=list(cue.source_word_ids),
-                            reason_codes=["low_mean_word_probability"],
-                            audio_source="vocal_corroborated" if vocal_m else "original",
-                            acoustic_metrics=orig_m,
-                            vocal_metrics=vocal_m,
-                            gate_passed=True,
-                            needs_secondary_decode=True,
-                        )
+                # 2d. Weak speech (low mean word probability, suppressing routine short backchannels)
+                if mean_prob is not None and mean_prob < cfg.weak_speech_mean_prob_threshold:
+                    is_routine_backchannel = (
+                        norm_text in _COMMON_BACKCHANNEL_NORMS
+                        and not (mean_prob < 0.20 and cue_dur_ms >= 4000)
+                    ) or (
+                        len(norm_text) <= 2 and mean_prob >= 0.25 and cue_dur_ms < 3000
                     )
+                    weak_word_count = sum(1 for p in probs if p < 0.35)
+                    passes_weak_floor = (
+                        mean_prob < min(cfg.weak_speech_mean_prob_threshold, 0.38)
+                        or weak_word_count >= 2
+                    )
+                    if not is_routine_backchannel and passes_weak_floor:
+                        candidates.append(
+                            AnomalyCandidate(
+                                candidate_id=f"cand-weak-{cue.cue_index:04d}",
+                                suspect_type="weak_speech",
+                                error_category="recognition_error",
+                                start_ms=cue.start_ms,
+                                end_ms=cue.end_ms,
+                                primary_text=cue.text,
+                                segment_id=cue.segment_id or None,
+                                cue_index=cue.cue_index,
+                                source_word_ids=list(cue.source_word_ids),
+                                reason_codes=["low_mean_word_probability"],
+                                audio_source="vocal_corroborated" if vocal_m else "original",
+                                acoustic_metrics=orig_m,
+                                vocal_metrics=vocal_m,
+                                gate_passed=True,
+                                needs_secondary_decode=True,
+                            )
+                        )
 
             # 3. alignment_anomaly: reuse Phase 1 word-level alignment anomaly detector
             align_report = detect_alignment_anomalies(track, config=cfg.diagnostics)
@@ -651,13 +687,9 @@ class Qwen3ASRLocalVerifier:
         self._runner = QwenLocalRunner(model_dir=model_dir)
         self.model_dir = self._runner.model_dir
 
-    @staticmethod
-    def _resolve_model_dir(model_dir: Optional[str | Path]) -> Optional[Path]:
-        return resolve_qwen_model_dir(model_dir)
-
     @property
     def available(self) -> bool:
-        return self.model_dir is not None
+        return self._runner.available
 
     def verify_batch(
         self,
@@ -674,42 +706,26 @@ class Qwen3ASRLocalVerifier:
             return {}
 
         results: Dict[str, SecondaryVerificationResult] = {}
-        with tempfile.TemporaryDirectory(prefix="asr-verifier-qwen-") as tmpdir:
+        with tempfile.TemporaryDirectory(prefix="asr-verifier-qwen-", dir=app_temp_dir()) as tmpdir:
             folder = Path(tmpdir)
             manifest_rows: List[Dict[str, Any]] = []
             idx_to_cand: Dict[int, AnomalyCandidate] = {}
 
             with wave.open(str(wav_path), "rb") as audio:
-                if (audio.getframerate(), audio.getsampwidth(), audio.getnchannels()) != (16000, 2, 1):
+                if not is_pcm16_mono(audio):
                     logger.warning("Qwen3ASRLocalVerifier 需要 16kHz 单声道 16-bit PCM WAV：%s", wav_path)
                     return {}
-                total_frames = audio.getnframes()
 
                 for idx, cand in enumerate(targets):
                     check_cancelled()
                     pad = config.clip_pad_ms
                     s_ms = max(0, cand.start_ms - pad)
                     e_ms = max(s_ms + 300, cand.end_ms + pad)
-                    s_frame = max(0, min(total_frames, s_ms * 16))
-                    e_frame = max(s_frame, min(total_frames, e_ms * 16))
-                    if e_frame - s_frame < 1600:  # < 100ms
+                    pcm = read_pcm16(audio, s_ms, e_ms)
+                    if len(pcm) < 1600:  # <100ms
                         continue
-                    audio.setpos(s_frame)
-                    pcm = array("h")
-                    pcm.frombytes(audio.readframes(e_frame - s_frame))
-                    if sys.byteorder != "little":
-                        pcm.byteswap()
-                    if not pcm:
-                        continue
-                    pcm = normalize_pcm16_bounded(pcm, target_peak=26000, max_gain=6.0)
                     clip_path = folder / f"clip_{idx:04d}.wav"
-                    with wave.open(str(clip_path), "wb") as out:
-                        out.setnchannels(1)
-                        out.setsampwidth(2)
-                        out.setframerate(16000)
-                        if sys.byteorder != "little":
-                            pcm.byteswap()
-                        out.writeframes(pcm.tobytes())
+                    write_pcm16(clip_path, normalize_pcm16_bounded(pcm))
                     manifest_rows.append(
                         {"index": idx, "path": str(clip_path), "whisper": cand.primary_text}
                     )
@@ -744,7 +760,7 @@ class Qwen3ASRLocalVerifier:
                     primary_kana=pri_kana,
                     secondary_language=str(row.get("language") or ""),
                     reading_similarity=sim,
-                    backend="qwen3-asr-local",
+                    backend=row.get("backend") or "qwen3-asr-local",
                 )
         return results
 
@@ -1039,6 +1055,53 @@ class ASRVerifierReport:
         return (self.asr_run_id == track.asr_run_id and self.audio_hash == track.audio_sha256
                 and self.verifier_version == ASR_VERIFIER_VERSION
                 and self.projection_digest == compute_config_hash(track.subtitle_projection.to_dict()))
+
+    def matches_track_structure(self, track: ASREvidenceTrack) -> bool:
+        """True when ASR run, audio, verifier version, and detector policy match even if only segment_ids were bound."""
+        if not (
+            self.asr_run_id == track.asr_run_id
+            and self.audio_hash == track.audio_sha256
+            and self.verifier_version == ASR_VERIFIER_VERSION
+            and self.telemetry.get("detector_policy_version") == DETECTOR_POLICY_VERSION
+        ):
+            return False
+        return True
+
+    def rebind_segment_ids_from_track(self, track: ASREvidenceTrack) -> int:
+        """Propagate newly-bound Layer 3 `segment_id`s onto cached shadow evidence without re-running VAD."""
+        word_to_sid: Dict[str, str] = {}
+        span_counts: Counter = Counter()
+        span_to_sid: Dict[Tuple[int, int, str], str] = {}
+        for cue in track.subtitle_projection.cues:
+            sid = (cue.segment_id or "").strip()
+            if not sid:
+                continue
+            for wid in cue.source_word_ids:
+                word_to_sid[wid] = sid
+            key = (int(cue.start_ms), int(cue.end_ms), normalize_asr_text(cue.text))
+            if key[2]:
+                span_counts[key] += 1
+                span_to_sid[key] = sid
+
+        updated = 0
+        for ev in self.evidence:
+            if ev.error_category == "missing_speech" or ev.segment_id:
+                continue
+            resolved_sid = ""
+            if ev.source_word_ids:
+                sids = {word_to_sid[wid] for wid in ev.source_word_ids if wid in word_to_sid}
+                if len(sids) == 1:
+                    resolved_sid = next(iter(sids))
+            if not resolved_sid and ev.primary_text:
+                key = (int(ev.start_ms), int(ev.end_ms), normalize_asr_text(ev.primary_text))
+                if span_counts.get(key) == 1:
+                    resolved_sid = span_to_sid[key]
+            if resolved_sid:
+                ev.segment_id = resolved_sid
+                updated += 1
+
+        self.projection_digest = compute_config_hash(track.subtitle_projection.to_dict())
+        return updated
 
     def to_dict(self) -> Dict[str, Any]:
         return {
