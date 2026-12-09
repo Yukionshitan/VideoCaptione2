@@ -809,16 +809,18 @@ class ASRReviewInterface(QWidget):
         return ""
 
     def _comparison_readings(self, item):
-        if item.is_verification_region:
+        if item.is_verification_region or (item.source == "gap" and item.candidate_a_text and item.candidate_b_text):
             return item.candidate_a_label, item.candidate_a_text, item.candidate_b_label, item.candidate_b_text
         return (self.tr("原始 ASR"), "" if item.source == "gap" else (item.official_text or "").strip(),
-                self.tr("二次识别候选"), self._candidate_text_for(item))
+                self.tr("二次识别候选"), self._candidate_text_for(item) or item.candidate_b_text)
 
     def _diagnostic_key_for(self, item: ReviewQueueItem) -> str:
         if item.is_verification_region:
             return item.dismissal_key
-        cand = self._candidate_text_for(item)
-        return f"{item.item_id}|{item.start_ms}|{item.end_ms}|{item.official_text}|{cand}"
+        key = f"{item.item_id}|{item.start_ms}|{item.end_ms}|{self._comparison_readings(item)!r}"
+        if item.category == CATEGORY_MISSING:
+            key += f"|{self._context_neighbors(item)!r}"
+        return key
 
     def _render_empty_detail(self) -> None:
         self.orig_title_label.setText(self.tr("原始 ASR"))
@@ -861,6 +863,14 @@ class ASRReviewInterface(QWidget):
             self.orig_asr_label.setText((orig_text or "—") + "\n\n" + self.tr("区间字幕") + "\n" +
                                         (item.official_text or self.tr("（无关联字幕行）")))
             self.cand_asr_label.setText(cand_text or self.tr("（无核验读数）"))
+        elif item.source == "gap":
+            gap_label = self.tr("（空档，当前无字幕）")
+            self.orig_asr_label.setText(f"{gap_label}\n{orig_text}" if orig_text else gap_label)
+            adoption = self._candidate_text_for(item)
+            display = cand_text or self.tr("（暂无漏句候选）")
+            if adoption and adoption != cand_text:
+                display += "\n" + self.tr("待采纳文本：") + adoption
+            self.cand_asr_label.setText(display)
         else:
             self.orig_asr_label.setText(orig_text or self.tr("（空档，当前无字幕）"))
             self.cand_asr_label.setText(cand_text or self.tr("（暂无二次识别候选，可点击「重听当前行」获取）"))
@@ -882,16 +892,20 @@ class ASRReviewInterface(QWidget):
             self.cand_zh_ref_label.setText(
                 self.tr("中文参考（临时诊断）：点击「AI 中文诊断对比」生成（不写入正式翻译缓存）")
             )
-            self.ai_opinion_label.setText(
-                item.plain_reason
-                or self.tr("现有证据尚不足以自动改写，建议结合原声试听或点击「AI 中文诊断对比」；无法确认时保留原文。")
-            )
+            opinion = item.plain_reason or self.tr("现有证据尚不足以自动改写，建议结合原声试听或点击「AI 中文诊断对比」；无法确认时保留原文。")
+            if bool(orig_text) != bool(cand_text):
+                opinion += "\n" + self.tr("仅有一版，无法交叉验证")
+            self.ai_opinion_label.setText(opinion)
+        if not orig_text:
+            self.orig_zh_ref_label.setText(self.tr("中文参考（临时诊断）：—"))
+        if not cand_text:
+            self.cand_zh_ref_label.setText(self.tr("中文参考（临时诊断）：—"))
 
         can_mutate = not self.is_processing
         self.retranscribe_row_btn.setText(self.tr("逐行重听区间") if item.is_verification_region else self.tr("重听当前行"))
         can_relisten = bool(item.live_region_rows(self.model._data)) if item.region_members else self._resolve_live_row(item) >= 0
         self.retranscribe_row_btn.setEnabled(can_mutate and can_relisten)
-        can_adopt = can_mutate and bool(cand_text) and (
+        can_adopt = can_mutate and bool(self._candidate_text_for(item)) and (
             self._can_adopt_gap(item) if item.source == "gap" else self._resolve_live_row(item) >= 0
         )
         self.audition_btn.setEnabled(item.end_ms > item.start_ms)
@@ -1155,20 +1169,29 @@ class ASRReviewInterface(QWidget):
         return adopted_any
 
     def _context_neighbors(self, item: ReviewQueueItem) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
-        keys = list(self.model._data.keys())
+        rows = list(self.model._data.values())
         row_idx = self._resolve_live_row(item)
-        before: List[Tuple[str, str]] = []
-        after: List[Tuple[str, str]] = []
         members = item.live_region_rows(self.model._data, include_frozen=True) if item.region_members else []
-        first, last = (min(members), max(members)) if members else (row_idx, row_idx)
-        if 0 <= first <= last < len(keys):
-            for idx in range(max(0, first - 2), first):
-                seg = self.model._data[keys[idx]]
-                before.append((str(seg.get("original_subtitle") or ""), str(seg.get("translated_subtitle") or "")))
-            for idx in range(last + 1, min(len(keys), last + 3)):
-                seg = self.model._data[keys[idx]]
-                after.append((str(seg.get("original_subtitle") or ""), str(seg.get("translated_subtitle") or "")))
-        return before, after
+        if members or row_idx >= 0:
+            indices = members or [row_idx]
+            first, last = min(indices), max(indices)
+            before = rows[max(0, first - 2):first]
+            after = rows[last + 1:last + 3]
+        elif item.category == CATEGORY_MISSING:
+            dialogue = [row for row in rows if row.get("review_status") != "ignored"
+                        and (row.get("original_subtitle") or row.get("translated_subtitle"))
+                        and row.get("start_time") is not None and row.get("end_time") is not None]
+            before = sorted((row for row in dialogue if int(row["end_time"]) <= item.start_ms),
+                            key=lambda row: int(row["end_time"]))[-2:]
+            after = sorted((row for row in dialogue if int(row["start_time"]) >= item.end_ms),
+                           key=lambda row: int(row["start_time"]))[:2]
+        else:
+            return [], []
+
+        def readings(neighbors):
+            return [(row.get("original_subtitle") or "", row.get("translated_subtitle") or "") for row in neighbors]
+
+        return readings(before), readings(after)
 
     def compare_selected_in_chinese(self) -> None:
         """Run strictly read-only ephemeral Chinese diagnostic comparison (never touches formal cache)."""
@@ -1200,9 +1223,9 @@ class ASRReviewInterface(QWidget):
         worker = CompareCandidatesThread(
             {
                 "label_a": label_a,
-                "text_a": text_a if item.is_verification_region else text_a or self.tr("（空档）"),
+                "text_a": text_a,
                 "label_b": label_b,
-                "text_b": text_b if item.is_verification_region else text_b or text_a,
+                "text_b": text_b,
                 "before_context": before_ctx,
                 "after_context": after_ctx,
                 "subtitle_config": sub_cfg,
@@ -1240,7 +1263,7 @@ class ASRReviewInterface(QWidget):
             "difference_summary": res.difference_summary,
             "recommendation": res.recommendation,
             "confidence": res.confidence,
-            "opinion": opinion,
+            "opinion": self.tr("只看文本，未核对音频") + "\n" + opinion,
         }
         if self._selected_item is not None and self._diagnostic_key_for(self._selected_item) == diag_key:
             self._render_item(self._selected_item)

@@ -403,7 +403,7 @@ def _review_timing_signals(model_data, evidence):
     return gaps, {index: row_idx for row_idx, (_, index) in longest_by_row.items()}
 
 
-def _verification_region_items(regions, model_data):
+def verification_region_items(regions, model_data, dismissed_ids):
     if not regions or not model_data:
         return
     rows = [(int(key) - 1, row.get("segment_id") or "", int(row["start_time"]), int(row["end_time"]),
@@ -423,7 +423,7 @@ def _verification_region_items(regions, model_data):
         elif region.reason == "repetition_retry_not_corroborated":
             reason += " 两份读数未能确认整段复读的替换文本。"
         engine = {"qwen": "Qwen", "whisper": "Whisper"}.get(region.engine, region.engine)
-        yield ReviewQueueItem(
+        item = ReviewQueueItem(
             item_id=f"verifier:region-{region.start_ms}-{region.end_ms}", source="verification_region",
             category=CATEGORY_RECOGNITION, priority=PRIORITY_HIGH,
             title=f"核验未决 · 整段试听（{len(members)} 行）", plain_reason=reason,
@@ -434,6 +434,9 @@ def _verification_region_items(regions, model_data):
             candidate_a_text=region.original if region.retry is None else region.retry,
             candidate_b_label=f"{engine} 核验".strip(), candidate_b_text=region.verification,
         )
+        item.dismissal_key = _review_dismissal_key(item, {}, "", "")
+        item.is_dismissed = item.dismissal_key in dismissed_ids
+        yield item
 
 
 def _fuse_row_review_items(
@@ -645,7 +648,7 @@ def build_review_queue(
     error_revision: str = "",
 ) -> List[ReviewQueueItem]:
     """Assemble and prioritize all review items across translation, Shadow verifier, and gap scan."""
-    items = list(_verification_region_items(verification_regions, model_data or {}))
+    items: List[ReviewQueueItem] = []
     dismissed = set(dismissed_ids or ())
     errors_map = dict(row_errors or {})
     rows_by_id: Dict[str, int] = {}
@@ -1115,6 +1118,7 @@ def build_review_queue(
         item.dismissal_key = _review_dismissal_key(item, row, error_revision, audio_hash)
         item.is_dismissed |= item.dismissal_key in dismissed
 
+    items.extend(verification_region_items(verification_regions, model_data, dismissed))
     items.sort(
         key=lambda item: (
             1 if item.is_dismissed else 0,
@@ -1134,12 +1138,19 @@ class CandidateComparisonResult:
     meaning_a: str = ""
     meaning_b: str = ""
     difference_summary: str = ""
-    recommendation: str = "uncertain"  # "A" | "B" | "same" | "uncertain"
+    recommendation: str = "uncertain"  # "A" | "B" | "same" | "uncertain" | "single"
     reason: str = ""
     confidence: str = "medium"  # "high" | "medium" | "low"
     used_llm: bool = False
     kana_similarity: Optional[float] = None
     warning: str = ""
+
+    @classmethod
+    def single_reading(cls, *, meaning_a="", meaning_b="", used_llm=False, warning=""):
+        return cls(
+            meaning_a=meaning_a, meaning_b=meaning_b, used_llm=used_llm, warning=warning,
+            difference_summary="仅有一版，无法交叉验证", recommendation="single", confidence="low",
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1157,7 +1168,7 @@ class CandidateComparisonResult:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CandidateComparisonResult":
         rec = str(data.get("recommendation") or "uncertain").strip()
-        if rec not in ("A", "B", "same", "uncertain"):
+        if rec not in ("A", "B", "same", "uncertain", "single"):
             rec = "uncertain"
         conf = str(data.get("confidence") or "medium").strip().lower()
         if conf not in ("high", "medium", "low"):
@@ -1186,6 +1197,11 @@ class CandidateComparisonResult:
             lines.append(f"• {label_a} 中文参考：{self.meaning_a}")
         if self.meaning_b:
             lines.append(f"• {label_b} 中文参考：{self.meaning_b}")
+        if self.recommendation == "single":
+            lines.append(self.difference_summary)
+            if self.warning:
+                lines.append(f"• 提示：{self.warning}")
+            return "\n".join(lines)
         if self.difference_summary:
             lines.append(f"• 差异说明：{self.difference_summary}")
         rec_map = {
@@ -1242,6 +1258,8 @@ def _local_kana_fallback(
 ) -> CandidateComparisonResult:
     a = (text_a or "").strip()
     b = (text_b or "").strip()
+    if not a or not b:
+        return CandidateComparisonResult.single_reading(warning=warning)
     if _same_subtitle_text(a, b):
         return CandidateComparisonResult(
             difference_summary="两版原文经假名和空白规范化后相同。",
@@ -1252,11 +1270,11 @@ def _local_kana_fallback(
             kana_similarity=1.0,
             warning=warning,
         )
-    sim = compute_kana_similarity(a, b) if a and b else None
+    sim = compute_kana_similarity(a, b)
     diff = (
         f"两版读音相似度 {sim:.0%}。请结合语境核对用词、肯定或否定等差异。"
         if sim is not None
-        else "当前仅有一版或无法比对日语读音。"
+        else "无法比对日语读音。"
     )
     return CandidateComparisonResult(
         difference_summary=diff,
@@ -1328,7 +1346,7 @@ def compare_candidates_in_chinese(
         )
 
     if subtitle_config is None and client is None:
-        return _local_kana_fallback(a, b, warning="未提供 LLM 配置，仅执行本地读音相似度比对。")
+        return _local_kana_fallback(a, b, warning="未提供 LLM 配置，无法生成中文释义。")
 
     own_client = False
     model = "gpt-4o-mini"
@@ -1344,7 +1362,7 @@ def compare_candidates_in_chinese(
                 subtitle_config.base_url, subtitle_config.api_key
             )
         except ValueError as exc:
-            return _local_kana_fallback(a, b, warning=f"LLM 配置未就绪（{exc}），已回退本地读音比对。")
+            return _local_kana_fallback(a, b, warning=f"LLM 配置未就绪（{exc}），无法生成中文释义。")
         model = (subtitle_config.llm_model or "").strip() or "gpt-4o-mini"
         own_client = True
     elif subtitle_config is not None:
@@ -1354,10 +1372,13 @@ def compare_candidates_in_chinese(
     user_parts = [
         _format_context_lines(before_context, "前文语境"),
         "\n待核对内容：",
-        f"  - {label_a or '候选 A'}：{a or '（空）'}",
+        f"  - {label_a or '候选 A'}：{a or '（无读数）'}",
     ]
     if b or label_b:
-        user_parts.append(f"  - {label_b or '候选 B'}：{b or '（空）'}")
+        user_parts.append(f"  - {label_b or '候选 B'}：{b or '（无读数）'}")
+    if not a or not b:
+        field = "meaning_a" if a else "meaning_b"
+        user_parts.append(f"只看文本，未核对音频。结合前后文将这条读数的中文释义填入 {field}，另一版释义留空。")
     if current_translation:
         user_parts.append(f"  - 当前表格中文译文：{current_translation.strip()}")
     user_parts.append("")
@@ -1431,7 +1452,7 @@ def compare_candidates_in_chinese(
             raw_content = (getattr(msg, "content", None) or "").strip()
         parsed = repair_json_loads(raw_content) if raw_content else None
         if not isinstance(parsed, dict):
-            return _local_kana_fallback(a, b, warning="模型未返回标准 JSON，已回退本地读音比对。")
+            return _local_kana_fallback(a, b, warning="模型未返回标准 JSON，无法取得中文释义。")
 
         rec = str(parsed.get("recommendation") or "uncertain").strip()
         if rec not in ("A", "B", "same", "uncertain"):
@@ -1439,16 +1460,17 @@ def compare_candidates_in_chinese(
         conf = str(parsed.get("confidence") or "medium").strip().lower()
         if conf not in ("high", "medium", "low"):
             conf = "medium"
-        result = CandidateComparisonResult(
-            meaning_a=str(parsed.get("meaning_a") or "").strip(),
-            meaning_b=str(parsed.get("meaning_b") or "").strip(),
-            difference_summary=str(parsed.get("difference_summary") or "").strip(),
-            recommendation=rec,
-            reason=str(parsed.get("reason") or "").strip(),
-            confidence=conf,
-            used_llm=True,
-            kana_similarity=compute_kana_similarity(a, b) if a and b else None,
-        )
+        meaning_a = str(parsed.get("meaning_a") or "").strip() if a else ""
+        meaning_b = str(parsed.get("meaning_b") or "").strip() if b else ""
+        if a and b:
+            result = CandidateComparisonResult(
+                meaning_a=meaning_a, meaning_b=meaning_b,
+                difference_summary=str(parsed.get("difference_summary") or "").strip(),
+                recommendation=rec, reason=str(parsed.get("reason") or "").strip(),
+                confidence=conf, used_llm=True, kana_similarity=compute_kana_similarity(a, b),
+            )
+        else:
+            result = CandidateComparisonResult.single_reading(meaning_a=meaning_a, meaning_b=meaning_b, used_llm=True)
         if should_cache and resolved_cache is not None and result.used_llm and not result.warning:
             try:
                 resolved_cache.set_llm_result(

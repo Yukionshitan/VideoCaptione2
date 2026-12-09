@@ -551,13 +551,20 @@ class SubtitleTableModel(QAbstractTableModel):
                 return self.set_row_timing(row, segment["start_time"], ms)
             if col == 2:
                 if value != segment["original_subtitle"]:
+                    has_tr = bool((segment.get("translated_subtitle") or "").strip())
+                    if has_tr and not segment.get("basis_text_hash"):
+                        # Keep the pre-edit basis when saving a legacy bilingual subtitle.
+                        basis = segment.get("basis_text") or segment["original_subtitle"]
+                        if not segment.get("basis_text") and segment.get("translation_basis") == "proposed_correction":
+                            basis = segment.get("corrected_text") or basis
+                        segment["basis_text"] = basis
+                        segment["basis_text_hash"] = compute_basis_text_hash(basis)
                     segment.pop("corrected_text", None)
                     self._row_errors.pop(row_key, None)
                     segment["original_subtitle"] = value
                     if segment.get("review_status") == "ignored":
                         segment["review_status"] = "pending"
                     segment["edit_origin"] = "user_edited"
-                    has_tr = bool((segment.get("translated_subtitle") or "").strip())
                     basis_hash = segment.get("basis_text_hash", "")
                     if has_tr and (
                         is_translation_basis_mismatched(value, basis_hash)

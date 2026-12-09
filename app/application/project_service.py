@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any, List, Optional, Set
 
 from app.common.config import cfg
-from app.core.bk_asr.asr_data import ASRData
+from app.core.bk_asr.asr_data import (
+    ASRData, BASIS_STATUS_MISMATCH, BASIS_STATUS_SOURCE_CHANGED, compute_basis_status, compute_basis_text_hash,
+)
 from app.core.bk_asr.asr_evidence import ASREvidenceTrack, load_project_evidence, project_evidence_path
 from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
 from app.core.bk_asr.hallucination_audit import unresolved_verification_regions
@@ -104,6 +106,28 @@ class ShadowLoadResult:
 
 def _is_raw_subtitle(path) -> bool:
     return bool(path and Path(path).name.casefold().endswith(".raw.srt"))
+
+
+def _check_translation_basis(data: ASRData, *, freeze_all: bool = False) -> None:
+    stale_statuses = (BASIS_STATUS_SOURCE_CHANGED, BASIS_STATUS_MISMATCH)
+    stale_segments = []
+    for seg in data.segments:
+        if not (seg.translated_text or "").strip() or (seg.review_status == "ignored" and not freeze_all):
+            continue
+        status = compute_basis_status(
+            seg.text, translated_text=seg.translated_text, translation_basis=seg.translation_basis,
+            basis_text_hash=seg.basis_text_hash or compute_basis_text_hash(seg.basis_text),
+            corrected_text=seg.corrected_text,
+        )
+        if seg.basis_status in stale_statuses or status in stale_statuses:
+            stale_segments.append(seg)
+    if stale_segments:
+        first = stale_segments[0]
+        raise ValueError(
+            f"共 {len(stale_segments)} 行译文的原文依据已变更。"
+            f"首处在 {first.to_srt_ts()}（{first.text[:30]}）。"
+            "请按当前原文重译或修订后再确认或导出。"
+        )
 
 
 def _protect_raw_subtitle(path, data: ASRData, layout: str) -> None:
@@ -750,6 +774,7 @@ class ProjectService:
         *,
         skip_path: Optional[Path] = None,
     ) -> List[Path]:
+        _check_translation_basis(asr_data)
         protected_paths = self.project_subtitle_paths()
         if skip_path is not None:
             protected_paths.add(skip_path.resolve())
@@ -814,6 +839,13 @@ class ProjectService:
                 rows_by_id[sid] = row
             asr_data = ASRData.from_json(self.model._data)
             resolved_layout = layout or cfg.subtitle_layout.value
+            task = self.workspace.task
+            sub_cfg = getattr(task, "subtitle_config", None)
+            export_all = is_main_output and cfg.export_all_layouts.value and getattr(sub_cfg, "need_translate", False)
+            if freeze_all or export_all or (
+                not require_unchanged_source and resolved_layout != "仅原文" and output_path.suffix.lower() != ".json"
+            ):
+                _check_translation_basis(asr_data, freeze_all=freeze_all)
             _protect_raw_subtitle(resolved_target, asr_data, resolved_layout)
             style_str = get_subtitle_style(cfg.subtitle_style_name.value)
             media_path = self.resolve_media_path()
@@ -879,14 +911,12 @@ class ProjectService:
                 row["translation_language"] = seg.translation_language
 
             exported_count = 0
-            task = self.workspace.task
             if is_main_output and task is not None:
                 task.output_path = resolved_target
-                sub_cfg = getattr(task, "subtitle_config", None)
                 if sub_cfg is not None:
                     sub_cfg.subtitle_layout = resolved_layout
                     sub_cfg.subtitle_style = style_str
-                if cfg.export_all_layouts.value and sub_cfg is not None and getattr(sub_cfg, "need_translate", False):
+                if export_all:
                     written = self.export_all_layouts_to_dir(
                         asr_data,
                         Path(resolved_target).parent,
@@ -980,6 +1010,8 @@ class ProjectService:
             )
         asr_data = ASRData.from_json(self.model._data)
         layout = cfg.subtitle_layout.value
+        if layout != "仅原文" and resolved.suffix.lower() != ".json":
+            _check_translation_basis(asr_data)
         _protect_raw_subtitle(file_path, asr_data, layout)
         if file_path.lower().endswith(".ass"):
             style_str = get_subtitle_style(cfg.subtitle_style_name.value)

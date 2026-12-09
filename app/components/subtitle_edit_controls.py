@@ -9,8 +9,7 @@ from qfluentwidgets import CaptionLabel, ComboBox, LineEdit, InfoBar, PushButton
 
 from app.common.config import cfg
 from app.core.bk_asr.gap_verifier import WHISPER_OUTRO_RE
-from app.core.bk_asr.hallucination_audit import shares_verification_span
-from app.core.subtitle_processor.review_assistant import _OVERLONG_GREETING_RE
+from app.core.subtitle_processor.review_assistant import _OVERLONG_GREETING_RE, verification_region_items
 
 
 class SubtitleFindDialog(QDialog):
@@ -183,20 +182,12 @@ def _unresolved_high_risk_rows(view) -> list[int]:
     dismissed = getattr(workspace, "dismissed_review_ids", set()) if workspace is not None else set()
 
     risky: set[int] = set()
-    for region in regions:
-        region_id = f"verifier:region-{region.start_ms}-{region.end_ms}"
-        if region_id in dismissed or any(str(k).startswith(f"{region_id}@") for k in dismissed):
+    for item in verification_region_items(regions, data, dismissed):
+        if item.is_dismissed:
             continue
-        for key, seg in data.items():
-            if not key.isdigit():
-                continue
-            status = seg.get("review_status")
-            if status in ("ignored", "frozen") or seg.get("edit_origin") == "user_edited":
-                continue
-            start = int(seg.get("start_time", 0))
-            end = int(seg.get("end_time", start))
-            if shares_verification_span(start, end, region.start_ms, region.end_ms):
-                risky.add(int(key) - 1)
+        for row_idx in item.live_region_rows(data):
+            if data[str(row_idx + 1)].get("edit_origin") != "user_edited":
+                risky.add(row_idx)
 
     for key, seg in data.items():
         if not key.isdigit():
