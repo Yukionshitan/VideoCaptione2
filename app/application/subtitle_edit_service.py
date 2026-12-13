@@ -26,6 +26,7 @@ from app.core.bk_asr.asr_data import (
     ASRDataSeg,
     BASIS_STATUS_ALIGNED,
     compute_basis_text_hash,
+    trim_subtitle_ending,
 )
 from app.core.bk_asr.gap_review import sync_gap_records
 from app.core.subtitle_processor.segment_identity import new_segment_id
@@ -397,6 +398,8 @@ class SubtitleEditService:
             first_row = data_list[source_rows[0]]
             new_text = str(merged.get("text") or "").strip()
             new_translation = str(merged.get("translated_text") or "").strip()
+            if new_translation and bool(cfg.needs_remove_punctuation.value):
+                new_translation = trim_subtitle_ending(new_translation)
             choice_meta = merged.get("relisten_choice") if isinstance(merged.get("relisten_choice"), dict) else {}
             auto_ignore_nonverbal = (
                 bool(cfg.skip_nonverbal_translation.value)

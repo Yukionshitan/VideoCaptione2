@@ -3,6 +3,7 @@
 from array import array
 from dataclasses import dataclass
 import math
+from operator import mul
 from pathlib import Path
 import sys
 import wave
@@ -92,21 +93,28 @@ def pcm16_metrics(pcm: array, sample_rate: int = 16000) -> dict:
     def db(value):
         return 20 * math.log10(value / 32768) if value > 0 else -99.0
 
-    rms = math.sqrt(sum(x * x for x in pcm) / len(pcm)) if pcm else 0.0
     frame = max(1, int(sample_rate * 0.03))
     frames = len(pcm) // frame
-    frame_energies = [sum(x * x for x in pcm[i:i + frame]) / frame for i in range(0, frames * frame, frame)]
-    frame_energies.sort()
+    boundary = frames * frame
+    # Sum with integer precision. Only the global RMS includes the partial frame.
+    frame_sums = []
+    for i in range(0, boundary, frame):
+        chunk = pcm[i:i + frame]
+        frame_sums.append(sum(map(mul, chunk, chunk)))
+    tail = pcm[boundary:]
+    energy = sum(frame_sums) + sum(map(mul, tail, tail))
+    rms = math.sqrt(energy / len(pcm)) if pcm else 0.0
+    frame_sums.sort()
     dynamic_range = (
-        db(math.sqrt(frame_energies[int(.9 * (frames - 1))]))
-        - db(math.sqrt(frame_energies[int(.1 * (frames - 1))]))
+        db(math.sqrt(frame_sums[int(.9 * (frames - 1))] / frame))
+        - db(math.sqrt(frame_sums[int(.1 * (frames - 1))] / frame))
         if frames >= 4 else 0.0
     )
     return {
         "raw_rms": round(rms, 2),
         "rms_db": round(db(rms), 1),
-        "peak_db": round(db(max((abs(x) for x in pcm), default=0)), 1),
-        "voiced_frame_ratio": round(sum(x >= 33956 for x in frame_energies) / frames, 3) if frames else 0.0,
+        "peak_db": round(db(max(map(abs, pcm), default=0)), 1),
+        "voiced_frame_ratio": round(sum(x >= 33956 * frame for x in frame_sums) / frames, 3) if frames else 0.0,
         "dynamic_range_db": round(dynamic_range, 1),
     }
 

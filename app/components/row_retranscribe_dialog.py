@@ -47,7 +47,9 @@ from app.core.bk_asr.asr_data import ASRDataSeg
 from app.core.bk_asr.row_retranscriber import (
     MultiPassRowResult,
     RowRetranscribeResult,
+    apply_multipass_context_ranking,
     audition_placeholder,
+    extract_glossary_source_terms,
     relisten_span_key,
     retranscribe_subtitle_rows,
     with_verification_spans,
@@ -264,8 +266,12 @@ class RowRetranscribeDialog(QDialog):
         layout.addWidget(self.busy_bar)
 
         self.toolbar_card = SurfaceCard(self, subtle=True, radius=RADIUS_MD)
-        tb = QHBoxLayout(self.toolbar_card)
-        tb.setContentsMargins(12, 6, 12, 6)
+        tb_outer = QVBoxLayout(self.toolbar_card)
+        tb_outer.setContentsMargins(12, 6, 12, 6)
+        tb_outer.setSpacing(6)
+
+        tb = QHBoxLayout()
+        tb.setContentsMargins(0, 0, 0, 0)
         tb.setSpacing(14)
 
         self.multipass_relisten = CheckBox(self.tr("多路重听（标准+轻声+扩窗）"), self.toolbar_card)
@@ -304,8 +310,28 @@ class RowRetranscribeDialog(QDialog):
         self.original_audio.setVisible(bool(self.original_media_path))
         self.original_audio.toggled.connect(lambda _: self.audio_player.stop())
         tb.addWidget(self.original_audio)
-
         tb.addStretch(1)
+        tb_outer.addLayout(tb)
+
+        sel_row = QHBoxLayout()
+        sel_row.setContentsMargins(0, 0, 0, 0)
+        sel_row.setSpacing(8)
+
+        self.select_all_btn = TransparentPushButton(FIF.CHECKBOX, self.tr("选择全部"), self.toolbar_card)
+        self.select_all_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.select_all_btn, 12)
+        self.select_all_btn.setEnabled(False)
+        self.select_all_btn.setToolTip(self.tr("勾选全部可采用的重听结果行（含「需试听」行；合并整段与拆分单行互斥时默认选单行）"))
+        self.select_all_btn.clicked.connect(self._select_all_rows)
+
+        self.clear_all_btn = TransparentPushButton(self.tr("取消全选"), self.toolbar_card)
+        self.clear_all_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.clear_all_btn, 12)
+        self.clear_all_btn.setEnabled(False)
+        self.clear_all_btn.setToolTip(self.tr("取消勾选当前所有重听结果行"))
+        self.clear_all_btn.clicked.connect(self._clear_all_rows)
+
+        self.selection_count_label = CaptionLabel("", self.toolbar_card)
 
         self.rerun_btn = TransparentPushButton(FIF.SYNC, self.tr("重新识别"), self.toolbar_card)
         self.rerun_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
@@ -313,7 +339,13 @@ class RowRetranscribeDialog(QDialog):
         self.rerun_btn.setEnabled(False)
         self.rerun_btn.setToolTip(self.tr("忽略已保存缓存，重新提取原声并运行本地重听模型"))
         self.rerun_btn.clicked.connect(lambda: self._start_worker(force=True))
-        tb.addWidget(self.rerun_btn)
+
+        sel_row.addWidget(self.select_all_btn)
+        sel_row.addWidget(self.clear_all_btn)
+        sel_row.addWidget(self.selection_count_label)
+        sel_row.addStretch(1)
+        sel_row.addWidget(self.rerun_btn)
+        tb_outer.addLayout(sel_row)
         layout.addWidget(self.toolbar_card)
 
         self.table = TableWidget(self)
@@ -434,6 +466,8 @@ class RowRetranscribeDialog(QDialog):
         self.setStyleSheet(
             f"RowRetranscribeDialog {{ background-color: {rgba_css(DesignTokens.surface_dialog())}; }}"
         )
+        muted = rgba_css(DesignTokens.text_muted())
+        self.selection_count_label.setStyleSheet(f"color: {muted};")
 
     def _current_cache_mode(self) -> str:
         if self.multipass_relisten.isChecked():
@@ -513,16 +547,15 @@ class RowRetranscribeDialog(QDialog):
             seen_keys.add(dedup_key)
             deduped.append(entry)
 
+        protected_terms = extract_glossary_source_terms(self.custom_prompt)
         normalized: List[RowRetranscribeResult] = []
         mp_details: List[Optional[MultiPassRowResult]] = []
         for entry in deduped:
-            if isinstance(entry, MultiPassRowResult):
-                normalized.append(entry.to_row_result())
-                mp_details.append(entry)
-            else:
-                mp = entry.to_multipass_result()
-                normalized.append(mp.to_row_result())
-                mp_details.append(mp)
+            mp = entry if isinstance(entry, MultiPassRowResult) else entry.to_multipass_result()
+            if protected_terms:
+                mp = apply_multipass_context_ranking(mp, protected_terms=protected_terms)
+            normalized.append(mp.to_row_result())
+            mp_details.append(mp)
 
         self.results = normalized
         self._multipass_details = mp_details
@@ -593,6 +626,9 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.show()
         self.busy_bar.start()
         self.rerun_btn.setEnabled(False)
+        self.select_all_btn.setEnabled(False)
+        self.clear_all_btn.setEnabled(False)
+        self.selection_count_label.setText("")
         self.apply_only_btn.setEnabled(False)
         self.apply_and_translate_btn.setEnabled(False)
         self.listen_btn.setEnabled(False)
@@ -811,11 +847,81 @@ class RowRetranscribeDialog(QDialog):
                     chk.setCheckState(Qt.Checked)
         self._sync_apply_enabled()
 
+    def _selectable_rows_for_select_all(self) -> List[int]:
+        """Return conflict-free adoptable table row indices for one-click Select All.
+
+        Prefers individual rows over overlapping merged spans to honor mutual exclusion,
+        while still including standalone merged spans that have no individual counterparts.
+        """
+        individual_rows: List[int] = []
+        covered_source_rows: Set[int] = set()
+        for row, item in enumerate(self.results):
+            if row >= self.table.rowCount() or item.is_merged:
+                continue
+            text_item = self.table.item(row, 5)
+            if text_item is not None and text_item.text().strip():
+                individual_rows.append(row)
+                covered_source_rows.add(item.row_index)
+                covered_source_rows.update(item.source_rows or ())
+
+        selected: List[int] = list(individual_rows)
+        for row, item in enumerate(self.results):
+            if row >= self.table.rowCount() or not item.is_merged:
+                continue
+            text_item = self.table.item(row, 5)
+            if text_item is None or not text_item.text().strip():
+                continue
+            src_set = set(item.source_rows or ())
+            if not src_set.intersection(covered_source_rows):
+                selected.append(row)
+                covered_source_rows.update(src_set)
+        return sorted(selected)
+
+    def _select_all_rows(self) -> None:
+        selectable = set(self._selectable_rows_for_select_all())
+        if not selectable:
+            return
+        self._populating = True
+        try:
+            for row in range(self.table.rowCount()):
+                chk = self.table.item(row, 0)
+                if chk is None:
+                    continue
+                if row in selectable:
+                    chk.setCheckState(Qt.Checked)
+                    self._explicit_choices.add(row)
+                else:
+                    chk.setCheckState(Qt.Unchecked)
+        finally:
+            self._populating = False
+        self._sync_apply_enabled()
+
+    def _clear_all_rows(self) -> None:
+        self._populating = True
+        try:
+            for row in range(self.table.rowCount()):
+                chk = self.table.item(row, 0)
+                if chk is not None:
+                    chk.setCheckState(Qt.Unchecked)
+        finally:
+            self._populating = False
+        self._sync_apply_enabled()
+
     def _sync_apply_enabled(self):
-        has_checked = any(
-            self.table.item(r, 0) is not None and self.table.item(r, 0).checkState() == Qt.Checked
+        checked_rows = {
+            r
             for r in range(self.table.rowCount())
-        )
+            if self.table.item(r, 0) is not None and self.table.item(r, 0).checkState() == Qt.Checked
+        }
+        has_checked = bool(checked_rows)
+        selectable = set(self._selectable_rows_for_select_all())
+        can_select_all = self.worker is None and bool(selectable) and not selectable.issubset(checked_rows)
+        self.select_all_btn.setEnabled(can_select_all)
+        self.clear_all_btn.setEnabled(self.worker is None and has_checked)
+        if self.results and self.worker is None:
+            self.selection_count_label.setText(self.tr(f"已选 {len(checked_rows)} / {len(selectable)} 项"))
+        else:
+            self.selection_count_label.setText("")
         self.apply_only_btn.setEnabled(has_checked)
         self.apply_and_translate_btn.setEnabled(has_checked)
 
@@ -1340,17 +1446,21 @@ class BatchRelistenScopeDialog(QDialog):
         )
         self.skip_cached_cb.stateChanged.connect(self._on_skip_cached_changed)
 
+        self.select_all_scope_btn = TransparentPushButton(FIF.CHECKBOX, self.tr("选择全部"), self.filter_card)
+        self.select_all_scope_btn.setToolTip(self.tr("勾选全部分类与全部优先级，一键选中所有候选行"))
         self.select_all_btn = TransparentPushButton(self.tr("全选当前列表"), self.filter_card)
         self.clear_all_btn = TransparentPushButton(self.tr("取消全选"), self.filter_card)
-        for btn in (self.select_all_btn, self.clear_all_btn):
+        for btn in (self.select_all_scope_btn, self.select_all_btn, self.clear_all_btn):
             btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
             setFont(btn, 12)
+        self.select_all_scope_btn.clicked.connect(self._select_all_scope)
         self.select_all_btn.clicked.connect(self._select_all_visible)
         self.clear_all_btn.clicked.connect(self._clear_all_visible)
 
         opt_row.addWidget(self.exclude_ignored_cb)
         opt_row.addWidget(self.skip_cached_cb)
         opt_row.addStretch(1)
+        opt_row.addWidget(self.select_all_scope_btn)
         opt_row.addWidget(self.select_all_btn)
         opt_row.addWidget(self.clear_all_btn)
         fc_layout.addLayout(opt_row)
@@ -1648,6 +1758,33 @@ class BatchRelistenScopeDialog(QDialog):
             if chk is not None:
                 chk.setCheckState(Qt.Unchecked if chk.checkState() == Qt.Checked else Qt.Checked)
 
+    def _select_all_scope(self) -> None:
+        """Enable all categories & priorities and check every candidate row in scope."""
+        pool = self._base_pool()
+        has_categorized = any(c.category_priorities for c in pool)
+        if has_categorized and self.preselected_only_cb is not None and self.preselected_only_cb.isChecked():
+            self.preselected_only_cb.blockSignals(True)
+            self.preselected_only_cb.setChecked(False)
+            self.preselected_only_cb.blockSignals(False)
+        for bucket, cb in self._category_checkboxes.items():
+            if bucket == RELISTEN_BUCKET_OTHER and not self._has_other_bucket:
+                continue
+            cb.blockSignals(True)
+            cb.setChecked(True)
+            cb.blockSignals(False)
+        for cb in self._priority_checkboxes.values():
+            cb.blockSignals(True)
+            cb.setChecked(True)
+            cb.blockSignals(False)
+        if self.skip_cached_cb.isChecked():
+            self.skip_cached_cb.blockSignals(True)
+            self.skip_cached_cb.setChecked(False)
+            self.skip_cached_cb.blockSignals(False)
+        self._manually_unchecked.clear()
+        for cand in pool:
+            self._manually_checked.add(cand.row_index)
+        self._refresh_table()
+
     def _select_all_visible(self) -> None:
         for cand in self._visible_rows:
             self._manually_unchecked.discard(cand.row_index)
@@ -1678,6 +1815,15 @@ class BatchRelistenScopeDialog(QDialog):
         n_cached = sum(1 for c in chosen if c.is_cached)
         n_fresh = n_chosen - n_cached
 
+        pool = self._base_pool()
+        has_categorized = any(c.category_priorities for c in pool)
+        all_scope_total = (
+            sum(1 for c in pool if c.category_priorities) if has_categorized else total_vis
+        )
+
+        self.select_all_scope_btn.setEnabled(
+            all_scope_total > 0 and ((has_categorized and self._is_preselected_only()) or n_chosen < all_scope_total)
+        )
         self.select_all_btn.setEnabled(total_vis > 0 and n_chosen < total_vis)
         self.clear_all_btn.setEnabled(n_chosen > 0)
         self.start_btn.setEnabled(n_chosen > 0)

@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from app.core.entities import SubtitleConfig
 from app.core.subtitle_processor import agent_reviewer, review_assistant
@@ -235,9 +235,14 @@ class MultiPassRetranscribeThread(CancellableThread):
 
     @cancellable_run
     def run(self):
-        from app.core.bk_asr.row_retranscriber import apply_multipass_context_ranking, multipass_retranscribe_rows
+        from app.core.bk_asr.row_retranscriber import (
+            apply_multipass_context_ranking,
+            extract_glossary_source_terms,
+            multipass_retranscribe_rows,
+        )
 
         try:
+            protected_terms = extract_glossary_source_terms(self.custom_prompt)
             mp_results = multipass_retranscribe_rows(
                 self.media_path,
                 self.rows_payload,
@@ -297,7 +302,10 @@ class MultiPassRetranscribeThread(CancellableThread):
                                 cand.fit_note = " · ".join(p for p in (fit_zh, note) if p)
             check_cancelled()
             self.progress.emit(100, f"多路重听完成（共 {len(mp_results)} 项）")
-            self.finished.emit([apply_multipass_context_ranking(item) for item in mp_results])
+            self.finished.emit([
+                apply_multipass_context_ranking(item, protected_terms=protected_terms)
+                for item in mp_results
+            ])
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))
@@ -318,7 +326,7 @@ class ShadowVerifierThread(CancellableThread):
         super().__init__()
         self.subtitle_path = str(subtitle_path or "")
         self.media_path = media_path
-        self.gap_records = list(gap_records or ())
+        self.gap_records = [dict(record) for record in gap_records or ()]
 
     @cancellable_run
     def run(self):
@@ -336,3 +344,82 @@ class ShadowVerifierThread(CancellableThread):
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))
+
+
+class ShadowVerifierJobs(QObject):
+    """One cancellable diagnostic request shared by both review pages."""
+
+    completed = pyqtSignal(object, str)
+
+    @classmethod
+    def for_workspace(cls, workspace):
+        return workspace.findChild(cls) or cls(workspace)
+
+    def __init__(self, workspace):
+        super().__init__(workspace)
+        self.workspace = workspace
+        self.worker = None
+        self._requested = self._loaded = None
+        workspace.project_loaded.connect(self.stop)
+        workspace.media_link_changed.connect(self.request)
+
+    @pyqtSlot()
+    def stop(self):
+        worker, self.worker = self.worker, None
+        self._requested = self._loaded = None
+        if worker is not None:
+            worker.stop()
+
+    def request(self, *, force=False):
+        ws = self.workspace
+        if not ws.subtitle_path:
+            return
+        try:
+            key = ws.project_service.shadow_input_key()
+            if self.worker is not None and self._requested == key:
+                return
+            if not force and key == self._loaded:
+                return
+            if self._loaded and self._loaded != key and ws.shadow_report is not None:
+                ws.set_shadow_report(None)
+            self.stop()
+            self._requested = key
+            self.worker = ShadowVerifierThread(key[1], key[2], ws.gap_records)
+            self.worker.ready.connect(self._ready)
+            self.worker.error.connect(self._error)
+            self.worker.start()
+        except Exception as exc:
+            self._failed(str(exc))
+
+    @pyqtSlot(object)
+    def _ready(self, result):
+        if self.worker is None or self.sender() is not self.worker:
+            return
+        ws = self.workspace
+        worker, self.worker = self.worker, None
+        if (ws.project_generation, ws.subtitle_path) != self._requested[:2]:
+            return
+        try:
+            # Translation can bind segment IDs while a cold acoustic scan runs.
+            # Refresh against the new projection before publishing any row actions.
+            if self._requested != ws.project_service.shadow_input_key() or worker.gap_records != ws.gap_records:
+                self.request(force=True)
+                return
+            self._loaded = self._requested
+            if result.has_reliable_evidence and result.report is not None:
+                ws.set_shadow_report(result.report)
+            elif ws.shadow_report is not None:
+                ws.set_shadow_report(None)
+            self.completed.emit(result, "")
+        except Exception as exc:
+            self._failed(str(exc))
+
+    @pyqtSlot(str)
+    def _error(self, message):
+        if self.worker is not None and self.sender() is self.worker:
+            self._failed(message)
+
+    def _failed(self, message):
+        self.stop()
+        logger.warning("后台异常诊断未完成：%s", message)
+        self.completed.emit(None, message)

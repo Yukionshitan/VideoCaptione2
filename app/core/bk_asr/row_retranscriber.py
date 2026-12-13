@@ -27,7 +27,7 @@ from app.core.bk_asr.gap_verifier import (
 )
 from app.core.bk_asr.qwen_runner import preferred_qwen_dir as resolve_qwen_model_dir
 from app.core.bk_asr.hallucination_audit import shares_verification_span
-from app.core.bk_asr.hallucination_phrases import looks_looping, normalize
+from app.core.bk_asr.hallucination_phrases import has_garbled_unicode, looks_looping, normalize
 from app.core.bk_asr.relisten_groups import relisten_targets
 from app.core.entities import TranscribeConfig
 from app.core.utils.cancellation import check_cancelled, run_process
@@ -39,6 +39,49 @@ _JAPANESE_CHAR_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龥]")
 _KANJI_CHAR_RE = re.compile(r"[一-龥]")
 _NEAR_SILENT_RMS_DB = -48.0
 _NEAR_SILENT_VOICED_RATIO = 0.15
+_KATA_TO_HIRA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
+_GLOSSARY_MAPPING_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)\s*(?:->|→)\s*\S+")
+
+
+def extract_glossary_source_terms(custom_prompt: str) -> Tuple[str, ...]:
+    """Extract source-language glossary/proper-noun terms from `src -> tgt` prompt lines."""
+    if not custom_prompt or not isinstance(custom_prompt, str):
+        return ()
+    seen: set[str] = set()
+    terms: List[str] = []
+    for raw_line in custom_prompt.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("【", "#")):
+            continue
+        match = _GLOSSARY_MAPPING_LINE_RE.match(line)
+        if not match:
+            continue
+        left = match.group(1).strip()
+        for part in re.split(r"[/／、,，|]+", left):
+            token = part.strip(" 「」『』()（）\"'")
+            norm = normalize(token)
+            if len(norm) < 2 or len(norm) > 24:
+                continue
+            key = norm.translate(_KATA_TO_HIRA)
+            if key not in seen:
+                seen.add(key)
+                terms.append(token)
+    return tuple(terms)
+
+
+def _dropped_protected_term(current_text: str, candidate_text: str, protected_terms: Sequence[str]) -> str:
+    """Return the first project glossary term present in `current_text` but missing from `candidate_text`."""
+    if not protected_terms:
+        return ""
+    cur_norm = normalize(current_text).translate(_KATA_TO_HIRA)
+    cand_norm = normalize(candidate_text).translate(_KATA_TO_HIRA)
+    if not cur_norm:
+        return ""
+    for term in protected_terms:
+        term_norm = normalize(term).translate(_KATA_TO_HIRA)
+        if len(term_norm) >= 2 and term_norm in cur_norm and term_norm not in cand_norm:
+            return str(term).strip()
+    return ""
 
 
 def _is_near_silent_metrics(metrics: Optional[dict]) -> bool:
@@ -768,7 +811,7 @@ def _is_corrupted_or_non_dialogue_original(text: str) -> bool:
     cleaned = (text or "").strip()
     if not cleaned:
         return True
-    if _is_hallucination_phrase(cleaned) or looks_looping(cleaned):
+    if _is_hallucination_phrase(cleaned) or looks_looping(cleaned) or has_garbled_unicode(cleaned):
         return True
     norm = normalize(cleaned)
     if not norm:
@@ -788,12 +831,25 @@ def _is_corrupted_or_non_dialogue_original(text: str) -> bool:
     return False
 
 
-def _general_audition_reason(result, best, ranked, *, dual_support: bool):
+def _general_audition_reason(
+    result,
+    best,
+    ranked,
+    *,
+    dual_support: bool,
+    protected_terms: Sequence[str] = (),
+):
     """Safety guardrails preventing risky auto-checked replacements on ANY row."""
     from app.core.subtitle_processor.subtitle_cleaner import is_nonverbal
 
     cur_norm = normalize(result.current_text)
     best_norm = normalize(best.text)
+    # Never auto-overwrite a row containing a project glossary proper noun/term with a candidate that drops it
+    # (e.g. `おとは様こんにちは` -> `お父様、こんにちは。`).
+    dropped_term = _dropped_protected_term(result.current_text, best.text, protected_terms)
+    if dropped_term and not _is_corrupted_or_non_dialogue_original(result.current_text):
+        return f"旧原文命中项目专名「{dropped_term}」，替换可能误伤专名"
+
     # Never auto-collapse substantive dialogue into a short nonverbal grunt/single char
     # (unless the original itself was already a hallucination/loop/digit/Latin/panting artifact).
     if (
@@ -880,7 +936,7 @@ def _unresolved_audition_reason(result, best, ranked):
     return ""
 
 
-def apply_multipass_context_ranking(result):
+def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = ()):
     """Apply the same recommendation policy to live results and restored evidence."""
     normalized_cands = []
     for c in result.candidates:
@@ -910,7 +966,9 @@ def apply_multipass_context_ranking(result):
           and (reason := _unresolved_audition_reason(result, best, ranked))):
         audition = True
         note = f"需试听：原始识别核验未决，{reason}"
-    elif best and (reason := _general_audition_reason(result, best, ranked, dual_support=dual_support)):
+    elif best and (reason := _general_audition_reason(
+        result, best, ranked, dual_support=dual_support, protected_terms=protected_terms
+    )):
         audition = True
         note = f"需试听：{reason}"
     elif best and audition:

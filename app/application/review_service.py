@@ -25,14 +25,14 @@ from app.core.subtitle_processor.agent_reviewer import (
     AgentDecisionBundle,
     apply_agent_decisions_to_model_data,
 )
-from app.core.subtitle_processor.review_assistant import (
+from app.core.subtitle_processor.review_policy import (
     CATEGORY_ALIGNMENT,
     CATEGORY_MISSING,
     CATEGORY_RECOGNITION,
     CATEGORY_TRANSLATION,
     ReviewQueueItem,
-    build_review_queue,
 )
+from app.core.subtitle_processor.review_queue import build_review_queue
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_workspace import SubtitleWorkspace
 

@@ -193,6 +193,10 @@ class RateLimitBucket:
         with self._cond:
             return self._circuit_state
 
+    def recovery_deadline(self) -> float:
+        with self._cond:
+            return max(self.cooldown_until, self.blocked_until)
+
     def blocked_remaining(self) -> tuple[float, Optional[int]]:
         with self._cond:
             remaining = self.blocked_until - time.monotonic()
@@ -408,11 +412,11 @@ class RateLimitBucket:
             delay = max(0.0, float(delay_seconds))
             self.consecutive_503 += 1
             self.consecutive_overloads += 1
-            self.consecutive_successes = 0
 
             if self._is_matching_probe_locked(permit) or (
                 self._circuit_state == "closed" and self.consecutive_overloads >= self.circuit_breaker_threshold
             ):
+                self.consecutive_successes = 0
                 self._open_circuit_locked(now, delay, status_code=503)
                 self._cond.notify_all()
                 return True, self.effective_limit
@@ -423,6 +427,7 @@ class RateLimitBucket:
 
             if self.consecutive_503 == 1:
                 if has_retry_after:
+                    self.consecutive_successes = 0
                     target = now + delay
                     if target > self.cooldown_until:
                         self.cooldown_until = target
@@ -433,6 +438,7 @@ class RateLimitBucket:
                     return True, self.effective_limit
                 return False, self.effective_limit
 
+            self.consecutive_successes = 0
             self._apply_windowed_halve_locked(now, delay)
             self.request_interval = max(self.request_interval, 1.5)
             self._next_request_at = max(self._next_request_at, now + self.request_interval)
@@ -571,6 +577,27 @@ class LLMRequestRunner:
         self._overload_status = None
         self._overload_retryable = True
         self._replay = replay
+        self._resume_at = 0.0
+
+    @property
+    def overload_status(self):
+        return self._overload_status
+
+    def wait_for_replay(self, remaining: float):
+        """Wait for a single recovery probe. Never shorten another caller's shared cooldown."""
+        self.check_running()
+        if not self._overload_retryable:
+            return None
+        started = time.monotonic()
+        while True:
+            now = time.monotonic()
+            ready = max(self._resume_at, self.bucket.recovery_deadline())
+            if ready <= now:
+                return max(0.0, remaining - (now - started))
+            if ready - started > remaining:
+                return None
+            if self.stop_event.wait(ready - now):
+                self.check_running()
 
     def check_running(self) -> None:
         if self.fatal_error is not None:
@@ -679,6 +706,7 @@ class LLMRequestRunner:
                         if attempts >= budget or (is_overload and self._replay):
                             if is_overload:
                                 self._overload_status = status
+                                self._resume_at = max(self._resume_at, time.monotonic() + delay)
                                 self.logger.warning(
                                     "LLM 暂停待发请求 stage=%s kind=%s status=%d cooldown=%.2fs replay=%s circuit=%s",
                                     self.stage, metric_field, status, delay, self._replay, self.bucket.circuit_state,
@@ -757,6 +785,7 @@ class TranslationMetrics:
     transient_retries: int = 0
     format_downgrades: int = 0
     replayed_batches: int = 0
+    recovery_probes: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
     frozen_skips: int = 0

@@ -11,13 +11,13 @@ Strict invariants:
 
 from __future__ import annotations
 
-from array import array
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import uuid
 import wave
 
@@ -28,8 +28,12 @@ from app.core.bk_asr.asr_evidence import (
     RawWordEvidence,
     SubtitleCueProjection,
     UnreliableWordTimingError,
+    cue_for_words,
+    unique_word_owners,
 )
+from app.core.bk_asr.audio_clips import pcm16_metrics, read_pcm16
 from app.core.bk_asr.hallucination_phrases import normalize as normalize_asr_text
+from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("asr_diagnostics")
@@ -62,6 +66,9 @@ class DiagnosticsConfig:
     low_conf_word_prob_threshold: float = 0.35
     low_conf_cluster_min_words: int = 3
     projection_drift_min_ms: int = 500
+    intra_cue_word_gap_min_ms: int = 3000
+    optimize_timing_end_slack_ms: int = 750
+    optimize_timing_start_slack_ms: int = 250
 
 
 def _ensure_webrtcvad():
@@ -79,40 +86,9 @@ def _ensure_webrtcvad():
 
 
 def _measure_wav_span_metrics(audio: wave.Wave_read, start_ms: int, end_ms: int) -> Dict[str, float]:
-    if end_ms <= start_ms:
-        return {"rms_db": -99.0, "peak_db": -99.0, "voiced_frame_ratio": 0.0}
-    total_frames = audio.getnframes()
-    start_frame = max(0, min(total_frames, start_ms * 16))
-    end_frame = max(start_frame, min(total_frames, end_ms * 16))
-    if end_frame <= start_frame:
-        return {"rms_db": -99.0, "peak_db": -99.0, "voiced_frame_ratio": 0.0}
-    audio.setpos(start_frame)
-    pcm = array("h")
-    pcm.frombytes(audio.readframes(end_frame - start_frame))
-    if sys.byteorder != "little":
-        pcm.byteswap()
-    if not pcm:
-        return {"rms_db": -99.0, "peak_db": -99.0, "voiced_frame_ratio": 0.0}
-
-    peak = max((abs(x) for x in pcm), default=0)
-    mean_sq = sum(x * x for x in pcm) / len(pcm)
-    rms = math.sqrt(mean_sq) if mean_sq > 0 else 0.0
-    rms_db = round(20.0 * math.log10(rms / 32768.0), 1) if rms > 0 else -99.0
-    peak_db = round(20.0 * math.log10(peak / 32768.0), 1) if peak > 0 else -99.0
-
-    frame_samples = 480  # 30ms @ 16kHz
-    n_frames = len(pcm) // frame_samples
-    if n_frames > 0:
-        threshold_sq = 33956.0  # -45 dBFS
-        voiced = 0
-        for off in range(0, n_frames * frame_samples, frame_samples):
-            chunk = pcm[off : off + frame_samples]
-            if (sum(x * x for x in chunk) / frame_samples) >= threshold_sq:
-                voiced += 1
-        voiced_ratio = round(voiced / n_frames, 3)
-    else:
-        voiced_ratio = 0.0
-    return {"rms_db": rms_db, "peak_db": peak_db, "voiced_frame_ratio": voiced_ratio}
+    """Both callers validate 16 kHz mono PCM16 before reading any spans."""
+    metrics = pcm16_metrics(read_pcm16(audio, start_ms, end_ms))
+    return {key: metrics[key] for key in ("rms_db", "peak_db", "voiced_frame_ratio")}
 
 
 def extract_vad_speech_spans(
@@ -221,6 +197,7 @@ def compute_word_coverage_gaps(
     *,
     wav_path: Optional[str | Path] = None,
     config: DiagnosticsConfig = DiagnosticsConfig(),
+    measure_span: Callable[[wave.Wave_read, int, int], Dict[str, float]] = _measure_wav_span_metrics,
 ) -> Dict[str, Any]:
     """Compute word-level VAD coverage and set-difference G_suspect = V_speech \\ U W_i.
 
@@ -248,7 +225,17 @@ def compute_word_coverage_gaps(
 
     # Merge tiny adjacent uncovered slivers and filter below minimum duration / acoustic floor
     merged_candidates = _merge_intervals(raw_uncovered, merge_gap_ms=config.merge_uncovered_gap_ms)
-    cues = track.subtitle_projection.cues
+    # Candidate windows are disjoint and sorted. Visit each actual overlap
+    # once, retaining projection order even if the cues themselves overlap.
+    gap_ends = [end for _, end in merged_candidates]
+    overlaps = [[] for _ in merged_candidates]
+    for cue in track.subtitle_projection.cues:
+        if cue.end_ms <= cue.start_ms:
+            continue
+        pos = bisect_right(gap_ends, cue.start_ms)
+        while pos < len(merged_candidates) and merged_candidates[pos][0] < cue.end_ms:
+            overlaps[pos].append(cue.cue_index)
+            pos += 1
 
     wav_handle: Optional[wave.Wave_read] = None
     try:
@@ -261,19 +248,15 @@ def compute_word_coverage_gaps(
         suspect_gaps: List[Dict[str, Any]] = []
         inter_cue_count = 0
         intra_cue_count = 0
-        for a, b in merged_candidates:
+        for (a, b), overlapping_cues in zip(merged_candidates, overlaps):
+            check_cancelled()
             dur_ms = b - a
             if dur_ms < config.min_uncovered_gap_ms:
                 continue
-            metrics = _measure_wav_span_metrics(wav_handle, a, b) if wav_handle is not None else {}
+            metrics = measure_span(wav_handle, a, b) if wav_handle is not None else {}
             if metrics and metrics.get("rms_db", -99.0) < config.min_gap_rms_db:
                 continue
 
-            overlapping_cues = [
-                cue.cue_index
-                for cue in cues
-                if min(cue.end_ms, b) > max(cue.start_ms, a)
-            ]
             if overlapping_cues:
                 kind = "gap_intra_cue"
                 intra_cue_count += 1
@@ -322,10 +305,7 @@ def detect_alignment_anomalies(
     active_words = track.effective_words()
     word_by_id = {w.word_id: w for w in active_words}
 
-    word_to_cue: Dict[str, SubtitleCueProjection] = {}
-    for cue in track.subtitle_projection.cues:
-        for wid in cue.source_word_ids:
-            word_to_cue[wid] = cue
+    word_to_cue = unique_word_owners(track.subtitle_projection.cues)
 
     evidence_list: List[ASRVerificationEvidence] = []
     reason_counts: Counter[str] = Counter()
@@ -341,7 +321,7 @@ def detect_alignment_anomalies(
         cue: Optional[SubtitleCueProjection] = None,
     ) -> None:
         if cue is None and words:
-            cue = word_to_cue.get(words[0].word_id)
+            cue = cue_for_words(word_to_cue, [word.word_id for word in words])
         if cue is not None:
             affected_cues.add(cue.cue_index)
         reason_counts[reason_code] += 1
@@ -444,14 +424,71 @@ def detect_alignment_anomalies(
     # 4. Projection boundary drift vs Layer 1 raw source_word_ids span
     # IMPORTANT: This measures display boundary drift RELATIVE TO LAYER 1 RAW ASR WORD TIMESTAMPS,
     # NOT true acoustic alignment error against human-annotated audio onset/offset.
+    adjusted_by = str(track.subtitle_projection.timing_adjusted_by or "")
+    reanchored_cues: set[Tuple[int, int, str]] = set()
+    for ev in track.derived_verification.refinement_events or ():
+        if not isinstance(ev, dict):
+            continue
+        action = str(ev.get("action") or "")
+        reasons = ev.get("reasons") or ()
+        if action == "reanchor_overlong" or any(
+            isinstance(r, str) and r.startswith("reanchor_") for r in reasons
+        ):
+            for after in ev.get("after") or ():
+                if isinstance(after, dict):
+                    reanchored_cues.add(
+                        (
+                            int(after.get("start_ms", -1)),
+                            int(after.get("end_ms", -1)),
+                            normalize_asr_text(str(after.get("text") or "")),
+                        )
+                    )
+
     for cue in track.subtitle_projection.cues:
         mapped = [word_by_id[wid] for wid in cue.source_word_ids if wid in word_by_id]
         if not mapped:
             continue
+        mapped_sorted = sorted(mapped, key=lambda w: (w.start_ms, w.end_ms))
+
+        # 4a. Intra-cue inter-word silence gap (Whisper DTW pinning tokens across dead silence)
+        if len(mapped_sorted) >= 2:
+            max_internal_gap = 0
+            for idx_w in range(1, len(mapped_sorted)):
+                prev_w = mapped_sorted[idx_w - 1]
+                cur_w = mapped_sorted[idx_w]
+                gap_ms = cur_w.start_ms - prev_w.end_ms
+                if (
+                    gap_ms >= config.intra_cue_word_gap_min_ms
+                    and cue.start_ms <= prev_w.end_ms + 500
+                    and cue.end_ms >= cur_w.start_ms - 500
+                ):
+                    max_internal_gap = max(max_internal_gap, gap_ms)
+            if max_internal_gap >= config.intra_cue_word_gap_min_ms:
+                _emit(
+                    start_ms=cue.start_ms,
+                    end_ms=cue.end_ms,
+                    text=cue.text,
+                    reason_code="intra_cue_word_gap",
+                    words=mapped_sorted,
+                    cue=cue,
+                )
+
+        # 4b. Projection boundary drift (exempting legitimate optimize_timing & intentional reanchor_overlong)
+        if (cue.start_ms, cue.end_ms, normalize_asr_text(cue.text)) in reanchored_cues:
+            continue
         raw_start = min(w.start_ms for w in mapped)
         raw_end = max(w.end_ms for w in mapped)
-        start_drift = abs(cue.start_ms - raw_start)
-        end_drift = abs(cue.end_ms - raw_end)
+        start_delta = cue.start_ms - raw_start
+        end_delta = cue.end_ms - raw_end
+        start_drift = abs(start_delta)
+        end_drift = abs(end_delta)
+        if adjusted_by == "optimize_timing":
+            # optimize_timing(threshold_ms=1000) legitimately extends end forward by <=750ms
+            # and pulls start backward by <=250ms (3/4 and 1/4 of a <1000ms inter-cue gap).
+            if start_delta <= 0 and start_drift <= config.optimize_timing_start_slack_ms:
+                start_drift = 0
+            if end_delta >= 0 and end_drift <= config.optimize_timing_end_slack_ms:
+                end_drift = 0
         if max(start_drift, end_drift) >= config.projection_drift_min_ms:
             _emit(
                 start_ms=min(cue.start_ms, raw_start),

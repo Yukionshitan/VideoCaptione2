@@ -19,6 +19,7 @@ from app.core.subtitle_processor.translation_state import (
 )
 from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
+from app.core.utils.performance import measure_stage
 from .gpu_runtime import app_temp_dir, gpu_worker_slot, resolve_cuda_python, worker_env
 from .vocal_separator_worker import MODEL_CONFIG, MODEL_FILENAME
 
@@ -76,6 +77,7 @@ def prepare_dialogue_track(subtitle_path, media_path, progress=None) -> Path | N
     check_cancelled()
     folder, fingerprint = _project_audio(subtitle_path, media_path)
     if cached := _cached_track(folder, fingerprint):
+        logger.info("复用已验证的 BS-RoFormer 人声轨")
         return cached
     model_dir = Path(MODEL_PATH) / "vocal-separator"
     if not fingerprint or not all((model_dir / name).is_file() for name in (MODEL_FILENAME, MODEL_CONFIG)):
@@ -97,16 +99,19 @@ def prepare_dialogue_track(subtitle_path, media_path, progress=None) -> Path | N
             with tempfile.TemporaryDirectory(prefix="caption-separation-", dir=app_temp_dir()) as directory:
                 stereo = Path(directory) / "source.wav"
                 vocals = Path(directory) / "vocals.wav"
-                _convert_audio(source, stereo, "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", "44100")
-                run_process(
-                    [str(python), "-s", str(Path(__file__).with_name("vocal_separator_worker.py")),
-                     str(model_dir), str(stereo), str(vocals)],
-                    env=worker_env(cpu_threads=2), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    timeout=4 * 60 * 60, creationflags=_HIDDEN,
-                    heartbeat=(lambda seconds: progress(f"BS-RoFormer 人声分离中（已耗时 {int(seconds)} 秒）"))
-                    if progress is not None else None,
-                )
-                return _publish_track(folder, source, source_stamp, fingerprint, stereo, vocals)
+                with measure_stage(logger, "dialogue_convert_stereo"):
+                    _convert_audio(source, stereo, "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", "44100")
+                with measure_stage(logger, "dialogue_separation_worker"):
+                    run_process(
+                        [str(python), "-s", str(Path(__file__).with_name("vocal_separator_worker.py")),
+                         str(model_dir), str(stereo), str(vocals)],
+                        env=worker_env(cpu_threads=2), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        timeout=4 * 60 * 60, creationflags=_HIDDEN,
+                        heartbeat=(lambda seconds: progress(f"BS-RoFormer 人声分离中（已耗时 {int(seconds)} 秒）"))
+                        if progress is not None else None,
+                    )
+                with measure_stage(logger, "dialogue_convert_validate_publish"):
+                    return _publish_track(folder, source, source_stamp, fingerprint, stereo, vocals)
     except (OSError, ValueError, wave.Error, EOFError, subprocess.SubprocessError, StateConflictError) as exc:
         stderr = getattr(exc, "stderr", b"") or b""
         detail = stderr[-1000:].decode("utf-8", "replace") if isinstance(stderr, bytes) else str(stderr)[-1000:]

@@ -20,7 +20,7 @@ from typing import Any
 from .asr_data import ASRDataSeg
 from .hallucination_phrases import normalize
 
-REFINER_VERSION = "ja-refiner-v4"
+REFINER_VERSION = "ja-refiner-v5"
 
 _TERMINAL_PUNCT = re.compile(r"(?:[。！？?!…]|\.{2,})$")
 _COMMA_PUNCT = re.compile(r"[、，,]$")
@@ -33,17 +33,26 @@ _SHORT_TAIL_FRAGMENT = re.compile(
     r"^(?:ね|よ|よね|か|な|さ|わ|ぞ|ぜ|の|だ|です|ます|った|て|で|から|けど|けれど|じゃん)[。！？?!…]?$"
 )
 
-# Bound grammatical starts that should never open a new cue immediately (<=150ms)
-# after a non-terminal cue without a pause.
+# Unconditional bound grammatical starts (cannot open a new cue immediately after a non-terminal cue).
 _BOUND_FRAGMENT_START = re.compile(
     r"^(?:"
-    r"(?:を|が|に|へ)(?=\s|[ぁ-ゖァ-ヺ一-龥A-Za-z0-9]|$)"
-    r"|は(?!い(?:[、。！？?!\s]|$)|は|あ)(?=\s|[ぁ-ゖァ-ヺ一-龥A-Za-z0-9])"
-    r"|し\s*(?:よう|て|た|ない|ます|ま|てる)"
-    r"|て(?:\s|る|い|く|し|み|お|あ|も)"
+    r"を(?=\s|[ぁ-ゖァ-ヺ一-龥A-Za-z0-9]|$)"
     r"|(?:ます|ません|ました|でした|です|だろ|だろう|じゃない|でしょう|って|けど|けれど|のに|ので|ながら|たり)"
     r"|[っーゃゅょァィゥェォッャュョ]"
     r")"
+)
+# Case particles that only indicate an orphaned fragment when followed by whitespace/punctuation/end
+# or directly by kanji/katakana (never hiragana content words like はいはい / はじめ / はぁ / はい行く).
+_PARTICLE_FRAGMENT_START = re.compile(
+    r"^(?:が|に|へ|は)(?=\s|[、。！？?!…]|$|[一-龥ァ-ヺ])"
+)
+# Chopped te-form auxiliaries (gated on non-complete previous clause).
+_TE_FRAGMENT_START = re.compile(
+    r"^て(?:\s|る(?:[、。！？?!\s]|$)|いる|いく|しまう|みる|みて|みた|おく|ある)"
+)
+# Chopped suru-verb continuations (only after non-complete clause stems like `テスト | しよう`).
+_SURU_FRAGMENT_START = re.compile(
+    r"^し\s*(?:よう|て|た|ない|ます|ま|てる)"
 )
 
 # Tokens that must NOT become the first word of the right half when splitting.
@@ -55,8 +64,16 @@ _FORBIDDEN_RIGHT_START = re.compile(
     r"|で(?!も|は)(?=$|[ぁ-ゖァ-ヺ一-龥\s、。])"
     r"|と(?!にかく|りあえず)(?=$|思|[ぁ-ゖ\s、。])"
     r"|も(?!っと|う)(?=$|\s|[、。])"
+    r"|(?:さま|様|さん|ちゃん|くん|君|たち|達|ども)(?:[、。！？?!\s]|で|だ|に|を|が|は|も|と|の|$)"
+    r"|(?:ございま|なさい|まし(?:た|て|ょう))"
     r"|(?:ね|よ|よね|か|さ|わ|ぞ|ぜ|ます|ません|ました|です|でした|だ|だろ|だろう|ない|った|って|て|し|けど|けれど|から|のに|ので|ながら|たり)(?:[。！？?!…]?$)"
     r")"
+)
+_FORBIDDEN_LEFT_END = re.compile(
+    r"(?:この|その|あの|どの|こんな|そんな|あんな|どんな)$"
+)
+_BARE_DEGREE_ADVERB_END = re.compile(
+    r"(?:めっちゃ|めちゃくちゃ|すごく|とても|非常に|本当に|ほんとに|ちょっと|もっと|ずっと|かなり|結構|けっこう|ちゃんと)$"
 )
 
 # Clause-ending verb/predicate or particle endings that make good split points
@@ -67,13 +84,15 @@ _KATAKANA_ONLY = re.compile(r"^[ァ-ヺー]+$")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9]+$")
 _FOREIGN_SCRIPT_RE = re.compile(r"[\uac00-\ud7af\u0590-\u05ff\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f]")
 _STANDALONE_UTTERANCE = re.compile(
-    r"^(?:あ+|ああ|あっ|い+|う+|うーん|うん|ううん|え+|えっ|お+|おい|おっ|ん+|んっ|"
-    r"は+|はい|はーい|はっ|ふ+|ふーん|へえ|ほら|まあ|いや|そう|ねえ|ちょっと|待って|"
+    r"^(?:あ[あぁーっ]*|い[いぃーっ]*|う[うぅーんーっ]*|え[えぇーっ]*|えいっ?|お[おぉーっ]*|おい|ん[んーっ]*|"
+    r"は[はぁあーっ]*|はい(?:はい)*|はーい|ふ[ふぅうーんーっ]*|へ[へぇえーっ]*|ほら|まあ|いや|そう|"
+    r"ね[えぇー]+|なぁ|なー|ちょっと|待って|もう|うわ[ぁあーっ]*|わ[ぁあーっ]+|きゃ[ぁあーっ]*|"
     r"行くな|やめて|だめ|すごい|最高|乾杯|了解|いいよ|いい|違う|本当|マジ|なるほど|"
     r"ありがとう|ごめん|すみません)[。！？?!…]*$"
 )
 _COMPLETE_CLAUSE_END = re.compile(
-    r"(?:です|ます|ません|ました|でした|ください|くださいませ|わ|よ|ね|な|ぞ|ぜ|じゃん|かな|"
+    r"(?:です|ます|ません|ました|でした|ください|くださいませ|わ|よ|ね|な|なぁ|なー|ねぇ|ねー|"
+    r"よな|よね|わよ|わね|ぞ|ぜ|じゃん|かな|かも|でしょ|でしょう|ちゃう|ちゃった|"
     r"から|けど|けれど|のに|ので|だよ|だね|だわ|てる|てた|た|だ|ない|たい|ろう|よう)$"
 )
 
@@ -200,6 +219,18 @@ def _is_orphaned_fragment(prev: ASRDataSeg, cur: ASRDataSeg) -> bool:
         return False
     if _COMMA_PUNCT.search(prev_text) or _COMPLETE_CLAUSE_END.search(prev_norm):
         return False
+    if _STANDALONE_UTTERANCE.match(prev_text):
+        return False
+    if _PARTICLE_FRAGMENT_START.match(cur_text):
+        return True
+    if _TE_FRAGMENT_START.match(cur_text):
+        return True
+    if _SURU_FRAGMENT_START.match(cur_text) and (
+        re.search(r"[一-龥ァ-ヺーA-Za-z0-9]$", prev_text)
+        or re.match(r"^し\s+", cur_text)
+        or len(cur_norm) <= 4
+    ):
+        return True
     cur_dur = cur.end_time - cur.start_time
     if len(cur_norm) <= 3 and cur_dur < 500:
         return True
@@ -279,21 +310,47 @@ def _score_split(words: list[_TimedWord], k: int) -> tuple[float, int, bool] | N
     # Never leave pure punctuation or break inside an atomic katakana/ASCII token without strong pause.
     if _PURE_PUNCT.match(next_w.text) or _FORBIDDEN_RIGHT_START.match(right_text):
         return None
+    if _FORBIDDEN_LEFT_END.search(left_text):
+        return None
 
     # Whisper's "words" can be just part of a Japanese word. A stretched
-    # token is not a clause boundary after an honorific prefix or before okurigana.
+    # token is not a clause boundary after an honorific prefix, geminate sokuon, or before okurigana.
     if (re.search(r"(?:^|[、。，,！？!?])(?:お|ご)$", left_text)
             and re.match(r"[一-龥]", right_text)):
         return None
     if re.search(r"[一-龥]$", left_text) and re.match(r"[ぁ-ゖ]+(?:[、。，,.！？!?]|$)", right_text):
         return None
+    if (
+        (re.search(r"ッ$", left_text) and re.match(r"^[ァ-ヺ]", right_text))
+        or (re.search(r"っ$", left_text) and re.match(r"^[ぁ-ゖ]", right_text))
+    ):
+        return None
 
     pause_ms, absorbed = _effective_pause_ms(prev_w, next_w)
     if (
-        (_KATAKANA_ONLY.match(prev_w.text) and _KATAKANA_ONLY.match(next_w.text))
-        or (_ASCII_WORD.match(prev_w.text) and _ASCII_WORD.match(next_w.text))
-    ) and pause_ms < 1200:
-        return None
+        (re.search(r"[ァ-ヺー]$", left_text) and re.match(r"^[ァ-ヺー]", right_text))
+        or (re.search(r"[A-Za-z0-9]$", left_text) and re.match(r"^[A-Za-z0-9]", right_text))
+    ):
+        left_k = re.search(r"[ァ-ヺー]+$", left_text)
+        right_k = re.match(r"^[ァ-ヺー]+", right_text)
+        short_kata_piece = bool(
+            left_k and right_k and (len(left_k.group(0)) <= 2 or len(right_k.group(0)) <= 2)
+        )
+        if absorbed or pause_ms < 1200 or (short_kata_piece and pause_ms < 2000):
+            return None
+
+    if (
+        _BARE_DEGREE_ADVERB_END.search(left_text)
+        and not _TERMINAL_PUNCT.search(left_text)
+        and not _COMMA_PUNCT.search(left_text)
+    ):
+        if (
+            _BARE_DEGREE_ADVERB_END.fullmatch(left_norm)
+            or absorbed
+            or pause_ms < 2500
+            or prev_w.seg_index == next_w.seg_index
+        ):
+            return None
 
     # Protect minimum side lengths unless left side is already a complete sentence.
     if len(right_norm) < 4:
@@ -414,6 +471,109 @@ class JapaneseSegmentRefiner:
         )
         return left_parts + right_parts, flags + left_flags + right_flags
 
+    def _reanchor_overlong_cue(
+        self,
+        cue: ASRDataSeg,
+        words: list[_TimedWord],
+    ) -> tuple[ASRDataSeg, str] | None:
+        """Tighten an unsplit overlong cue whose Whisper DTW word timestamps span multi-second dead silence.
+
+        Preserves 100% of `cue.text` while re-anchoring `[start_time, end_time]` onto the
+        dominant contiguous word cluster when only minor fragments (<=3 chars, or <=4 chars
+        with dominant cluster >=65% of text) were displaced across >=3s silence, or when a
+        1-2 char edge word absorbed >=3s of silence.
+        """
+        if len(words) < 2:
+            return None
+        orig_start = cue.start_time
+        orig_end = cue.end_time
+        orig_dur = orig_end - orig_start
+        max_gap = max(
+            (max(0, words[i].start_ms - words[i - 1].end_ms) for i in range(1, len(words))),
+            default=0,
+        )
+        has_stretched_internal = any(
+            1 <= len(w.norm) <= 2 and (w.end_ms - w.start_ms) >= 3500
+            for w in words[1:]
+        )
+        if orig_dur < 7000:
+            return None
+        if orig_dur < self.overlong_ms and max_gap < 3000:
+            return None
+
+        # Partition into contiguous clusters separated by >= 3000ms silence or a 1-2 char word
+        # that absorbed >= 3500ms of preceding silence.
+        clusters: list[list[_TimedWord]] = [[words[0]]]
+        for w in words[1:]:
+            inter_gap = w.start_ms - clusters[-1][-1].end_ms
+            absorbed_stretch = 1 <= len(w.norm) <= 2 and (w.end_ms - w.start_ms) >= 3500
+            if inter_gap >= 3000 or absorbed_stretch:
+                clusters.append([w])
+            else:
+                clusters[-1].append(w)
+
+        def _cluster_bounds(cl: list[_TimedWord]) -> tuple[int, int]:
+            st = cl[0].start_ms
+            en = cl[-1].end_ms
+            if len(cl[0].norm) <= 2 and (cl[0].end_ms - cl[0].start_ms) >= 1500:
+                st = max(cl[0].start_ms, cl[0].end_ms - 400)
+            if len(cl[-1].norm) <= 2 and (cl[-1].end_ms - cl[-1].start_ms) >= 1500:
+                en = min(cl[-1].end_ms, cl[-1].start_ms + 400)
+            if en <= st:
+                en = st + 350
+            return st, en
+
+        if len(clusters) > 1 and (max_gap >= 3000 or has_stretched_internal):
+            total_chars = sum(len(w.norm) for w in words)
+            if total_chars <= 0:
+                return None
+            scored_clusters = []
+            for idx, cl in enumerate(clusters):
+                cl_chars = sum(len(w.norm) for w in cl)
+                mean_prob = sum(w.probability for w in cl) / max(1, len(cl))
+                scored_clusters.append(((cl_chars, round(mean_prob, 2), idx), idx, cl_chars))
+            _, dom_idx, dom_chars = max(scored_clusters, key=lambda x: x[0])
+            other_chars = total_chars - dom_chars
+            if not (other_chars <= 3 or (other_chars <= 4 and dom_chars / total_chars >= 0.65)):
+                return None
+
+            dom = clusters[dom_idx]
+            dom_start, dom_end = _cluster_bounds(dom)
+            lead_chars = sum(len(w.norm) for cl in clusters[:dom_idx] for w in cl)
+            trail_chars = sum(len(w.norm) for cl in clusters[dom_idx + 1:] for w in cl)
+            lead_pad = min(1200, lead_chars * 220) if lead_chars > 0 else 0
+            trail_pad = min(1200, trail_chars * 220) if trail_chars > 0 else 0
+            new_start = max(orig_start, dom_start - lead_pad)
+            new_end = min(orig_end, dom_end + trail_pad)
+            if new_end - new_start < 400:
+                new_end = min(orig_end, new_start + 400)
+            saved_ms = orig_dur - (new_end - new_start)
+            if saved_ms >= 2000:
+                tag = f"gap_{max_gap}ms" if max_gap >= 3000 else "stretched_internal"
+                return (
+                    ASRDataSeg(cue.text, new_start, new_end),
+                    f"reanchor_intra_cue_{tag}_saved_{saved_ms}ms",
+                )
+            return None
+
+        if orig_dur < self.overlong_ms:
+            return None
+        new_start = orig_start
+        new_end = orig_end
+        if len(words[0].norm) <= 2 and (words[0].end_ms - words[0].start_ms) >= 3000:
+            new_start = max(orig_start, words[0].end_ms - 400)
+        if len(words[-1].norm) <= 2 and (words[-1].end_ms - words[-1].start_ms) >= 3000:
+            new_end = min(orig_end, words[-1].start_ms + 400)
+        if new_end <= new_start:
+            return None
+        saved_ms = orig_dur - (new_end - new_start)
+        if saved_ms >= 2000:
+            return (
+                ASRDataSeg(cue.text, new_start, new_end),
+                f"reanchor_stretched_edge_saved_{saved_ms}ms",
+            )
+        return None
+
     def refine(
         self, segments: list[ASRDataSeg], metadata: list[dict[str, Any]]
     ) -> tuple[list[ASRDataSeg], list[dict[str, Any]]]:
@@ -457,10 +617,21 @@ class JapaneseSegmentRefiner:
             parts, flags = self._split_words_recursive(combined_words, clamp_start=False)
             if len(group) == len(parts) == 1:
                 cue = orig_cues[0]
-                refined.append(cue)
-                if flags:
-                    row = {"start_ms": cue.start_time, "end_ms": cue.end_time, "text": cue.text}
-                    events.append({"action": flags[0], "before": [row], "after": [row.copy()]})
+                reanchored = self._reanchor_overlong_cue(cue, combined_words)
+                if reanchored is not None:
+                    new_cue, reason = reanchored
+                    refined.append(new_cue)
+                    events.append({
+                        "action": "reanchor_overlong",
+                        "reasons": [reason],
+                        "before": [{"start_ms": cue.start_time, "end_ms": cue.end_time, "text": cue.text}],
+                        "after": [{"start_ms": new_cue.start_time, "end_ms": new_cue.end_time, "text": new_cue.text}],
+                    })
+                else:
+                    refined.append(cue)
+                    if flags:
+                        row = {"start_ms": cue.start_time, "end_ms": cue.end_time, "text": cue.text}
+                        events.append({"action": flags[0], "before": [row], "after": [row.copy()]})
                 continue
 
             new_cues = _render_original_parts(original_text, parts)
@@ -468,6 +639,11 @@ class JapaneseSegmentRefiner:
             if not new_cues or (len(group) > 1 and any(len(normalize(c.text)) > width_limit for c in new_cues)):
                 refined.extend(orig_cues)
                 continue
+            for idx_p, (part_words, _clamp) in enumerate(parts):
+                reanchored = self._reanchor_overlong_cue(new_cues[idx_p], part_words)
+                if reanchored is not None:
+                    new_cues[idx_p], reason = reanchored
+                    flags.append(reason)
             refined.extend(new_cues)
             events.append({
                 "action": ("split_overlong" if len(group) == 1 else

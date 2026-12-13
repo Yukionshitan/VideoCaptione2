@@ -154,6 +154,22 @@ class ASRDiagnosticsTests(unittest.TestCase):
         self.assertEqual(kinds["gap_intra_cue"]["overlapping_cue_indices"], [1])
         self.assertEqual(kinds["gap_inter_cue"]["overlapping_cue_indices"], [])
 
+    def test_gap_index_preserves_projection_order_and_excludes_touching_boundaries(self):
+        from app.core.bk_asr.asr_evidence import SubtitleCueProjection
+
+        track = self._sample_track()
+        track.subtitle_projection.cues = [
+            SubtitleCueProjection(5, 7500, 8500, "late"),
+            SubtitleCueProjection(3, 6100, 6500, "inside"),
+            SubtitleCueProjection(1, 5000, 6000, "touch"),
+            SubtitleCueProjection(4, 5500, 8500, "both"),
+            SubtitleCueProjection(2, 6100, 6100, "zero"),
+        ]
+        result = compute_word_coverage_gaps(track, [
+            {"start_ms": 6000, "end_ms": 7500}, {"start_ms": 7900, "end_ms": 8600},
+        ])
+        self.assertEqual([gap["overlapping_cue_indices"] for gap in result["suspect_gaps"]], [[3, 4], [5, 4]])
+
     def test_shadow_alignment_anomaly_detector_catches_all_five_categories_without_mutating_track(self):
         track = self._sample_track()
         before_digest = track.raw_evidence.raw_evidence_digest

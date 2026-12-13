@@ -19,7 +19,7 @@ Architecture (ASR Core v2 Constraint #6):
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -44,10 +44,13 @@ from app.core.bk_asr.asr_evidence import (
     ASRVerificationEvidence,
     DerivedVerificationEvidence,
     compute_config_hash,
+    cue_for_words,
+    unique_word_owners,
 )
 from app.core.bk_asr.audio_clips import is_pcm16_mono, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16
 from app.core.bk_asr.gpu_runtime import app_temp_dir
 from app.core.bk_asr.hallucination_phrases import (
+    has_garbled_unicode,
     load_phrase_catalog,
     normalize as normalize_asr_text,
 )
@@ -65,7 +68,7 @@ logger = setup_logger("asr_verifier")
 
 SHADOW_VERIFIER_SCHEMA_VERSION = 1
 ASR_VERIFIER_VERSION = "asr-verifier-v1-shadow"
-DETECTOR_POLICY_VERSION = "v2"
+DETECTOR_POLICY_VERSION = "v4"
 
 _SINGLE_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}")
 _PHRASE_REPEAT_RE = re.compile(r"(?:(.{1,4})\1{3,}|(.{4,24}?)\2{2,})")
@@ -332,30 +335,45 @@ class AnomalyDetector:
                 telemetry["used_vocal_corroboration"] = True
 
             # 1. missing_speech: VAD uncovered gaps (V_speech \ U W_i)
+            vad_source_file = wav_file or vocal_file
             resolved_vad = vad_speech_spans
             if resolved_vad is None and track.raw_evidence.vad_speech_spans:
                 resolved_vad = track.raw_evidence.vad_speech_spans
-            if resolved_vad is None and wav_file is not None:
-                resolved_vad, _dur = extract_vad_speech_spans(wav_file, config=cfg.diagnostics)
+            if resolved_vad is None and vad_source_file is not None:
+                resolved_vad, _dur = extract_vad_speech_spans(vad_source_file, config=cfg.diagnostics)
 
             telemetry["missing_speech_checked"] = resolved_vad is not None
             if resolved_vad is not None:
+                # Separated dialogue has its own RMS floor. The mix prefilter must
+                # not discard quiet candidates before the activity gate sees them.
+                coverage = cfg.diagnostics
+                if orig_audio is None and vocal_audio is not None:
+                    coverage = replace(coverage, min_gap_rms_db=cfg.min_vocal_rms_db)
+                telemetry["gap_prefilter_rms_db"] = coverage.min_gap_rms_db
                 cov = compute_word_coverage_gaps(
                     track,
                     resolved_vad,
-                    wav_path=wav_file,
-                    config=cfg.diagnostics,
+                    wav_path=vad_source_file,
+                    measure_span=_measure_open_wav_acoustics,
+                    config=coverage,
                 )
                 telemetry["word_coverage_ratio"] = cov.get("word_coverage_ratio")
                 suspect_gaps = cov.get("suspect_gaps") or []
                 telemetry["raw_gap_count"] = len(suspect_gaps)
 
                 for idx, gap in enumerate(suspect_gaps, 1):
+                    check_cancelled()
                     start_ms = int(gap["start_ms"])
                     end_ms = int(gap["end_ms"])
                     dur_ms = end_ms - start_ms
+                    # Coverage uses the original mix when present, otherwise the vocal track.
+                    # Non-16 kHz or multichannel sources bypass measurement there.
+                    covered_metrics = (
+                        {key: gap[key] for key in ("rms_db", "peak_db", "voiced_frame_ratio", "dynamic_range_db")}
+                        if "dynamic_range_db" in gap else {}
+                    )
                     orig_m = (
-                        _measure_open_wav_acoustics(orig_audio, start_ms, end_ms)
+                        (covered_metrics or _measure_open_wav_acoustics(orig_audio, start_ms, end_ms))
                         if orig_audio is not None
                         else {
                             "rms_db": gap.get("rms_db", -99.0),
@@ -364,11 +382,13 @@ class AnomalyDetector:
                             "dynamic_range_db": 0.0,
                         }
                     )
-                    vocal_m = (
-                        _measure_open_wav_acoustics(vocal_audio, start_ms, end_ms)
-                        if vocal_audio is not None
-                        else {}
-                    )
+                    vocal_m = {}
+                    if vocal_audio is not None:
+                        if orig_audio is None and covered_metrics:
+                            vocal_m = covered_metrics
+                        else:
+                            vocal_m = _measure_open_wav_acoustics(vocal_audio, start_ms, end_ms)
+                    vocal_only = orig_audio is None and bool(vocal_m)
 
                     gate_passed = True
                     gate_reasons: List[str] = []
@@ -376,16 +396,9 @@ class AnomalyDetector:
                         gate_passed = False
                         gate_reasons.append("gap_too_short")
 
-                    if orig_m["rms_db"] < cfg.min_orig_rms_db:
-                        gate_passed = False
-                        gate_reasons.append("orig_rms_below_floor")
-                    if orig_m["voiced_frame_ratio"] < cfg.min_orig_voiced_ratio:
-                        gate_passed = False
-                        gate_reasons.append("orig_voiced_ratio_low")
-
-                    if vocal_m:
-                        retention_db = round(vocal_m["rms_db"] - orig_m["rms_db"], 1)
-                        vocal_m["vocal_retention_db"] = retention_db
+                    if vocal_only:
+                        # Separated vocal track (e.g. BS-RoFormer dialogue_16k.wav):
+                        # skip original-mix BGM gates and retention delta; gate on vocal thresholds only.
                         if vocal_m["rms_db"] < cfg.min_vocal_rms_db:
                             gate_passed = False
                             gate_reasons.append("mdx_vocal_rms_below_floor")
@@ -395,16 +408,36 @@ class AnomalyDetector:
                         ):
                             gate_passed = False
                             gate_reasons.append("mdx_vocal_activity_low")
-                        if retention_db < cfg.min_vocal_retention_db:
+                    else:
+                        if orig_m["rms_db"] < cfg.min_orig_rms_db:
                             gate_passed = False
-                            gate_reasons.append("mdx_bgm_dominated")
-                    elif orig_audio is not None:
-                        if (
-                            orig_m["dynamic_range_db"] < cfg.min_orig_dynamic_range_db
-                            and orig_m["peak_db"] < -20.0
-                        ):
+                            gate_reasons.append("orig_rms_below_floor")
+                        if orig_m["voiced_frame_ratio"] < cfg.min_orig_voiced_ratio:
                             gate_passed = False
-                            gate_reasons.append("orig_flat_energy_bgm_like")
+                            gate_reasons.append("orig_voiced_ratio_low")
+
+                        if vocal_m:
+                            retention_db = round(vocal_m["rms_db"] - orig_m["rms_db"], 1)
+                            vocal_m["vocal_retention_db"] = retention_db
+                            if vocal_m["rms_db"] < cfg.min_vocal_rms_db:
+                                gate_passed = False
+                                gate_reasons.append("mdx_vocal_rms_below_floor")
+                            if (
+                                vocal_m["voiced_frame_ratio"] < cfg.min_vocal_voiced_ratio
+                                and vocal_m["peak_db"] < cfg.min_vocal_peak_db
+                            ):
+                                gate_passed = False
+                                gate_reasons.append("mdx_vocal_activity_low")
+                            if retention_db < cfg.min_vocal_retention_db:
+                                gate_passed = False
+                                gate_reasons.append("mdx_bgm_dominated")
+                        elif orig_audio is not None:
+                            if (
+                                orig_m["dynamic_range_db"] < cfg.min_orig_dynamic_range_db
+                                and orig_m["peak_db"] < -20.0
+                            ):
+                                gate_passed = False
+                                gate_reasons.append("orig_flat_energy_bgm_like")
 
                     if gate_passed:
                         telemetry["gated_gap_passed"] += 1
@@ -420,9 +453,16 @@ class AnomalyDetector:
                             end_ms=end_ms,
                             primary_text="",
                             gap_id=f"shadow-gap-{start_ms}-{end_ms}",
-                            reason_codes=[str(gap.get("kind") or "gap_inter_cue")],
-                            audio_source="vocal_corroborated" if vocal_m else "original",
-                            acoustic_metrics=orig_m,
+                            reason_codes=[str(gap.get("kind") or "gap_inter_cue")] + (
+                                ["quiet_vocal_gap"] if vocal_only and vocal_m["rms_db"] < cfg.diagnostics.min_gap_rms_db
+                                else []
+                            ),
+                            audio_source=(
+                                "vocal_only"
+                                if vocal_only
+                                else ("vocal_corroborated" if vocal_m else "original")
+                            ),
+                            acoustic_metrics=vocal_m if vocal_only else orig_m,
                             vocal_metrics=vocal_m,
                             gate_passed=gate_passed,
                             gate_reasons=gate_reasons,
@@ -436,6 +476,7 @@ class AnomalyDetector:
             is_ja = (track.language or track.detected_language or "ja").lower().startswith("ja")
 
             for cue in track.subtitle_projection.cues:
+                check_cancelled()
                 mapped_words = [word_by_id[wid] for wid in cue.source_word_ids if wid in word_by_id]
                 norm_text = normalize_asr_text(cue.text)
                 if not norm_text:
@@ -451,6 +492,11 @@ class AnomalyDetector:
                     if vocal_audio is not None
                     else {}
                 )
+                cue_audio_source = (
+                    "vocal_only"
+                    if (orig_audio is None and vocal_m)
+                    else ("vocal_corroborated" if vocal_m else "original")
+                )
 
                 cue_dur_ms = max(0, int(cue.end_ms) - int(cue.start_ms))
                 probs = [w.probability for w in mapped_words if w.probability is not None]
@@ -465,6 +511,29 @@ class AnomalyDetector:
                     default=None,
                 )
                 has_collapsed_word = any((w.end_ms - w.start_ms) <= 40 for w in mapped_words)
+
+                # 2.0. Garbled / unassigned Unicode glitch (e.g. U+3098 or standalone dakuten clusters)
+                if has_garbled_unicode(cue.text):
+                    candidates.append(
+                        AnomalyCandidate(
+                            candidate_id=f"cand-lang-{cue.cue_index:04d}",
+                            suspect_type="language",
+                            error_category="recognition_error",
+                            start_ms=cue.start_ms,
+                            end_ms=cue.end_ms,
+                            primary_text=cue.text,
+                            segment_id=cue.segment_id or None,
+                            cue_index=cue.cue_index,
+                            source_word_ids=list(cue.source_word_ids),
+                            reason_codes=["unexpected_non_japanese_script"],
+                            audio_source=cue_audio_source,
+                            acoustic_metrics=orig_m,
+                            vocal_metrics=vocal_m,
+                            gate_passed=True,
+                            needs_secondary_decode=True,
+                        )
+                    )
+                    continue
 
                 # 2a. Repetition detection (catches single-kana loops >= 8 chars like おおおおおおおおおお)
                 rep_reasons: List[str] = []
@@ -512,7 +581,7 @@ class AnomalyDetector:
                             cue_index=cue.cue_index,
                             source_word_ids=list(cue.source_word_ids),
                             reason_codes=rep_reasons,
-                            audio_source="vocal_corroborated" if vocal_m else "original",
+                            audio_source=cue_audio_source,
                             acoustic_metrics=orig_m,
                             vocal_metrics=vocal_m,
                             gate_passed=True,
@@ -551,7 +620,7 @@ class AnomalyDetector:
                             cue_index=cue.cue_index,
                             source_word_ids=list(cue.source_word_ids),
                             reason_codes=sorted(set(hal_reasons)),
-                            audio_source="vocal_corroborated" if vocal_m else "original",
+                            audio_source=cue_audio_source,
                             acoustic_metrics=orig_m,
                             vocal_metrics=vocal_m,
                             gate_passed=True,
@@ -588,7 +657,7 @@ class AnomalyDetector:
                                 cue_index=cue.cue_index,
                                 source_word_ids=list(cue.source_word_ids),
                                 reason_codes=["unexpected_non_japanese_script"],
-                                audio_source="vocal_corroborated" if vocal_m else "original",
+                                audio_source=cue_audio_source,
                                 acoustic_metrics=orig_m,
                                 vocal_metrics=vocal_m,
                                 gate_passed=True,
@@ -623,7 +692,7 @@ class AnomalyDetector:
                                 cue_index=cue.cue_index,
                                 source_word_ids=list(cue.source_word_ids),
                                 reason_codes=["low_mean_word_probability"],
-                                audio_source="vocal_corroborated" if vocal_m else "original",
+                                audio_source=cue_audio_source,
                                 acoustic_metrics=orig_m,
                                 vocal_metrics=vocal_m,
                                 gate_passed=True,
@@ -634,6 +703,7 @@ class AnomalyDetector:
             # 3. alignment_anomaly: reuse Phase 1 word-level alignment anomaly detector
             align_report = detect_alignment_anomalies(track, config=cfg.diagnostics)
             for idx, ev in enumerate(align_report.get("shadow_evidence") or (), 1):
+                check_cancelled()
                 start_ms = int(ev["start_ms"])
                 end_ms = int(ev["end_ms"])
                 dur_ms = end_ms - start_ms
@@ -651,7 +721,15 @@ class AnomalyDetector:
                 should_decode = (
                     cfg.decode_alignment_anomalies
                     and dur_ms >= cfg.stretched_decode_min_ms
-                    and any(r in ("stretched_short_word", "overlong_word_duration", "projection_boundary_drift") for r in reasons)
+                    and any(
+                        r in ("stretched_short_word", "overlong_word_duration", "projection_boundary_drift", "intra_cue_word_gap")
+                        for r in reasons
+                    )
+                )
+                align_audio_source = (
+                    "vocal_only"
+                    if (orig_audio is None and vocal_m)
+                    else ("vocal_corroborated" if vocal_m else "original")
                 )
                 candidates.append(
                     AnomalyCandidate(
@@ -664,7 +742,7 @@ class AnomalyDetector:
                         segment_id=ev.get("segment_id"),
                         source_word_ids=list(ev.get("source_word_ids") or ()),
                         reason_codes=reasons,
-                        audio_source="vocal_corroborated" if vocal_m else "original",
+                        audio_source=align_audio_source,
                         acoustic_metrics=orig_m,
                         vocal_metrics=vocal_m,
                         gate_passed=True,
@@ -678,6 +756,35 @@ class AnomalyDetector:
                 vocal_audio.close()
 
         return candidates, telemetry
+
+
+def _secondary_targets(candidates, limit):
+    """Share a fixed decode budget between categories and across the recording."""
+    eligible = [c for c in candidates if c.needs_secondary_decode and c.gate_passed]
+    if limit <= 0:
+        return []
+    if len(eligible) <= limit:
+        return eligible
+    groups = {}
+    for cand in eligible:
+        groups.setdefault(cand.error_category, []).append(cand)
+    # Detector output is grouped, with gaps first. A simple slice can spend the
+    # entire allowance on the opening minutes without checking any actual cue.
+    order = sorted(groups, key=lambda cat: (cat != "recognition_error", cat != "missing_speech"))
+    quota = Counter()
+    remaining = limit
+    while remaining:
+        for category in order:
+            if quota[category] < len(groups[category]):
+                quota[category] += 1
+                remaining -= 1
+                if not remaining:
+                    break
+    targets = []
+    for category, count in quota.items():
+        group = sorted(groups[category], key=lambda cand: cand.start_ms)
+        targets.extend(group[(2 * i + 1) * len(group) // (2 * count)] for i in range(count))
+    return sorted(targets, key=lambda cand: cand.start_ms)
 
 
 class Qwen3ASRLocalVerifier:
@@ -701,7 +808,7 @@ class Qwen3ASRLocalVerifier:
         if not self.available or wav_path is None or not wav_path.is_file():
             return {}
 
-        targets = [c for c in candidates if c.needs_secondary_decode][: config.max_decode_clips]
+        targets = _secondary_targets(candidates, config.max_decode_clips)
         if not targets:
             return {}
 
@@ -1051,37 +1158,75 @@ class ASRVerifierReport:
     gap_dedup_summary: Dict[str, Any] = field(default_factory=dict)
     projection_digest: str = ""
 
+    @staticmethod
+    def input_digest(track: ASREvidenceTrack) -> str:
+        # Cleanup can change which words are retained without changing a cue's text.
+        return compute_config_hash((
+            track.raw_evidence.raw_evidence_digest, track.derived_verification.effective_word_ids,
+            track.derived_verification.filter_status, track.language, track.detected_language,
+        ))
+
+    def _matches_inputs(self, track: ASREvidenceTrack) -> bool:
+        return (
+            self.asr_run_id == track.asr_run_id and self.audio_hash == track.audio_sha256
+            and self.verifier_version == ASR_VERIFIER_VERSION
+            and self.telemetry.get("detector_policy_version") == DETECTOR_POLICY_VERSION
+            and self.telemetry.get("input_digest") == self.input_digest(track)
+        )
+
     def matches_track(self, track: ASREvidenceTrack) -> bool:
-        return (self.asr_run_id == track.asr_run_id and self.audio_hash == track.audio_sha256
-                and self.verifier_version == ASR_VERIFIER_VERSION
+        return (self._matches_inputs(track)
                 and self.projection_digest == compute_config_hash(track.subtitle_projection.to_dict()))
+
+    @staticmethod
+    def structure_digest(track: ASREvidenceTrack) -> str:
+        projection = track.subtitle_projection.to_dict()
+        for cue in projection["cues"]:
+            cue.pop("segment_id", None)
+        return compute_config_hash(projection)
 
     def matches_track_structure(self, track: ASREvidenceTrack) -> bool:
         """True when ASR run, audio, verifier version, and detector policy match even if only segment_ids were bound."""
-        if not (
-            self.asr_run_id == track.asr_run_id
-            and self.audio_hash == track.audio_sha256
-            and self.verifier_version == ASR_VERIFIER_VERSION
-            and self.telemetry.get("detector_policy_version") == DETECTOR_POLICY_VERSION
-        ):
-            return False
-        return True
+        return (
+            not self.telemetry.get("projection_bound")
+            and self._matches_inputs(track)
+            and self.telemetry.get("projection_structure") == self.structure_digest(track)
+        )
+
+    def preserve_unchanged_ids(self, previous: ASRVerifierReport) -> None:
+        """Keep saved dismissals across detector upgrades only for byte-equivalent evidence."""
+        if (self.asr_run_id, self.audio_hash) != (previous.asr_run_id, previous.audio_hash):
+            return
+
+        def signature(record):
+            data = record.to_dict()
+            data.pop("evidence_id", None)
+            return compute_config_hash(data)
+
+        previous_ids = {}
+        for record in previous.evidence:
+            previous_ids.setdefault(signature(record), []).append(record.evidence_id)
+        for record in self.evidence:
+            matches = previous_ids.get(signature(record))
+            if matches:
+                record.evidence_id = matches.pop()
 
     def rebind_segment_ids_from_track(self, track: ASREvidenceTrack) -> int:
         """Propagate newly-bound Layer 3 `segment_id`s onto cached shadow evidence without re-running VAD."""
-        word_to_sid: Dict[str, str] = {}
+        # Both the translation commit and the review loader use this method.
+        # Never stamp a changed projection onto measurements for older boundaries.
+        if not self.matches_track_structure(track):
+            return 0
+        word_owners = unique_word_owners(track.subtitle_projection.cues)
         span_counts: Counter = Counter()
         span_to_sid: Dict[Tuple[int, int, str], str] = {}
         for cue in track.subtitle_projection.cues:
             sid = (cue.segment_id or "").strip()
-            if not sid:
-                continue
-            for wid in cue.source_word_ids:
-                word_to_sid[wid] = sid
             key = (int(cue.start_ms), int(cue.end_ms), normalize_asr_text(cue.text))
             if key[2]:
                 span_counts[key] += 1
-                span_to_sid[key] = sid
+                if sid:
+                    span_to_sid[key] = sid
 
         updated = 0
         for ev in self.evidence:
@@ -1089,18 +1234,18 @@ class ASRVerifierReport:
                 continue
             resolved_sid = ""
             if ev.source_word_ids:
-                sids = {word_to_sid[wid] for wid in ev.source_word_ids if wid in word_to_sid}
-                if len(sids) == 1:
-                    resolved_sid = next(iter(sids))
-            if not resolved_sid and ev.primary_text:
+                cue = cue_for_words(word_owners, ev.source_word_ids)
+                resolved_sid = (cue.segment_id or "").strip() if cue else ""
+            elif ev.primary_text:
                 key = (int(ev.start_ms), int(ev.end_ms), normalize_asr_text(ev.primary_text))
                 if span_counts.get(key) == 1:
-                    resolved_sid = span_to_sid[key]
+                    resolved_sid = span_to_sid.get(key, "")
             if resolved_sid:
                 ev.segment_id = resolved_sid
                 updated += 1
 
         self.projection_digest = compute_config_hash(track.subtitle_projection.to_dict())
+        self.telemetry["projection_bound"] = any(cue.segment_id for cue in track.subtitle_projection.cues)
         return updated
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1277,13 +1422,16 @@ class ASRVerifier:
             vad_speech_spans=vad_speech_spans,
         )
 
+        telemetry["input_digest"] = ASRVerifierReport.input_digest(track)
+        telemetry["projection_structure"] = ASRVerifierReport.structure_digest(track)
+        telemetry["projection_bound"] = any(cue.segment_id for cue in track.subtitle_projection.cues)
         sec_results: Dict[str, SecondaryVerificationResult] = {}
         sec_elapsed_ms = 0.0
         if run_secondary and self.dual_verifier.available:
             ts0 = time.perf_counter()
             sec_results = self.dual_verifier.verify(
                 candidates,
-                wav_path=wav_path,
+                wav_path=wav_path or vocal_wav_path,
                 config=self.config,
             )
             sec_elapsed_ms = round((time.perf_counter() - ts0) * 1000.0, 2)

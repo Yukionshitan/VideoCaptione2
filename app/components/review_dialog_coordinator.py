@@ -23,10 +23,11 @@ from qfluentwidgets import InfoBar, InfoBarPosition
 from app.common.config import cfg
 from app.components.audition_controller import AuditionController
 from app.core.bk_asr.audio_clips import resolve_project_audio
-from app.core.bk_asr.asr_data import ASRData
+from app.core.bk_asr.asr_data import ASRData, trim_subtitle_ending
 from app.core.bk_asr.gap_review import replace_gap_scan_records
 from app.core.subtitle_media import MEDIA_SUFFIXES
 from app.core.subtitle_processor.review_assistant import is_chinese_target_language
+from app.core.subtitle_processor.translation_alignment import same_wording
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory
 
@@ -209,7 +210,13 @@ class ReviewDialogCoordinator:
             return RetranscribeDialogOutcome(stale_rejected=True)
 
         can_reuse_gloss = should_retranslate and is_chinese_target_language(target_lang)
+        should_trim_punct = bool(cfg.needs_remove_punctuation.value)
         reused_pairs = set()
+        pre_edit_by_sid = {
+            str(seg.get("segment_id") or ""): dict(seg)
+            for seg in snapshot.values()
+            if isinstance(seg, dict) and seg.get("segment_id")
+        }
         sanitized_replacements: List[dict] = []
         for item in replacements:
             entry = dict(item)
@@ -217,8 +224,12 @@ class ReviewDialogCoordinator:
                 entry.pop("translated_text", None)
                 entry.pop("translation_language", None)
             elif (entry.get("translated_text") or "").strip():
+                cleaned_gloss = str(entry["translated_text"]).strip()
+                if should_trim_punct:
+                    cleaned_gloss = trim_subtitle_ending(cleaned_gloss)
+                entry["translated_text"] = cleaned_gloss
                 entry["translation_language"] = target_lang
-                reused_pairs.add((str(entry.get("text") or "").strip(), str(entry["translated_text"]).strip()))
+                reused_pairs.add((str(entry.get("text") or "").strip(), cleaned_gloss))
             sanitized_replacements.append(entry)
 
         applied_rows = self.workspace.edit_service.apply_retranscribed_rows(
@@ -234,17 +245,34 @@ class ReviewDialogCoordinator:
             return RetranscribeDialogOutcome(stale_rejected=True)
 
         reused_rows: List[int] = []
-        if reused_pairs:
-            for r in applied_rows:
-                seg = model._data.get(str(r + 1)) or {}
-                pair = (
-                    str(seg.get("original_subtitle") or "").strip(),
-                    str(seg.get("translated_subtitle") or "").strip(),
-                )
-                if pair in reused_pairs and seg.get("review_status") == "frozen":
-                    reused_rows.append(r)
+        unchanged_aligned_rows: set[int] = set()
+        _RETRANSLATE_NOTE_HINTS = ("漏翻", "漏译", "失败", "跳过", "不一致", "补翻", "重译")
+        for r in applied_rows:
+            seg = model._data.get(str(r + 1)) or {}
+            cur_orig = str(seg.get("original_subtitle") or "").strip()
+            cur_tr = str(seg.get("translated_subtitle") or "").strip()
+            pair = (cur_orig, cur_tr)
+            if reused_pairs and pair in reused_pairs and seg.get("review_status") == "frozen":
+                reused_rows.append(r)
+                continue
+            sid = str(seg.get("segment_id") or "")
+            prev = pre_edit_by_sid.get(sid) or snapshot.get(str(r + 1))
+            if (
+                prev is not None
+                and cur_orig
+                and cur_tr
+                and cur_orig == str(prev.get("original_subtitle") or "").strip()
+                and seg.get("basis_status", "") in ("", "aligned")
+                and not same_wording(cur_orig, cur_tr)
+                and not any(h in str(prev.get("translation_note") or "") for h in _RETRANSLATE_NOTE_HINTS)
+            ):
+                unchanged_aligned_rows.add(r)
         reused_set = set(reused_rows)
-        rows_to_retranslate = [r for r in applied_rows if r not in reused_set] if should_retranslate else []
+        rows_to_retranslate = (
+            [r for r in applied_rows if r not in reused_set and r not in unchanged_aligned_rows]
+            if should_retranslate
+            else []
+        )
 
         if not should_retranslate:
             InfoBar.success(

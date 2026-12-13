@@ -24,7 +24,7 @@ from app.core.subtitle_processor.optimize import SubtitleOptimizer
 from app.core.subtitle_processor.rate_limit import BatchTransportError, RateLimitRegistry, normalize_llm_credentials
 from app.core.subtitle_processor.split import SubtitleSplitter
 from app.core.subtitle_processor.translate import OpenAITranslator
-from app.core.subtitle_processor.translation_alignment import RowIssue, make_translation_row
+from app.core.subtitle_processor.translation_alignment import RiskFlag, RowIssue, make_translation_row
 from app.core.utils.performance import measure_stage
 from app.core.utils.test_opanai import test_openai as check_openai
 from app.view.subtitle_interface import RetranslateRowsThread
@@ -127,6 +127,128 @@ class APIRequestRecoveryTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         self.assertEqual(translator.metrics.single_requests, 0)
         self.assertEqual({row.row_key for row in translator.skipped_rows}, {str(n) for n in range(1, 11)})
+
+    def test_probe_retries_one_batch_then_continues_with_original_context(self):
+        translator = self.translator(skip_failed=True)
+        translator.max_transient_retries = 1
+        calls = []
+
+        def send(_prompt, content, **kwargs):
+            payload = json.loads(content)
+            calls.append((clock.now, payload))
+            if 2 <= len(calls) <= 4:
+                raise Unavailable("busy")
+            return reply_to(payload)
+
+        src = ASRData([ASRDataSeg("はい", i * 500, i * 500 + 450) for i in range(6)])
+        with virtual_clock(translator._stop_event) as clock, patch.object(translator, "_call_api", side_effect=send):
+            out = translator.translate_subtitle(src)
+        self.assertEqual([p["targets"][0]["id"] for _, p in calls], [
+            "seg_0001", "seg_0003", "seg_0003", "seg_0003", "seg_0003", "seg_0005",
+        ])
+        self.assertEqual(calls[1][1], calls[4][1])
+        self.assertGreaterEqual(calls[4][0] - calls[3][0], 6)
+        self.assertEqual(translator.metrics.recovery_probes, 2)
+        self.assertTrue(all(seg.translated_text == "收到。" for seg in out))
+
+    def test_cooldown_budget_does_not_release_unsent_batches_or_ignore_retry_after(self):
+        translator = self.translator(skip_failed=True)
+        translator.max_rate_limit_retries = 2
+        translator._request_runner.max_retry_after = 10
+        error = Unavailable("busy")
+        error.status_code = 429
+        src = ASRData([ASRDataSeg("はい", i * 500, i * 500 + 450) for i in range(6)])
+        with virtual_clock(translator._stop_event), patch.object(translator, "_call_api", side_effect=error) as send:
+            out = translator.translate_subtitle(src)
+        self.assertEqual(send.call_count, 4)  # Initial, two retries and a single six-second probe.
+        self.assertEqual(translator.metrics.recovery_probes, 1)
+        self.assertEqual(len(translator.skipped_rows), 6)
+        self.assertTrue(all(not seg.translated_text and "429" in seg.translation_note for seg in out))
+
+    def test_cancel_during_recovery_wait(self):
+        translator = self.translator(skip_failed=True)
+        translator.max_transient_retries = 0
+        def cancel(_seconds):
+            translator._stop_event.set()
+            return True
+        src = ASRData([ASRDataSeg("はい", 0, 500)])
+        with patch.object(translator._stop_event, "wait", side_effect=cancel), patch.object(
+            translator, "_call_api", side_effect=Unavailable("busy"),
+        ) as send, self.assertRaisesRegex(RuntimeError, "取消"):
+            translator.translate_subtitle(src)
+        self.assertEqual(send.call_count, 1)
+
+    def test_overload_retains_validated_cache_hit_and_distinguishes_intentional_skip(self):
+        translator = self.translator(skip_failed=True, use_cache=True, batch_num=3, skip_keys=["3"])
+        translator.max_transient_retries = 0
+        translator.cache_manager._use_segment_cache = True
+        translator.cache_manager.get_segment_translation.side_effect = [
+            {"translated_text": "已核实。", "corrected_text": "確認した。"}, None, None,
+        ]
+        updates = []
+        translator.row_result_callback = updates.append
+        src = ASRData([ASRDataSeg("確認する。", i * 500, i * 500 + 450) for i in range(3)])
+        with virtual_clock(translator._stop_event), patch.object(
+            translator, "_call_api", side_effect=Unavailable("busy"),
+        ) as send:
+            out = translator.translate_subtitle(src)
+        self.assertEqual(send.call_count, 2)
+        for call in send.call_args_list:
+            payload = json.loads(call.args[1])
+            self.assertEqual([r["id"] for r in payload["targets"]], ["seg_0002"])
+            self.assertEqual(payload["before"][-1]["src"], "確認する。")
+        self.assertEqual([s.translated_text for s in out], ["已核实。", "", ""])
+        self.assertEqual(out.segments[0].corrected_text, "確認した。")
+        self.assertIn("503", out.segments[1].translation_note)
+        self.assertTrue(out.segments[2].translation_note.startswith("已跳过翻译"))
+        self.assertEqual(updates[0]["1"].translation, "已核实。")
+        self.assertEqual({item.row_key for item in translator.skipped_rows}, {"2", "3"})
+
+    def test_targeted_review_overload_replays_only_unresolved_rows_with_neighbors(self):
+        translator = self.translator(skip_failed=True, enable_l3_review=True)
+        translator.max_transient_retries = 0
+        requests = []
+        def send(_prompt, content, **kwargs):
+            payload = json.loads(content)
+            requests.append(payload)
+            if "risks" in payload:
+                raise Unavailable("busy")
+            return reply_to(payload)
+
+        src = ASRData([ASRDataSeg("そうです。", 0, 900), ASRDataSeg("はい。", 900, 1800)])
+        risks = {1: [RiskFlag("glossary_mismatch", "L2", "核对术语")]}
+        with virtual_clock(translator._stop_event), patch.object(translator, "_call_api", side_effect=send), patch(
+            "app.core.subtitle_processor.translate.assess_content_risks", side_effect=[risks, {}],
+        ):
+            out = translator.translate_subtitle(src)
+        self.assertEqual([[r["id"] for r in req["targets"]] for req in requests],
+                         [["seg_0001", "seg_0002"], ["seg_0002"], ["seg_0002"]])
+        self.assertEqual(requests[-1]["before"][-1]["src"], "そうです。")
+        self.assertEqual([s.translated_text for s in out], ["收到。", "收到。"])
+        self.assertFalse(translator.skipped_rows)
+
+    def test_split_batch_preserves_completed_half_on_transport_failure(self):
+        translator = self.translator(skip_failed=True)
+        translator.max_transient_retries = 0
+        calls = []
+        def send(_prompt, content, **kwargs):
+            payload = json.loads(content)
+            targets = [item["id"] for item in payload["targets"]]
+            calls.append(targets)
+            if len(targets) > 1:
+                truncated = response("{")
+                truncated.choices[0].finish_reason = "length"
+                return truncated
+            if targets == ["seg_0002"]:
+                raise Unavailable("busy")
+            return reply_to(payload)
+
+        src = ASRData([ASRDataSeg("そうです。", 0, 900), ASRDataSeg("はい。", 900, 1800)])
+        with virtual_clock(translator._stop_event), patch.object(translator, "_call_api", side_effect=send):
+            out = translator.translate_subtitle(src)
+        self.assertEqual(calls, [["seg_0001", "seg_0002"], ["seg_0001"], ["seg_0002"], ["seg_0002"]])
+        self.assertEqual([s.translated_text for s in out], ["收到。", ""])
+        self.assertEqual([item.row_key for item in translator.skipped_rows], ["2"])
 
     def test_single_repair_transport_error_stops_other_single_requests(self):
         translator = self.translator(skip_failed=True)

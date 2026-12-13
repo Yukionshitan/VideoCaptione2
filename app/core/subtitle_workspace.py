@@ -10,6 +10,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 from app.core.bk_asr.asr_data import compute_row_content_hash
 from app.core.subtitle_processor.segment_identity import new_segment_id
+from app.core.subtitle_processor.translation_context import with_auto_glossary
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,7 @@ class SubtitleWorkspace(QObject):
     review_draft_stale = pyqtSignal(str)
     processing_changed = pyqtSignal(bool)
     shadow_report_changed = pyqtSignal()
+    media_link_changed = pyqtSignal()
     gap_scan_changed = pyqtSignal()
     review_state_changed = pyqtSignal()
     relisten_cache_changed = pyqtSignal()
@@ -109,7 +111,8 @@ class SubtitleWorkspace(QObject):
         self.work_output_path: Optional[str] = None
         self.publish_output_path: Optional[str] = None
         self.batch_review_file_path: Optional[str] = None
-        self.custom_prompt_text: str = ""
+        self.base_prompt_text: str = ""
+        self.auto_glossary_prompt: str = ""
         self.target_language: str = ""
         self.last_agent_pack_dir: Optional[str] = None
         self.agent_session_id = uuid4().hex
@@ -134,6 +137,14 @@ class SubtitleWorkspace(QObject):
         self._review_service: Any = None
         if model is not None:
             self.bind_model(model)
+
+    @property
+    def custom_prompt_text(self) -> str:
+        return with_auto_glossary(self.base_prompt_text, self.auto_glossary_prompt)
+
+    @custom_prompt_text.setter
+    def custom_prompt_text(self, value: str):
+        self.base_prompt_text = value or ""
 
     @property
     def edit_service(self):

@@ -42,7 +42,7 @@ from app.core.subtitle_processor.subtitle_cleaner import (
 )
 from app.core.subtitle_processor.translate import TranslatorFactory, TranslatorType
 from app.core.subtitle_processor.translation_alignment import apply_sequence_risk_notes
-from app.core.subtitle_processor.translation_context import ProjectTranslationContext
+from app.core.subtitle_processor.translation_context import ProjectTranslationContext, with_auto_glossary
 from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
     StateConflictError,
@@ -126,6 +126,7 @@ class PipelineRunResult:
     saved_state_snapshot: Optional[Tuple[Path, int]] = None
     skipped_items: List[dict] = field(default_factory=list)
     untranslated_rows: List[str] = field(default_factory=list)
+    auto_glossary_prompt: str = ""
 
 
 class SubtitlePipelineRunner:
@@ -258,6 +259,10 @@ class SubtitlePipelineRunner:
                 )
             }
             if subtitle_config.need_translate:
+                previous_language = project_state.resolved_target_language(asr_data.segments)
+                target = getattr(subtitle_config.target_language, "value", subtitle_config.target_language)
+                if previous_language and target and previous_language != target:
+                    project_state.auto_glossary_prompt = ""
                 switching_language = any(
                     seg.translated_text
                     and seg.translation_language
@@ -482,11 +487,7 @@ class SubtitlePipelineRunner:
                         )
                         if auto_block:
                             project_state.auto_glossary_prompt = auto_block
-                            effective_custom_prompt = (
-                                f"{custom_prompt.strip()}\n\n{auto_block}"
-                                if (custom_prompt or "").strip()
-                                else auto_block
-                            )
+                    effective_custom_prompt = with_auto_glossary(custom_prompt, project_state.auto_glossary_prompt)
                 translator = self.deps.translator_factory.create_translator(
                     translator_type=translator_map[service],
                     thread_num=subtitle_config.thread_num,
@@ -510,6 +511,7 @@ class SubtitlePipelineRunner:
                     else None,
                     cast_pairs=project_ctx.effective_cast_pairs() if project_ctx.exists_on_disk else None,
                     project_hint=project_hint,
+                    enable_l3_review=llm_translation,
                 )
                 if self.callbacks.on_processor_created is not None:
                     self.callbacks.on_processor_created(translator)
@@ -683,6 +685,7 @@ class SubtitlePipelineRunner:
                 saved_state_snapshot=saved_snapshot,
                 skipped_items=skipped_items,
                 untranslated_rows=untranslated_rows,
+                auto_glossary_prompt=project_state.auto_glossary_prompt,
             )
         except Exception as exc:
             exc._pipeline_stage = current_stage  # type: ignore[attr-defined]

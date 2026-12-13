@@ -85,13 +85,7 @@ from app.components.page_style import (
 )
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.subtitle_processor.subtitle_cleaner import is_untranslated_vocal_loop
-from app.core.bk_asr.asr_evidence import load_project_evidence
-from app.core.bk_asr.asr_verifier import (
-    ASRVerifier,
-    deduplicate_against_gap_review,
-    load_project_shadow_verifier,
-    save_project_shadow_verifier,
-)
+from app.core.bk_asr.asr_verifier import deduplicate_against_gap_review
 from app.core.bk_asr.gap_review import (
     gap_store_path,
     load_gap_store,
@@ -131,6 +125,7 @@ from app.core.subtitle_processor.agent_reviewer import (
     validate_agent_manifest_items,
 )
 from app.core.subtitle_processor.agent_review.packer import managed_cli_pack_root
+from app.core.subtitle_processor.review_policy import filter_review_items, merge_repetition_alerts, review_sort_key
 from app.core.subtitle_processor.review_assistant import (
     CATEGORY_ALIGNMENT,
     CATEGORY_MISSING,
@@ -143,7 +138,6 @@ from app.core.subtitle_processor.review_assistant import (
     PRIORITY_MEDIUM,
     PRIORITY_ORDER,
     ReviewQueueItem,
-    build_review_queue,
     effective_char_count,
 )
 from app.thread.review_threads import (
@@ -151,7 +145,7 @@ from app.thread.review_threads import (
     AgentPackExportThread,
     CompareCandidatesThread,
     MultiPassRetranscribeThread,
-    ShadowVerifierThread,
+    ShadowVerifierJobs,
 )
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_processor.translation_context import ProjectTranslationContext
@@ -254,14 +248,13 @@ class SubtitleReviewInterface(QWidget):
             | AgentCliReviewThread
             | AgentPackExportThread
         ] = None
-        self._shadow_worker: Optional[ShadowVerifierThread] = None
-        self._shadow_request_generation = -1
-        self._shadow_request_path: Optional[str] = None
+        self._shadow_jobs = ShadowVerifierJobs.for_workspace(workspace)
+        self._shadow_jobs.completed.connect(self._on_shadow_result)
+        self._show_shadow_when_ready = self._notify_shadow = False
         self._operation_generation = -1
         self._retranslate_applied_count = 0
         self._retranslate_rejected_count = 0
         self._compare_worker: Optional[CompareCandidatesThread] = None
-        self._loaded_verifier_path: Optional[str] = None
         self._last_bottom_error: str = ""
         self._multipass_audio_signature = None
         self._owns_audition_controller = audition_controller is None
@@ -445,6 +438,11 @@ class SubtitleReviewInterface(QWidget):
         self.fold_secondary_asr_action.setCheckable(True)
         self.fold_secondary_asr_action.triggered.connect(lambda _checked: self._populate_queue_table())
         bulk_menu.addAction(self.fold_secondary_asr_action)
+        self.fold_acoustic_gaps_action = Action(self.tr("仅在漏句候选中显示未复听空档"), self)
+        self.fold_acoustic_gaps_action.setCheckable(True)
+        self.fold_acoustic_gaps_action.setChecked(True)
+        self.fold_acoustic_gaps_action.triggered.connect(lambda _checked: self._populate_queue_table())
+        bulk_menu.addAction(self.fold_acoustic_gaps_action)
 
         run_review = Action(FIF.PLAY, self.tr("运行外部核查（高置信裁决自动应用）"), self)
         run_review.triggered.connect(self.start_agent_cli_review)
@@ -1147,73 +1145,12 @@ class SubtitleReviewInterface(QWidget):
         sub_path = self.workspace.subtitle_path
         self._reload_persisted_relisten_cache(refresh_inspector=False)
         self._refresh_queue()
-        if sub_path and sub_path != self._loaded_verifier_path and self.workspace.shadow_report is None:
-            self._start_async_shadow_refresh(sub_path)
-
-    def _stop_shadow_worker(self) -> None:
-        worker = self._shadow_worker
-        self._shadow_worker = None
-        self._shadow_request_generation = -1
-        self._shadow_request_path = None
-        if worker is not None:
-            for sig, slot in (
-                (worker.ready, self._on_async_shadow_ready),
-                (worker.error, self._on_async_shadow_error),
-            ):
-                try:
-                    sig.disconnect(slot)
-                except (TypeError, RuntimeError):
-                    pass
-            worker.stop()
-
-    def _start_async_shadow_refresh(self, sub_path: str) -> None:
-        if (
-            self._shadow_worker is not None
-            and self._shadow_request_path == sub_path
-            and self._shadow_request_generation == self.workspace.project_generation
-        ):
-            return
-        self._stop_shadow_worker()
-        media = self.project_service.resolve_media_path()
-        worker = ShadowVerifierThread(
-            sub_path,
-            media,
-            list(self.workspace.gap_records or ()),
-        )
-        self._shadow_worker = worker
-        self._shadow_request_generation = self.workspace.project_generation
-        self._shadow_request_path = sub_path
-        worker.ready.connect(self._on_async_shadow_ready)
-        worker.error.connect(self._on_async_shadow_error)
-        worker.start()
-
-    @pyqtSlot(object)
-    def _on_async_shadow_ready(self, shadow) -> None:
-        if self.sender() is not self._shadow_worker:
-            return
-        req_gen = self._shadow_request_generation
-        req_path = self._shadow_request_path
-        self._shadow_worker = None
-        self._shadow_request_generation = -1
-        self._shadow_request_path = None
-        if req_gen != self.workspace.project_generation or req_path != self.workspace.subtitle_path:
-            return
-        self._loaded_verifier_path = req_path
-        if shadow is not None and shadow.has_reliable_evidence and shadow.report is not None:
-            self.workspace.set_shadow_report(shadow.report)
-
-    @pyqtSlot(str)
-    def _on_async_shadow_error(self, _message: str) -> None:
-        if self.sender() is not self._shadow_worker:
-            return
-        self._shadow_worker = None
-        self._shadow_request_generation = -1
-        self._shadow_request_path = None
+        if sub_path:
+            self._shadow_jobs.request()
 
     def _on_workspace_project_loaded(self, path: str) -> None:
-        self._loaded_verifier_path = None
+        self._show_shadow_when_ready = self._notify_shadow = False
         self._clear_persistent_error()
-        self._stop_shadow_worker()
         self._stop_comparison()
         self._compare_cache.clear()
         self._persisted_compare_cache = {}
@@ -1486,71 +1423,21 @@ class SubtitleReviewInterface(QWidget):
                     is_dismissed=dismiss_key in self.workspace.dismissed_review_ids,
                     dismissal_key=exported_key or iid,
                 ))
-        self._all_items.sort(
-            key=lambda item: (
-                1 if item.is_dismissed else 0,
-                PRIORITY_ORDER.get(item.priority, 2),
-                item.start_ms,
-                item.end_ms,
-                item.item_id,
-            )
-        )
+        self._all_items.sort(key=review_sort_key)
 
     def _merge_repetition_alerts(self) -> List[ReviewQueueItem]:
-        repetitions = {}
-        for item in self._all_items:
-            if item.source != "verifier" or item.is_dismissed or item.row_index < 0:
-                continue
-            ev = item.raw_ref
-            if getattr(ev, "suspect_type", "") == "repetition" or set(getattr(ev, "reason_codes", ()) or ()) & {
-                "single_kana_loop", "phrase_repetition_loop", "identical_consecutive_tokens",
-            }:
-                repetitions.setdefault(item.row_index, item)
-        merged = {}
-        duplicates = set()
-        self._merged_repetition_dismissals = {}
-        for item in self._all_items:
-            primary = repetitions.get(item.row_index)
-            if primary is None or item.is_dismissed or not item.item_id.startswith("tr-note:"):
-                continue
-            row = self.model._data.get(str(item.row_index + 1), {})
-            note = str(row.get("translation_note") or "").strip()
-            if row.get("corrected_text") or not note or not all(
-                line.startswith(("连续重复 ", "单句内出现连续重复片段", "疑似识别为无意义符号/长音循环"))
-                for line in note.splitlines()
-            ):
-                continue
-            duplicates.add(item.item_id)
-            self._merged_repetition_dismissals[primary.item_id] = item.dismissal_key or item.item_id
-            merged[primary.item_id] = replace(primary, plain_reason=f"{primary.plain_reason}\n译文扫描：{note}")
-        return [merged.get(item.item_id, item) for item in self._all_items if item.item_id not in duplicates]
+        items, self._merged_repetition_dismissals = merge_repetition_alerts(self._all_items, self.model._data)
+        return items
 
     def _filtered_items(self, display_items: Sequence[ReviewQueueItem]) -> List[ReviewQueueItem]:
-        high_only = self.high_priority_only_checkbox.isChecked()
-        hide_low = self.hide_low_risk_checkbox.isChecked()
-        hide_dismissed = self.hide_dismissed_checkbox.isChecked()
-        out: List[ReviewQueueItem] = []
-        for item in display_items:
-            if hide_dismissed and item.is_dismissed:
-                continue
-            if high_only and item.priority != PRIORITY_HIGH:
-                continue
-            if hide_low and item.is_low_risk and self._queue_filter != "high":
-                continue
-            if (self.fold_secondary_asr_action.isChecked() and item.source == "verifier"
-                    and item.priority == PRIORITY_MEDIUM
-                    and ("轻声 / 识别把握偏低" in item.title or "字幕跨度偏长" in item.title)):
-                continue
-            if self._queue_filter == "high" and item.priority != PRIORITY_HIGH:
-                continue
-            elif self._queue_filter == "translation" and item.category != CATEGORY_TRANSLATION:
-                continue
-            elif self._queue_filter == "missing" and item.category != CATEGORY_MISSING:
-                continue
-            elif self._queue_filter == "asr" and item.category not in (CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT):
-                continue
-            out.append(item)
-        return out
+        return filter_review_items(
+            display_items, self._queue_filter,
+            high_only=self.high_priority_only_checkbox.isChecked(),
+            hide_low=self.hide_low_risk_checkbox.isChecked(),
+            hide_dismissed=self.hide_dismissed_checkbox.isChecked(),
+            fold_secondary=self.fold_secondary_asr_action.isChecked(),
+            fold_acoustic_gaps=self.fold_acoustic_gaps_action.isChecked(),
+        )
 
     def _populate_queue_table(self) -> None:
         display_items = self._merge_repetition_alerts()
@@ -1565,6 +1452,10 @@ class SubtitleReviewInterface(QWidget):
         self.filter_high_btn.setText(self.tr(f"高优先必看 ({high_cnt})"))
         self.filter_translation_btn.setText(self.tr(f"译文与校正 ({tr_cnt})"))
         self.filter_missing_btn.setText(self.tr(f"漏句候选 ({miss_cnt})"))
+        acoustic_count = sum(1 for it in active_items if it.acoustic_gap)
+        self.filter_missing_btn.setToolTip(self.tr(
+            f"其中 {acoustic_count} 项仅有声学信号，尚未复听。取消隐藏低风险可查看短空档和轻声。"
+        ))
         self.filter_asr_btn.setText(self.tr(f"ASR 异常 ({asr_cnt})"))
 
         prev_item = self._selected_item
@@ -1605,8 +1496,10 @@ class SubtitleReviewInterface(QWidget):
                 )
         elif high_cnt > 0:
             fold_hint = f" · 已折叠 {low_folded} 项低风险" if (low_folded and self.hide_low_risk_checkbox.isChecked()) else ""
+            if acoustic_count and self.fold_acoustic_gaps_action.isChecked():
+                fold_hint += " · 未复听空档见「漏句候选」"
             self.queue_summary_label.setText(
-                self.tr(f"高优先待核查 {high_cnt} 项{fold_hint}（点击条目自动定位主表并展示中文语境）")
+                self.tr(f"高优先待核查 {high_cnt} 项{fold_hint}")
             )
         elif active_items:
             self.queue_summary_label.setText(
@@ -2632,14 +2525,23 @@ class SubtitleReviewInterface(QWidget):
             InfoBar.success(self.tr("已加入漏句"), self.tr("已按时间轴插入字幕表"), duration=2500, parent=self)
 
     def refresh_shadow_diagnostics(self, *, notify_if_missing: bool = True) -> None:
-        """Load persisted Shadow ASRVerifier report or run fast static Shadow check (read-only)."""
+        """Request a read-only refresh without blocking the editor."""
         sub_path = self.workspace.subtitle_path
         if not sub_path:
             if notify_if_missing:
                 InfoBar.warning(self.tr("异常核查"), self.tr("请先加载对应的字幕文件"), parent=self)
             return
-        shadow = self.project_service.load_or_run_shadow_verifier()
-        self._loaded_verifier_path = sub_path
+        self._notify_shadow |= notify_if_missing
+        self._shadow_jobs.request(force=True)
+
+    def _on_shadow_result(self, shadow, error):
+        notify_if_missing, show = self._notify_shadow, self._show_shadow_when_ready
+        self._notify_shadow = self._show_shadow_when_ready = False
+        if self._is_tab_sleeping() or not (notify_if_missing or show):
+            return
+        if error:
+            InfoBar.warning(self.tr("异常核查"), error, parent=self)
+            return
         if not shadow.has_reliable_evidence or shadow.report is None:
             if notify_if_missing:
                 InfoBar.info(
@@ -2650,7 +2552,9 @@ class SubtitleReviewInterface(QWidget):
                 )
             self._refresh_queue()
             return
-        if notify_if_missing:
+        if show:
+            self.open_shadow_verifier_dialog()
+        elif notify_if_missing:
             InfoBar.success(
                 self.tr("异常核查已刷新"),
                 self.tr(f"已加载 {shadow.evidence_count} 条 Shadow 诊断记录（已自动按风险分级并折叠低风险项）"),
@@ -2665,8 +2569,8 @@ class SubtitleReviewInterface(QWidget):
             InfoBar.warning(self.tr("异常核查"), self.tr("请先加载对应的字幕文件"), parent=self)
             return
         if self.workspace.shadow_report is None:
+            self._show_shadow_when_ready = True
             self.refresh_shadow_diagnostics(notify_if_missing=True)
-        if self.workspace.shadow_report is None:
             return
         self.dialog_coordinator.open_shadow_verifier_dialog(
             on_locate=self.locate_subtitle_at,
@@ -3904,11 +3808,18 @@ class SubtitleReviewInterface(QWidget):
             InfoBar.success(self.tr("已标记复核"), self.tr(f"已清除 {updated} 行复核提示"), duration=1500, parent=self)
 
     def retranslate_untranslated_rows(self) -> None:
+        if self.is_processing:
+            return
+        self._commit_subtitle_editor()
         rows = sorted(self.model.review_groups()["untranslated"])
         if rows:
-            self.retranslate_selected_rows(rows)
+            resume_keys = self.model.translation_resume_keys(rows)
+            if resume_keys:
+                self.retranslate_selected_rows(rows, resume_keys=resume_keys)
+            else:
+                self.retranslate_selected_rows(rows)
 
-    def retranslate_selected_rows(self, rows) -> None:
+    def retranslate_selected_rows(self, rows, *, resume_keys=()) -> None:
         if self.is_processing or not self.model._data:
             return
         self._commit_subtitle_editor()
@@ -3919,7 +3830,9 @@ class SubtitleReviewInterface(QWidget):
         self._retranslate_rejected_count = 0
         self.task_progress.begin(self.tr(f"准备补翻 {len(rows)} 条字幕"))
         try:
-            worker = RetranslateRowsThread.for_workspace(self.workspace, rows, self._resolve_audition_media())
+            worker = RetranslateRowsThread.for_workspace(
+                self.workspace, rows, self._resolve_audition_media(), resume_keys=resume_keys,
+            )
             worker.progress.connect(self._on_retranslate_progress)
             worker.row_updated.connect(self._on_retranslate_row_updated)
             worker.finished.connect(self._on_retranslate_finished)
@@ -4238,7 +4151,7 @@ class SubtitleReviewInterface(QWidget):
         # project_loaded already refreshed an active editor. A hidden page will
         # load diagnostics when Home switches to it and calls on_activated().
         if not self._is_tab_sleeping():
-            self._start_async_shadow_refresh(str(file_path))
+            self._shadow_jobs.request()
         return True
 
     def save_current_subtitle(
@@ -4513,7 +4426,7 @@ class SubtitleReviewInterface(QWidget):
                 cfg_item.valueChanged.disconnect(slot)
             except TypeError:
                 pass
-        self._stop_shadow_worker()
+        self._shadow_jobs.stop()
         self._stop_comparison()
         if self._local_worker is not None:
             self._local_worker.stop()

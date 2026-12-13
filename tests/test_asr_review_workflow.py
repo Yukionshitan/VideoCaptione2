@@ -22,6 +22,8 @@ from app.common.config import cfg
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
 from app.core.subtitle_processor.review_assistant import CandidateComparisonResult
 from app.core.subtitle_processor.translation_state import ProjectTranslationState
+from app.core.subtitle_workspace import SubtitleWorkspace
+from app.thread.review_threads import ShadowVerifierJobs, ShadowVerifierThread
 from app.view.home_interface import HomeInterface
 
 
@@ -50,6 +52,55 @@ class _IsolatedCase(unittest.TestCase):
 
 
 class ASRReviewWorkflowTests(_IsolatedCase):
+    def test_shared_shadow_refresh_coalesces_and_drops_stale_projects(self):
+        ws = SubtitleWorkspace()
+        ws.subtitle_path = "example.srt"
+        jobs = ShadowVerifierJobs.for_workspace(ws)
+        self.assertIs(jobs, ShadowVerifierJobs.for_workspace(ws))
+        result = SimpleNamespace(has_reliable_evidence=True, report=SimpleNamespace(evidence=[]))
+        key = (ws.project_generation, ws.subtitle_path, None)
+        with patch.object(ws.project_service, "shadow_input_key", return_value=key) as inputs, patch.object(
+            ShadowVerifierThread, "start",
+        ) as start:
+            jobs.request()
+            jobs.request()
+            start.assert_called_once()
+            first = jobs.worker
+            inputs.return_value = (*key, "ids-bound")
+            first.ready.emit(result)
+            self.assertIsNone(ws.shadow_report)
+            self.assertEqual(start.call_count, 2)
+            second = jobs.worker
+            first.ready.emit(result)
+            self.assertIs(jobs.worker, second)
+            second.ready.emit(result)
+            self.assertIs(ws.shadow_report, result.report)
+            jobs.request()
+            self.assertEqual(start.call_count, 2)
+            jobs.request(force=True)
+            late = jobs.worker
+            ws.reset_review_ephemera()
+            late.ready.emit(result)
+            self.assertIsNone(ws.shadow_report)
+
+    def test_auto_advance_does_not_wait_for_acoustic_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = Path(tmp) / "demo.srt"
+            sub.write_text("1\n00:00:00,000 --> 00:00:02,000\nどうぞ。\n", encoding="utf-8")
+            home = HomeInterface()
+            self._widgets.append(home)
+            jobs = home.asr_review_interface._shadow_jobs
+            self.assertIs(jobs, home.subtitle_review_interface._shadow_jobs)
+            with patch.object(ShadowVerifierThread, "start") as start, patch.object(
+                home, "_start_stage",
+            ) as launch, patch.object(home.subtitle_workspace.project_service, "load_or_run_shadow_verifier") as sync:
+                home.asr_review_interface.enter_from_transcription(str(sub), "", mode="smart")
+                start.assert_called_once()
+                launch.assert_called_once()
+                sync.assert_not_called()
+                self.assertIsNotNone(jobs.worker)
+                jobs.stop()
+
     def test_timing_repair_batches_queue_refresh_and_revises_each_changed_row(self):
         home = HomeInterface()
         self._widgets.append(home)

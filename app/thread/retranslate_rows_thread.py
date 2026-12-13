@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import threading
 import time
 
 from PyQt5.QtCore import pyqtSignal
@@ -18,7 +17,8 @@ from app.core.subtitle_processor.translate import (
     TranslatorFactory,
     TranslatorType,
 )
-from app.core.subtitle_processor.translation_context import ProjectTranslationContext
+from app.core.subtitle_processor.translation_alignment import TranslationRow, assess_sequence_risks
+from app.core.subtitle_processor.translation_context import ProjectTranslationContext, with_auto_glossary
 from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
 from app.core.task_factory import TaskFactory
 from app.core.utils.cancellation import check_cancelled
@@ -44,6 +44,8 @@ class RetranslateRowsThread(CancellableThread):
         custom_prompt_text: str | None = None,
         *,
         verified_glossary=(),
+        glossary_version: str = "",
+        resume_keys=(),
         cast_pairs=(),
         project_hint: str = "",
         project_generation: int | None = None,
@@ -52,6 +54,13 @@ class RetranslateRowsThread(CancellableThread):
         super().__init__()
         self.rows = sorted(set(rows))
         self.snapshot = snapshot
+        # A successful translation supersedes failures and translation-specific warnings.
+        # Identify existing source-only alerts once, including runs spanning several batches.
+        keys = list(snapshot)
+        self._source_notes = {
+            keys[pos]: tuple(risk.message for risk in risks if risk.column == "original_subtitle")
+            for pos, risks in assess_sequence_risks(list(snapshot.values())).items()
+        }
         self.subtitle_config = subtitle_config
         self.custom_prompt_text = (
             subtitle_config.custom_prompt_text
@@ -59,6 +68,9 @@ class RetranslateRowsThread(CancellableThread):
             else custom_prompt_text
         )
         self.verified_glossary = tuple(verified_glossary)
+        self.glossary_version = glossary_version
+        self.resume_keys = frozenset(resume_keys)
+        self._resumed: dict[str, TranslationRow] = {}
         self.cast_pairs = tuple(cast_pairs or ())
         self.project_hint = str(project_hint or "")
         self.project_generation = project_generation
@@ -66,14 +78,17 @@ class RetranslateRowsThread(CancellableThread):
         self.translator = None
 
     @classmethod
-    def for_workspace(cls, workspace: SubtitleWorkspace, rows: list[int], media_path: str | None):
+    def for_workspace(cls, workspace: SubtitleWorkspace, rows: list[int], media_path: str | None, *, resume_keys=()):
         source = workspace.subtitle_path
         subtitle_config = TaskFactory.create_subtitle_task(file_path=source or "subtitle.srt").subtitle_config
         project_lang = workspace.effective_target_language()
         if project_lang:
             subtitle_config.target_language = project_lang
         context, _ = ProjectTranslationContext.load(source, media_path)
-        prompt = context.compile_prompt_text() if context.exists_on_disk else workspace.custom_prompt_text
+        base = context.compile_prompt_text() if context.exists_on_disk else workspace.base_prompt_text
+        prompt = with_auto_glossary(base, workspace.auto_glossary_prompt)
+        if resume_keys:
+            resume_keys = workspace.model.translation_resume_keys(rows).intersection(resume_keys)
         project_label = context.project_label if context.exists_on_disk else ""
         write_guards = workspace.capture_write_guards(rows)
         return cls(
@@ -81,6 +96,8 @@ class RetranslateRowsThread(CancellableThread):
             deepcopy(workspace.model._data),
             subtitle_config,
             prompt,
+            resume_keys=resume_keys,
+            glossary_version=context.glossary_version() if context.exists_on_disk else "",
             verified_glossary=[(entry.source, entry.target) for entry in context.verified_glossary()],
             cast_pairs=context.effective_cast_pairs() if context.exists_on_disk else (),
             project_hint="\n".join(filter(None, (source, media_path, project_label))),
@@ -102,27 +119,27 @@ class RetranslateRowsThread(CancellableThread):
             )
             if live_key is None:
                 return False
-            workspace.model.update_data(
-                {live_key: translated},
-                clean_corrections=self.subtitle_config.need_remove_punctuation,
-                target_language=self.subtitle_config.target_language,
-                verified_glossary=self.verified_glossary,
-            )
-            workspace.dirty = True
-            return True
-
-        original = self.snapshot.get(key)
-        if (
-            workspace.project_generation != self.project_generation
-            or original is None
-            or workspace.model._data.get(key) != original
-        ):
+        else:
+            live_key = key
+            original = self.snapshot.get(key)
+            if (
+                workspace.project_generation != self.project_generation
+                or original is None
+                or original.get("review_status") == "frozen"
+                or workspace.model._data.get(key) != original
+            ):
+                return False
+        # The guard covers text, status and revisions. A dismissal or a rejected
+        # correction can also change eligibility without changing any text.
+        if key in self.resume_keys and live_key not in workspace.model.translation_resume_keys([int(live_key) - 1]):
             return False
         workspace.model.update_data(
-            {key: translated},
+            {live_key: translated},
+            resumed_rows={live_key: self._resumed.get(key)},
             clean_corrections=self.subtitle_config.need_remove_punctuation,
             target_language=self.subtitle_config.target_language,
             verified_glossary=self.verified_glossary,
+            retain_notes=self._source_notes.get(key, ()),
         )
         workspace.dirty = True
         return True
@@ -152,105 +169,21 @@ class RetranslateRowsThread(CancellableThread):
 
             service = cfg_sub.translator_service or TranslatorServiceEnum.OPENAI
             self.progress.emit(0, f"正在补翻 {total} 条字幕")
-            if service == TranslatorServiceEnum.OPENAI:
-                base_url, api_key = normalize_llm_credentials(cfg_sub.base_url, cfg_sub.api_key)
-                model = (cfg_sub.llm_model or "").strip() or "gpt-4o-mini"
-                self.translator = OpenAITranslator(
-                    thread_num=max(1, cfg_sub.thread_num),
-                    batch_num=max(1, cfg_sub.batch_size),
-                    target_language=cfg_sub.target_language or "简体中文",
-                    model=model,
-                    custom_prompt=self.custom_prompt_text or "",
-                    is_reflect=cfg_sub.need_reflect,
-                    skip_failed=True,
-                    use_cache=False,
-                    base_url=base_url,
-                    api_key=api_key,
-                    verified_glossary=list(self.verified_glossary),
-                    source_is_final=True,
-                    cast_pairs=list(self.cast_pairs),
-                    project_hint=self.project_hint,
-                )
-                if total == 1:
-                    row = valid_rows[0]
-                    before = [s for s in sources[max(0, row - 2):row] if s]
-                    after = [s for s in sources[row + 1:row + 3] if s]
-                    started = time.perf_counter()
-                    try:
-                        self._publish_translation(
-                            keys[row], self.translator._translate_single(sources[row], before, after)
-                        )
-                    finally:
-                        self.translator.log_metrics(started)
-                    self.progress.emit(100, "已补翻 1 条字幕")
-                    self.finished.emit(1)
-                    return
-            else:
-                translator_map = {
-                    TranslatorServiceEnum.DEEPLX: TranslatorType.DEEPLX,
-                    TranslatorServiceEnum.GOOGLE: TranslatorType.GOOGLE,
-                }
-                if service not in translator_map:
-                    raise ValueError(f"当前翻译服务不支持局部补翻：{service}")
-                self.translator = TranslatorFactory.create_translator(
-                    translator_type=translator_map[service],
-                    thread_num=max(1, cfg_sub.thread_num),
-                    batch_num=max(1, cfg_sub.batch_size),
-                    skip_failed=True,
-                    target_language=cfg_sub.target_language or "简体中文",
-                    use_cache=False,
-                    deeplx_endpoint=cfg_sub.deeplx_endpoint,
-                )
-
-            segments = ASRData(
-                [
-                    ASRDataSeg(
-                        source,
-                        self.snapshot[key]["start_time"],
-                        self.snapshot[key]["end_time"],
-                        segment_id=key,
-                    )
-                    for key, source in zip(keys, sources)
-                    if source and (service == TranslatorServiceEnum.OPENAI or key in active_ids)
-                ]
-            )
+            resume = active_ids.intersection(self.resume_keys) if service == TranslatorServiceEnum.OPENAI else set()
             published_ids = set()
-            if service == TranslatorServiceEnum.OPENAI:
-                keys_by_row = {
-                    str(i): seg.segment_id
-                    for i, seg in enumerate(segments, 1)
-                    if seg.segment_id in active_ids
-                }
-                completed_rows = set()
-                progress_lock = threading.Lock()
-
-                def publish_batch(results):
-                    self.cancel_token.check()
-                    with progress_lock:
-                        for row_key, translation in results.items():
-                            key = keys_by_row.get(row_key)
-                            if key is not None and translation:
-                                self._publish_translation(key, translation)
-                                published_ids.add(key)
-                        completed_rows.update(keys_by_row.keys() & results.keys())
-                        count = len(completed_rows)
-                        self.progress.emit(min(99, count * 100 // total), f"已处理 {count}/{total} 条")
-
-                self.translator.update_callback = publish_batch
-                translated_data = self.translator.translate_subtitle(segments, selected_keys=keys_by_row)
-            else:
-                translated_data = self.translator.translate_subtitle(segments)
-            check_cancelled()
             failure_notes = {}
-            for seg in translated_data.segments:
-                if seg.segment_id not in active_ids:
+            for group, recovering in ((resume, True), (active_ids - resume, False)):
+                if not group:
                     continue
-                if seg.translated_text:
-                    if seg.segment_id not in published_ids:
-                        self._publish_translation(seg.segment_id, seg.translated_text)
-                    published_ids.add(seg.segment_id)
-                else:
-                    failure_notes[seg.segment_id] = seg.translation_note or "未返回译文"
+                self.cancel_token.check()
+                self.translator = self._make_translator(service, recovering)
+                try:
+                    self._translate_group(
+                        keys, sources, group, service, recovering, total, published_ids, failure_notes,
+                    )
+                finally:
+                    self.translator.stop()
+                    self.translator = None
             count = len(published_ids)
             if count < total:
                 missing_ids = [key for key in keys if key in active_ids and key not in published_ids]
@@ -264,9 +197,106 @@ class RetranslateRowsThread(CancellableThread):
             detail = truncate_preview(str(exc), 260)
             retranslate_logger.warning("字幕补翻未完成：%s", detail)
             self.error.emit(detail)
-        finally:
-            if self.translator is not None:
-                self.translator.stop()
+
+    def _make_translator(self, service, recovering):
+        cfg = self.subtitle_config
+        common = dict(
+            thread_num=max(1, cfg.thread_num),
+            batch_num=max(1, cfg.batch_size),
+            target_language=cfg.target_language or "简体中文",
+            skip_failed=True,
+            use_cache=bool(recovering and cfg.use_cache),
+        )
+        if service == TranslatorServiceEnum.OPENAI:
+            base_url, api_key = normalize_llm_credentials(cfg.base_url, cfg.api_key)
+            return OpenAITranslator(
+                **common, model=(cfg.llm_model or "").strip() or "gpt-4o-mini",
+                custom_prompt=self.custom_prompt_text or "", is_reflect=cfg.need_reflect,
+                base_url=base_url, api_key=api_key, verified_glossary=list(self.verified_glossary),
+                glossary_version=self.glossary_version, source_is_final=not recovering,
+                cast_pairs=list(self.cast_pairs), project_hint=self.project_hint, enable_l3_review=True,
+            )
+        choices = {
+            TranslatorServiceEnum.DEEPLX: TranslatorType.DEEPLX,
+            TranslatorServiceEnum.GOOGLE: TranslatorType.GOOGLE,
+        }
+        if service not in choices:
+            raise ValueError(f"当前翻译服务不支持局部补翻：{service}")
+        return TranslatorFactory.create_translator(
+            **common, translator_type=choices[service], deeplx_endpoint=cfg.deeplx_endpoint,
+        )
+
+    def _translate_group(self, keys, sources, group, service, recovering, total, published, failures):
+        llm = service == TranslatorServiceEnum.OPENAI
+        if llm and not recovering and total == 1:
+            key = next(iter(group))
+            row = keys.index(key)
+            before = [s for s in sources[max(0, row - 2):row] if s]
+            after = [s for s in sources[row + 1:row + 3] if s]
+            started = time.perf_counter()
+            try:
+                text = self.translator._translate_single(sources[row], before, after)
+                if text and text.strip():
+                    self._publish_translation(key, text)
+                    published.add(key)
+            finally:
+                self.translator.log_metrics(started)
+            return
+
+        entries = []
+        for key, source in zip(keys, sources):
+            if not source or (not llm and key not in group):
+                continue
+            row = self.snapshot[key]
+            if recovering and row.get("review_status") == "ignored":
+                continue
+            seg = ASRDataSeg(
+                source, row["start_time"], row["end_time"],
+                segment_id=(row.get("segment_id") or key) if recovering else key,
+            )
+            entries.append((key, seg))
+        # ASRData sorts by time. Use the same stable order for editor keys and request IDs.
+        entries.sort(key=lambda entry: entry[1].start_time)
+        segments = ASRData([seg for _, seg in entries])
+        keys_by_row = {
+            str(i): key for i, (key, _) in enumerate(entries, 1) if key in group
+        }
+        if llm:
+            completed = set()
+            offset = len(published)
+
+            def publish_batch(results):
+                self.cancel_token.check()
+                for row_key, result in results.items():
+                    key = keys_by_row.get(row_key)
+                    if key is None:
+                        continue
+                    completed.add(key)
+                    text = result.translation if isinstance(result, TranslationRow) else result
+                    if text and key not in published:
+                        if recovering and isinstance(result, TranslationRow):
+                            self._resumed[key] = result
+                        self._publish_translation(key, text)
+                        published.add(key)
+                count = offset + len(completed)
+                self.progress.emit(min(99, count * 100 // total), f"已处理 {count}/{total} 条")
+
+            self.translator.row_result_callback = publish_batch
+            translated = self.translator.translate_subtitle(segments, selected_keys=keys_by_row)
+        else:
+            translated = self.translator.translate_subtitle(segments)
+        check_cancelled()
+        for index, seg in enumerate(translated.segments, 1):
+            key = keys_by_row.get(str(index)) if recovering else seg.segment_id
+            if key not in group or key in published:
+                continue
+            if seg.translated_text:
+                if recovering:
+                    self._resumed[key] = TranslationRow(seg.corrected_text, seg.translated_text, seg.translation_note)
+                self._publish_translation(key, seg.translated_text)
+                published.add(key)
+            else:
+                failures[key] = seg.translation_note or "未返回译文"
 
     def _publish_translation(self, key, text):
         self.cancel_token.check()

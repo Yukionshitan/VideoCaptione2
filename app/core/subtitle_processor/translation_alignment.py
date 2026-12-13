@@ -19,6 +19,19 @@ from app.core.bk_asr.asr_data import (
 from app.core.bk_asr.hallucination_phrases import looks_looping
 
 
+def is_failed_translation(row, error=None) -> bool:
+    """Recognize failed requests after reload, without treating intentional skips as failures."""
+    if (row.get("translated_subtitle") or "").strip():
+        return False
+    lines = (row.get("translation_note") or "").splitlines()
+    if any(line.startswith("翻译失败已跳过") for line in lines):
+        return True
+    return (error or {}).get("stage") == "translate" and not (
+        any(line.startswith("已跳过翻译") for line in lines)
+        or str(error.get("reason") or "").startswith("已跳过翻译")
+    )
+
+
 class TranslationRow(NamedTuple):
     corrected_text: str
     translation: str
@@ -65,6 +78,7 @@ class RowIssue(NamedTuple):
 
 _KANA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
 _JAPANESE = re.compile(r"[ぁ-んァ-ヺ]")
+_JAPANESE_IN_ZH_TRANSLATION = re.compile(r"[ぁ-んァ-ヺー]")
 _CHINESE_TARGET = re.compile(r"中文|汉语|漢語|Chinese|^zh(?:$|[-_])", re.I)
 
 
@@ -410,15 +424,15 @@ def assess_content_risks(
                     message="译文与原文高度一致，疑似漏翻（若为专名/片名/缩写可标记已复核）",
                 )
             )
-        elif _CHINESE_TARGET.search(target_language or "") and _JAPANESE.search(tr):
+        elif _CHINESE_TARGET.search(target_language or "") and _JAPANESE_IN_ZH_TRANSLATION.search(tr):
             unchecked = tr
             for term, approved in glossary_pairs:
                 if term in src or term in effective_src:
                     unchecked = unchecked.replace(approved, "")
-            if _JAPANESE.search(unchecked):
+            if _JAPANESE_IN_ZH_TRANSLATION.search(unchecked):
                 row_flags.append(RiskFlag(
                     code="kana_in_chinese_translation", tier="L2", column="translation",
-                    message="中文译文中含日文假名，请核对人名写法或漏译片段",
+                    message="中文译文中含日文假名或片假名长音符，请核对人名写法或漏译片段",
                 ))
 
         # 3. Verified glossary consistency check
@@ -644,7 +658,12 @@ def apply_sequence_risk_notes(
 def high_confidence_l3_candidates(risks: Dict[int, List[RiskFlag]]) -> List[int]:
     """Select only high-confidence L2 flagged positions eligible for optional L3 targeted review."""
     candidates = []
-    high_codes = {"glossary_mismatch", "fragment_correction", "suspected_untranslated"}
+    high_codes = {
+        "glossary_mismatch",
+        "fragment_correction",
+        "suspected_untranslated",
+        "kana_in_chinese_translation",
+    }
     for pos, row_flags in sorted(risks.items()):
         if len(row_flags) >= 2 or any(flag.code in high_codes for flag in row_flags):
             candidates.append(pos)

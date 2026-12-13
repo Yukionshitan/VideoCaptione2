@@ -1167,8 +1167,8 @@ class SubtitleInterface(QWidget):
         if self.isVisible() or not self._delegate_review_to_parent:
             self.save_current_subtitle(notify=True)
 
-    def _apply_project_context(self, ctx):
-        self.custom_prompt_text = ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
+    def _apply_project_context(self, _ctx):
+        # ProjectService has already installed the project prompt and the saved glossary.
         self._update_prompt_button_style()
 
     def show_prompt_dialog(self):
@@ -1261,7 +1261,7 @@ class SubtitleInterface(QWidget):
             self.subtitle_optimization_thread.skipped_summary.connect(self._on_subtitle_skipped_summary)
             self.subtitle_optimization_thread.error.connect(self.on_subtitle_optimization_error)
             self.subtitle_optimization_thread.cancelled.connect(self.on_subtitle_optimization_cancelled)
-            self.subtitle_optimization_thread.set_custom_prompt_text(self.custom_prompt_text)
+            self.subtitle_optimization_thread.set_custom_prompt_text(self.workspace.base_prompt_text)
             self.subtitle_optimization_thread.start()
         except Exception as error:
             self.on_subtitle_optimization_error(str(error))
@@ -1431,6 +1431,9 @@ class SubtitleInterface(QWidget):
         if getattr(worker, "saved_state_snapshot", None) is not None:
             self._state_snapshot = worker.saved_state_snapshot
             self.project_service.note_pipeline_output(output_path)
+            if isinstance(getattr(worker, "auto_glossary_prompt", None), str):
+                self.workspace.auto_glossary_prompt = worker.auto_glossary_prompt
+                self._update_prompt_button_style()
         if output_path:
             self.workspace.work_output_path = output_path
             self.workspace.publish_output_path = self.project_service.resolve_save_target(publish=True) or output_path
@@ -2311,11 +2314,18 @@ class SubtitleInterface(QWidget):
             )
 
     def retranslate_untranslated_rows(self):
+        if self.is_processing:
+            return
+        self._commit_subtitle_editor()
         rows = sorted(self.model.review_groups()["untranslated"])
         if rows:
-            self.retranslate_selected_rows(rows)
+            resume_keys = self.model.translation_resume_keys(rows)
+            if resume_keys:
+                self.retranslate_selected_rows(rows, resume_keys=resume_keys)
+            else:
+                self.retranslate_selected_rows(rows)
 
-    def retranslate_selected_rows(self, rows):
+    def retranslate_selected_rows(self, rows, *, resume_keys=()):
         """使用前后句语境局部重新翻译选中行"""
         if self.is_processing or not self.model._data:
             return
@@ -2328,7 +2338,9 @@ class SubtitleInterface(QWidget):
         self._retranslate_rejected_count = 0
         self.task_progress.begin(self.tr(f"准备补翻 {len(rows)} 条字幕"))
         try:
-            worker = RetranslateRowsThread.for_workspace(self.workspace, rows, self._resolve_audition_media())
+            worker = RetranslateRowsThread.for_workspace(
+                self.workspace, rows, self._resolve_audition_media(), resume_keys=resume_keys,
+            )
             self.retranslate_thread = worker
             worker.progress.connect(self.on_subtitle_optimization_progress)
             worker.row_updated.connect(self._on_retranslate_row_updated)

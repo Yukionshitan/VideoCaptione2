@@ -29,6 +29,7 @@ from app.core.bk_asr.asr_data import (
 from app.core.subtitle_processor.errors import stage_display_name
 from app.core.subtitle_processor.translation_alignment import (
     assess_content_risks,
+    is_failed_translation,
     make_translation_row,
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
@@ -285,11 +286,29 @@ class SubtitleTableModel(QAbstractTableModel):
             return "success"
         return ""
 
+    def translation_resume_keys(self, rows):
+        """Only the bulk fill action may reopen correction for untouched failed rows."""
+        keys = set()
+        for index in rows:
+            key = str(index + 1)
+            row = self._data.get(key) or {}
+            if (
+                is_failed_translation(row, self._row_errors.get(key))
+                and row.get("review_status") in (None, "", "pending")
+                and row.get("edit_origin") in (None, "", "llm", "asr")
+                and row.get("correction_decision") in (None, "", "pending")
+                and not row.get("corrected_text")
+                and not row.get("source_gap_id")
+            ):
+                keys.add(key)
+        return keys
+
     def review_groups(self) -> dict[str, set[int]]:
         """Collect row indices once for both the counters and the active filter."""
         groups = {"failed": set(self.failed_row_indices()), "flagged": set(), "corrected": set()}
         empty = set()
         gaps = set()
+        has_translation = False
         for key, seg in self._data.items():
             row = int(key) - 1
             if seg.get("review_status") == "ignored":
@@ -300,9 +319,11 @@ class SubtitleTableModel(QAbstractTableModel):
                 groups["corrected"].add(row)
             if not (seg.get("translated_subtitle") or "").strip():
                 empty.add(row)
-                if seg.get("source_gap_id"):
+                if seg.get("source_gap_id") or is_failed_translation(seg, self._row_errors.get(key)):
                     gaps.add(row)
-        groups["untranslated"] = empty if len(empty) < len(self._data) else gaps
+            else:
+                has_translation = True
+        groups["untranslated"] = empty if has_translation else gaps
         return groups
 
     def review_counts(self, groups=None) -> dict:
@@ -361,10 +382,15 @@ class SubtitleTableModel(QAbstractTableModel):
             if not seg or not seg.get("corrected_text"):
                 continue
             seg.pop("corrected_text", None)
+            seg["correction_decision"] = "rejected"
             current_src = seg.get("original_subtitle", "")
             basis_hash = seg.get("basis_text_hash", "")
             was_proposed = seg.get("translation_basis") == "proposed_correction"
             has_tr = bool((seg.get("translated_subtitle") or "").strip())
+            if not has_tr:
+                # The selected wording was explicitly confirmed, even if the
+                # failed translation is filled after a save and reload.
+                seg["edit_origin"] = "user_requested"
             if has_tr and (was_proposed or is_translation_basis_mismatched(current_src, basis_hash)):
                 mismatched += 1
                 seg["review_status"] = "pending"
@@ -642,6 +668,8 @@ class SubtitleTableModel(QAbstractTableModel):
         tr_text = str(translated_text or "").strip()
         if not src or not tr_text:
             return False
+        if bool(cfg.needs_remove_punctuation.value):
+            tr_text = trim_subtitle_ending(tr_text)
         segment.pop("corrected_text", None)
         segment.pop("translation_note", None)
         self._row_errors.pop(row_key, None)
@@ -699,7 +727,10 @@ class SubtitleTableModel(QAbstractTableModel):
             return Qt.NoItemFlags
         return Qt.ItemIsEditable | Qt.ItemIsEnabled | Qt.ItemIsSelectable
 
-    def update_data(self, new_data, *, clean_corrections=False, target_language=None, verified_glossary=()):
+    def update_data(
+        self, new_data, *, clean_corrections=False, target_language=None, verified_glossary=(),
+        retain_notes=(), resumed_rows=None,
+    ):
         """更新字幕数据"""
         updated_rows = set()
 
@@ -707,7 +738,17 @@ class SubtitleTableModel(QAbstractTableModel):
         for key, value in new_data.items():
             if key in self._data:
                 self._data[key]["translated_subtitle"] = value
-                if clean_corrections and self._data[key].get("corrected_text"):
+                resumed = (resumed_rows or {}).get(key)
+                if resumed and resumed.translation_basis != "source":
+                    proposal = (resumed.corrected_text or "").strip()
+                    source = (self._data[key].get("original_subtitle") or "").strip()
+                    if clean_corrections:
+                        proposal = trim_subtitle_ending(proposal)
+                        source = trim_subtitle_ending(source)
+                    if proposal and proposal != source:
+                        self._data[key]["corrected_text"] = proposal
+                        self._data[key]["correction_decision"] = "pending"
+                elif clean_corrections and self._data[key].get("corrected_text"):
                     self._data[key]["corrected_text"] = trim_subtitle_ending(self._data[key]["corrected_text"])
                 effective_src = (
                     self._data[key].get("corrected_text")
@@ -729,7 +770,10 @@ class SubtitleTableModel(QAbstractTableModel):
                 elif self._data[key].get("edit_origin") not in ("user_requested", "user_edited"):
                     self._data[key]["edit_origin"] = "llm"
                 self._data[key]["review_status"] = "pending"
-                self._data[key].pop("translation_note", None)
+                previous = self._data[key].pop("translation_note", "") or ""
+                notes = [line for line in previous.splitlines() if line in retain_notes or is_manual_review_flag(line)]
+                if resumed and resumed.review_note:
+                    notes.extend(resumed.review_note.splitlines())
                 if target_language:
                     self._data[key]["translation_language"] = target_language
                     source = self._data[key].get("original_subtitle", "")
@@ -737,9 +781,9 @@ class SubtitleTableModel(QAbstractTableModel):
                     risks = assess_content_risks(
                         [source], {0: checked}, target_language, verified_glossary=verified_glossary,
                     )
-                    notes = [flag.message for flag in risks.get(0, ()) if flag.requires_review]
-                    if notes:
-                        self._data[key]["translation_note"] = "\n".join(notes)
+                    notes.extend(flag.message for flag in risks.get(0, ()) if flag.requires_review)
+                if notes:
+                    self._data[key]["translation_note"] = "\n".join(dict.fromkeys(notes))
                 self._row_errors.pop(key, None)
                 self._bump_row_revision(self._data[key], kind="translation", emit_signal=False)
                 row = int(key) - 1

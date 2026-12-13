@@ -23,7 +23,7 @@ from app.common.config import cfg
 from app.core.bk_asr.asr_data import (
     ASRData, BASIS_STATUS_MISMATCH, BASIS_STATUS_SOURCE_CHANGED, compute_basis_status, compute_basis_text_hash,
 )
-from app.core.bk_asr.asr_evidence import ASREvidenceTrack, load_project_evidence, project_evidence_path
+from app.core.bk_asr.asr_evidence import ASREvidenceTrack, project_evidence_path
 from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
 from app.core.bk_asr.hallucination_audit import unresolved_verification_regions
 from app.core.bk_asr.asr_verifier import (
@@ -63,6 +63,7 @@ from app.core.subtitle_processor.translation_state import (
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import clean_subtitle_stem
 from app.core.utils.atomic_io import restore_file, snapshot_file
+from app.core.utils.cancellation import check_cancelled
 from app.core.utils.get_subtitle_style import get_subtitle_style
 from app.core.utils.logger import setup_logger
 from app.core.utils.video_utils import is_audio_only_media
@@ -143,6 +144,10 @@ def _file_stamp(path: Path):
     except FileNotFoundError:
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _evidence_stamp(path: Path):
+    return path, _file_stamp(path), _file_stamp(Path(str(path) + ".bak"))
 
 
 def _subtitle_inputs(file_path: str) -> tuple:
@@ -276,7 +281,7 @@ class ProjectService:
         media = media_path or self.resolve_media_path(persist_to_workspace=False)
         path, *_ = project_evidence_path(self.workspace.subtitle_path, media)
         try:
-            stamp = (path, _file_stamp(path), _file_stamp(Path(str(path) + ".bak")))
+            stamp = _evidence_stamp(path)
         except OSError:
             return None
         if stamp != self._relisten_evidence_stamp:
@@ -602,6 +607,12 @@ class ProjectService:
                 return str(candidate)
         return find_media(file_path, _load_recent_tasks)
 
+    def _set_translation_prompt(self, context, state):
+        ws = self.workspace
+        ws.base_prompt_text = context.compile_prompt_text() if context.exists_on_disk else cfg.custom_prompt_text.value
+        same_language = not state.target_language or not ws.target_language or state.target_language == ws.target_language
+        ws.auto_glossary_prompt = (state.auto_glossary_prompt or "") if same_language else ""
+
     def reuse_loaded_project(self, task: Any) -> bool:
         """Attach a task to the current project after checking the input files and disk revision."""
         workspace = self.workspace
@@ -634,6 +645,7 @@ class ProjectService:
         if sub_cfg is not None and getattr(sub_cfg, "need_translate", False) and getattr(sub_cfg, "target_language", None):
             lang = sub_cfg.target_language
             workspace.target_language = str(getattr(lang, "value", lang) or "").strip()
+        self._set_translation_prompt(context, state)
         workspace.project_context_loaded.emit(context)
         return True
 
@@ -729,13 +741,7 @@ class ProjectService:
             or str(target_language or "").strip()
             or task_lang
         )
-        base_prompt = ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
-        auto_glossary = (state.auto_glossary_prompt or "").strip()
-        self.workspace.custom_prompt_text = (
-            f"{base_prompt.strip()}\n\n{auto_glossary}"
-            if (base_prompt or "").strip() and auto_glossary and auto_glossary not in base_prompt
-            else (base_prompt or auto_glossary)
-        )
+        self._set_translation_prompt(ctx, state)
         # The diagnostics and model signals still reach their owners. Review views
         # rebuild once on project_loaded, after both the rows and metadata agree.
         self.workspace.replacing_project_rows = True
@@ -1055,7 +1061,10 @@ class ProjectService:
             records = sync_gap_records(self.workspace.gap_records, data.segments)
         remember_media(sub_path, media_path)
 
+        audio_changed = self.workspace.audition_media_path != media_path
         self.workspace.audition_media_path = media_path
+        if (audio_changed or project_changed) and self.workspace.shadow_report is not None:
+            self.workspace.set_shadow_report(None)
         if project_changed:
             was_dirty = self.workspace.dirty
             self.workspace.structural_edit_occurred.emit()
@@ -1064,20 +1073,25 @@ class ProjectService:
         if restored_rows is not None:
             self.workspace.gap_records = records or []
             self.model.update_all(restored_rows)
-        base_prompt = ctx.compile_prompt_text() if ctx.exists_on_disk else cfg.custom_prompt_text.value
-        auto_glossary = (state.auto_glossary_prompt or "").strip()
-        self.workspace.custom_prompt_text = (
-            f"{base_prompt.strip()}\n\n{auto_glossary}"
-            if (base_prompt or "").strip() and auto_glossary and auto_glossary not in base_prompt
-            else (base_prompt or auto_glossary)
-        )
+        self._set_translation_prompt(ctx, state)
         self.workspace.project_context_loaded.emit(ctx)
         self.workspace.relisten_cache_changed.emit()
+        if audio_changed or project_changed:
+            self.workspace.media_link_changed.emit()
         return LinkedMediaResult(
             media_path=media_path,
             context=ctx,
             project_changed=project_changed,
             restored_rows=restored_rows is not None,
+        )
+
+    def shadow_input_key(self):
+        """Snapshot the project and input identities, including a post-translation ID binding."""
+        sub = self.workspace.subtitle_path
+        media = self.resolve_media_path(persist_to_workspace=False)
+        path, *_ = project_evidence_path(sub, media)
+        return (
+            self.workspace.project_generation, sub, media, _evidence_stamp(path), audio_source_signature(sub, media),
         )
 
     @staticmethod
@@ -1089,52 +1103,58 @@ class ProjectService:
         """Thread-safe static Shadow ASRVerifier load/compute without touching Qt objects."""
         if not subtitle_path:
             return ShadowLoadResult(report=None, has_reliable_evidence=False)
+        evidence_path, *_ = project_evidence_path(subtitle_path, media_path)
+        initial_stamp = _evidence_stamp(evidence_path)
+        track = ASREvidenceTrack.load(evidence_path)
+        if track is None or not track.is_reliable_word_timing():
+            return ShadowLoadResult(report=None, has_reliable_evidence=False)
         report, _rep_path = load_project_shadow_verifier(subtitle_path, media_path)
         records = list(gap_records or ())
         if not records and Path(subtitle_path).is_file():
             records = list(load_gap_store(subtitle_path).get("records") or ())
-
-        track, _ev_path = load_project_evidence(subtitle_path, media_path)
-        if track is None or not track.is_reliable_word_timing():
-            return ShadowLoadResult(report=None, has_reliable_evidence=False)
 
         source = resolve_project_audio(subtitle_path, media_path)
         dialogue = source if source and source.audio_track == "bs_roformer" else None
         audio_signature = dialogue.signature() if dialogue else None
         same_audio = report is not None and report.telemetry.get("audio_source") == audio_signature
         same_policy = report is not None and report.telemetry.get("detector_policy_version") == DETECTOR_POLICY_VERSION
-        if same_audio and same_policy and report.matches_track(track):
+        reuse = same_audio and same_policy and report.matches_track(track)
+        if not reuse and same_audio and same_policy and any(cue.segment_id for cue in track.subtitle_projection.cues):
+            report.rebind_segment_ids_from_track(track)
+        if reuse or (same_audio and same_policy and report.matches_track(track)):
             report.gap_dedup_summary = deduplicate_against_gap_review(
                 report.evidence,
                 records,
                 audio_hash=report.audio_hash,
             )
-        elif same_audio and same_policy and report.matches_track_structure(track) and any(
-            cue.segment_id for cue in track.subtitle_projection.cues
-        ):
-            rebound = report.rebind_segment_ids_from_track(track)
-            report.gap_dedup_summary = deduplicate_against_gap_review(
-                report.evidence,
-                records,
-                audio_hash=report.audio_hash,
-            )
-            if rebound or report.projection_digest:
-                try:
-                    save_project_shadow_verifier(report, subtitle_path, media_path)
-                except OSError:
-                    pass
         else:
+            previous = report
             report = ASRVerifier().run_shadow(
                 track,
                 gap_records=records,
                 run_secondary=False,
-                wav_path=dialogue.path if dialogue else None,
+                vocal_wav_path=dialogue.path if dialogue else None,
             )
             report.telemetry["audio_source"] = audio_signature
+            if same_audio:
+                report.preserve_unchanged_ids(previous)
+
+        if not reuse:
+            check_cancelled()
             try:
-                save_project_shadow_verifier(report, subtitle_path, media_path)
-            except OSError:
-                pass
+                # Serialize only publication with the translation commit. A late
+                # scan must not replace the report already bound by that commit.
+                state_path, *_ = project_state_path(subtitle_path, media_path)
+                with project_file_lock(state_path):
+                    check_cancelled()
+                    current_path, *_ = project_evidence_path(subtitle_path, media_path)
+                    if _evidence_stamp(current_path) != initial_stamp:
+                        return ShadowLoadResult(report=None, has_reliable_evidence=False)
+                    if dialogue and dialogue.signature() != audio_signature:
+                        return ShadowLoadResult(report=None, has_reliable_evidence=False)
+                    save_project_shadow_verifier(report, subtitle_path, media_path)
+            except (OSError, StateConflictError) as exc:
+                logger.debug("无法保存后台诊断缓存：%s", exc)
 
         return ShadowLoadResult(
             report=report,

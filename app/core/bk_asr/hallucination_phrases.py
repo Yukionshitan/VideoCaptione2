@@ -18,6 +18,32 @@ _LOOP_PATTERNS = (
 )
 _TWO_CHAR_REPEAT_RE = re.compile(r"([^\s、。,.!?！？]{2})(?:[\s、。,.!?！？]*\1){4,}")
 _NORM_SENTENCE_LOOP_RE = re.compile(r"(.{4,40}?)\1{2,}")
+_DAKUTEN_MARKS = frozenset("\u3099\u309a\u309b\u309c\uff9e\uff9f")
+_DAKUTEN_RUN_RE = re.compile(r"[\u3099\u309a\u309b\u309c\uff9e\uff9f]{2,}")
+
+
+def has_garbled_unicode(text: str) -> bool:
+    """Detect corrupted decoder output: unassigned/replacement code points or standalone dakuten clusters.
+
+    Preserves legitimate single emphatic marks like ``あ゛`` while catching Whisper BPE
+    glitches such as ``ギリ゛ギリ゙゛゛゛`` or ``ギリ\\u3098゛゛リ゛リ゙゜``.
+    """
+    if not text:
+        return False
+    dakuten_count = 0
+    for ch in text:
+        if ch == "\ufffd":
+            return True
+        cat = unicodedata.category(ch)
+        if cat == "Cn":
+            return True
+        if cat == "Cc" and ch not in ("\t", "\n", "\r"):
+            return True
+        if ch in _DAKUTEN_MARKS:
+            dakuten_count += 1
+    if dakuten_count >= 3 or _DAKUTEN_RUN_RE.search(text):
+        return True
+    return False
 
 
 def looks_looping(text: str) -> bool:

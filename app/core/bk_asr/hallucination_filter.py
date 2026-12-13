@@ -6,7 +6,7 @@ import math
 import re
 
 from .asr_data import ASRDataSeg
-from .hallucination_phrases import load_phrase_catalog, looks_looping, normalize
+from .hallucination_phrases import has_garbled_unicode, load_phrase_catalog, looks_looping, normalize
 from .hallucination_settings import HallucinationConfig
 
 FILTER_VERSION = "whisper-evidence-v15"
@@ -432,6 +432,7 @@ def filter_hallucinations(
         if in_scope and isolated_greeting and (bad_timing or abnormal_duration):
             candidate = True
         entry.update({"known_phrase": known, "isolated_greeting": isolated_greeting,
+                      "garbled_unicode": has_garbled_unicode(item.get("text", "")),
                       "compression_ratio": item.get("compression_ratio"),
                       "high_compression": high_compression, "repetition_count": repeats[index],
                       "repeated": repeated, "supplementary_score": bonus, "total_score": round(score, 4),
@@ -512,6 +513,13 @@ def filter_hallucinations(
         ):
             verification_candidate = True
         elif (not silent_decode and not anomalous and entry["in_scope"]
+              and entry.get("garbled_unicode") and entry["bad_word_timing"]):
+            if verify_phrase is not None:
+                verification_candidate = True
+                unlisted_verification = True
+            elif not config.known_only and (context or entry["timing_score"] >= 6.0):
+                reason = "garbled_unicode_hallucination"
+        elif (not silent_decode and not anomalous and entry["in_scope"]
               and config.supplementary_signals and context
               and entry["bad_word_timing"] and entry["timing_score"] >= 10.0
               and entry["average_log_probability"] is not None
@@ -576,6 +584,8 @@ def filter_hallucinations(
                     if unlisted_verification
                     else "suspicious_known_phrase_unverified"
                 )
+        elif reason:
+            pass
         elif silent_decode:
             reason = "no_speech_and_low_confidence"
         elif anomalous:

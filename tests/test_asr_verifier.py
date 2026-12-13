@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from array import array
+from copy import deepcopy
+from unittest.mock import patch
 import math
 from pathlib import Path
 import sys
@@ -35,6 +37,8 @@ from app.core.bk_asr.asr_evidence import (
 from app.core.bk_asr.asr_verifier import (
     ASRVerifier,
     ASRVerifierConfig,
+    AnomalyCandidate,
+    _secondary_targets,
     SecondaryVerificationResult,
     compute_kana_similarity,
 )
@@ -98,6 +102,105 @@ def _build_mixed_anomaly_track() -> ASREvidenceTrack:
 
 
 class TestASRVerifierShadowMode(unittest.TestCase):
+    def test_quiet_vocal_floor_keeps_activity_gate_and_mix_policy(self):
+        track = _build_mixed_anomaly_track()
+        verifier = ASRVerifier()
+        spans = [{"start_ms": 2000, "end_ms": 3500}, {"start_ms": 4000, "end_ms": 5200}]
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "dialogue.wav"
+            _write_test_wav(audio, [(2000, 3500, 500), (4000, 5200, 180)], total_ms=10000)
+            mix = verifier.run_shadow(track, wav_path=audio, vad_speech_spans=spans, run_secondary=False)
+            vocals = verifier.run_shadow(track, vocal_wav_path=audio, vad_speech_spans=spans, run_secondary=False)
+        self.assertFalse([ev for ev in mix.evidence if ev.error_category == "missing_speech"])
+        quiet, = [ev for ev in vocals.evidence if ev.error_category == "missing_speech"]
+        self.assertTrue(-45 <= quiet.energy_db < -42)
+        self.assertIn("quiet_vocal_gap", quiet.reason_codes)
+        self.assertIn("secondary_not_run", quiet.reason_codes)
+        self.assertEqual(vocals.secondary_decode_count, 0)
+
+    def test_rebinding_requires_unchanged_projection_and_unambiguous_word_owners(self):
+        track = _build_mixed_anomaly_track()
+        unbound = deepcopy(track)
+        for cue in unbound.subtitle_projection.cues:
+            cue.segment_id = ""
+        report = ASRVerifier().run_shadow(unbound, run_secondary=False)
+        self.assertTrue(report.matches_track_structure(track))
+        changed = deepcopy(track)
+        changed.subtitle_projection.cues[0].text = "別の字幕"
+        self.assertFalse(report.matches_track_structure(changed))
+        original_digest = report.projection_digest
+        self.assertEqual(report.rebind_segment_ids_from_track(changed), 0)
+        self.assertEqual(report.projection_digest, original_digest)
+        self.assertFalse(report.matches_track(changed))
+        changed = deepcopy(track)
+        changed.derived_verification.effective_word_ids.pop()
+        self.assertFalse(report.matches_track_structure(changed))
+        a, b, _ = track.subtitle_projection.cues
+        ev = report.evidence[0]
+        ev.error_category = "alignment_anomaly"
+        ev.source_word_ids = [a.source_word_ids[-1], b.source_word_ids[0]]
+        ev.primary_text = a.text
+        ev.start_ms, ev.end_ms = a.start_ms, a.end_ms
+        report.rebind_segment_ids_from_track(track)
+        self.assertFalse(ev.segment_id)
+        self.assertTrue(report.matches_track(track))
+
+    def test_late_scan_cannot_overwrite_a_report_bound_during_translation(self):
+        from app.application.project_service import ProjectService
+        from app.core.bk_asr.asr_evidence import project_evidence_path
+        from app.core.bk_asr.asr_verifier import save_project_shadow_verifier, load_project_shadow_verifier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = str(Path(tmp) / "clip.raw.srt")
+            Path(source).write_text("1\n00:00:00,500 --> 00:00:01,500\nおはよう。\n", encoding="utf-8")
+            bound = _build_mixed_anomaly_track()
+            unbound = deepcopy(bound)
+            for cue in unbound.subtitle_projection.cues:
+                cue.segment_id = ""
+            path, *_ = project_evidence_path(source)
+            unbound.save(path)
+            verifier = ASRVerifier()
+            new = verifier.run_shadow(bound, run_secondary=False)
+            stale = verifier.run_shadow(unbound, run_secondary=False)
+            def finish_translation(*args, **kwargs):
+                bound.save(path)
+                save_project_shadow_verifier(new, source)
+                return stale
+
+            with patch.object(ASRVerifier, "run_shadow", side_effect=finish_translation):
+                result = ProjectService.compute_shadow_verifier(source, None)
+            self.assertIsNone(result.report)
+            stored, _ = load_project_shadow_verifier(source)
+            self.assertTrue(stored.matches_track(bound))
+            with patch.object(ASRVerifier, "run_shadow", side_effect=AssertionError("unexpected rescan")):
+                reopened = ProjectService.compute_shadow_verifier(source, None)
+            self.assertTrue(reopened.report.matches_track(bound))
+
+    def test_preserve_only_unchanged_dismissal_ids(self):
+        old = ASRVerifier().run_shadow(_build_mixed_anomaly_track(), run_secondary=False)
+        new = deepcopy(old)
+        for i, record in enumerate(new.evidence):
+            record.evidence_id = f"new-{i}"
+        new.evidence[0].primary_text = "変更"
+        new.preserve_unchanged_ids(old)
+        self.assertEqual(new.evidence[0].evidence_id, "new-0")
+        self.assertEqual(new.evidence[1].evidence_id, old.evidence[1].evidence_id)
+
+    def test_optional_secondary_decode_shares_budget_across_categories_and_time(self):
+        candidates = [
+            AnomalyCandidate(f"{cat}-{i}", "test", cat, i * 1000, i * 1000 + 500,
+                             needs_secondary_decode=True, gate_passed=i != 0)
+            for cat in ("missing_speech", "recognition_error", "alignment_anomaly") for i in range(20)
+        ]
+        selected = _secondary_targets(candidates, 6)
+        self.assertEqual(len(selected), 6)
+        self.assertTrue(all(c.gate_passed for c in selected))
+        for cat in {c.error_category for c in candidates}:
+            first, last = [c for c in selected if c.error_category == cat]
+            self.assertLess(first.start_ms, 10000)
+            self.assertGreater(last.start_ms, 10000)
+        self.assertFalse(_secondary_targets(candidates, 0))
+
     def test_rejects_unreliable_timing_origin(self):
         track = build_from_segments(
             segments=[ASRDataSeg("テスト", 0, 1000)],

@@ -1446,6 +1446,83 @@ class ChineseGlossReuseTests(unittest.TestCase):
             self.app.processEvents()
             self.assertNotIn("持久化对比结果验证", review2.compare_result_label.text())
 
+    def test_batch_relisten_dialogs_select_all_and_clear_all_buttons(self):
+        from app.components.row_retranscribe_dialog import (
+            BatchRelistenScopeDialog,
+            RELISTEN_BUCKET_ASR,
+            RELISTEN_BUCKET_TRANSLATION,
+            RelistenCandidateRow,
+            RowRetranscribeDialog,
+        )
+        from app.core.bk_asr.row_retranscriber import MultiPassCandidate, MultiPassRowResult, RowRetranscribeResult
+
+        # 1. BatchRelistenScopeDialog: "选择全部" unlocks all categories/priorities & selects all rows
+        cands = [
+            RelistenCandidateRow(0, "1", 0, 1000, "a", is_cached=True, category_priorities={RELISTEN_BUCKET_TRANSLATION: "high"}),
+            RelistenCandidateRow(1, "2", 1000, 2000, "b", category_priorities={RELISTEN_BUCKET_ASR: "medium"}),
+            RelistenCandidateRow(2, "3", 2000, 3000, "c", category_priorities={RELISTEN_BUCKET_ASR: "low"}),
+        ]
+        scope_dlg = BatchRelistenScopeDialog(cands, initial_filter="translation", initial_high_only=True)
+        self._widgets.append(scope_dlg)
+        self.assertEqual(scope_dlg.findChildren(PrimaryPushButton), [scope_dlg.start_btn])
+        self.assertEqual(scope_dlg.selected_rows(), [0])
+        self.assertTrue(scope_dlg.select_all_scope_btn.isEnabled())
+        scope_dlg.select_all_scope_btn.click()
+        self.assertEqual(scope_dlg.selected_rows(), [0, 1, 2])
+        self.assertFalse(scope_dlg.select_all_scope_btn.isEnabled())
+        scope_dlg.clear_all_btn.click()
+        self.assertEqual(scope_dlg.selected_rows(), [])
+        self.assertTrue(scope_dlg.select_all_scope_btn.isEnabled())
+
+        # 2. RowRetranscribeDialog: "选择全部" checks all conflict-free rows (including 需试听) and keeps single PrimaryPushButton
+        with patch.object(RowRetranscribeDialog, "_start_worker"):
+            res_dlg = RowRetranscribeDialog(
+                "dummy.mp4",
+                [(0, "1", 1000, 2000, "旧1"), (1, "2", 2000, 3000, "旧2"), (2, "3", 5000, 6000, "旧3")],
+                None,
+            )
+        self._widgets.append(res_dlg)
+        self.assertEqual(len(res_dlg.findChildren(PrimaryPushButton)), 1)
+        mp_audition = MultiPassRowResult(
+            2,
+            "3",
+            5000,
+            6000,
+            "旧3",
+            [MultiPassCandidate("新3", ["轻声增强·Whisper"], fit="possible", chinese_gloss="新三")],
+            recommended_text="新3",
+            needs_audition=True,
+        )
+        res_dlg._on_finished([
+            RowRetranscribeResult(-1, "1–2 (合并整段)", 1000, 3000, "旧1 / 旧2", "合并新", "合并新", "合并新", "双模型读音相符", 1.0, True, (0, 1)),
+            RowRetranscribeResult(0, "1", 1000, 2000, "旧1", "新1", "新1", "新1", "双模型读音相符", 1.0, False, (0,)),
+            RowRetranscribeResult(1, "2", 2000, 3000, "旧2", "新2", "新2", "新2", "双模型读音相符", 1.0, False, (1,)),
+            mp_audition,
+        ])
+        # Row 3 (index 3, 需试听) is initially unchecked; clicking "选择全部" selects rows 1, 2, 3 (skipping conflicting merged row 0)
+        self.assertEqual(res_dlg.table.item(0, 0).checkState(), Qt.Unchecked)
+        self.assertEqual(res_dlg.table.item(3, 0).checkState(), Qt.Unchecked)
+        self.assertTrue(res_dlg.select_all_btn.isEnabled())
+
+        res_dlg.select_all_btn.click()
+        self.assertEqual(res_dlg.table.item(0, 0).checkState(), Qt.Unchecked)
+        self.assertEqual(res_dlg.table.item(1, 0).checkState(), Qt.Checked)
+        self.assertEqual(res_dlg.table.item(2, 0).checkState(), Qt.Checked)
+        self.assertEqual(res_dlg.table.item(3, 0).checkState(), Qt.Checked)
+        self.assertFalse(res_dlg.select_all_btn.isEnabled())
+        self.assertTrue(res_dlg.clear_all_btn.isEnabled())
+        self.assertIn("3 / 3", res_dlg.selection_count_label.text())
+        chosen = res_dlg.selected_replacements()
+        self.assertEqual([c["row_index"] for c in chosen], [0, 1, 2])
+        self.assertTrue(all(c["relisten_choice"]["explicit"] for c in chosen))
+
+        # Clicking "取消全选" unchecks all rows and disables apply buttons
+        res_dlg.clear_all_btn.click()
+        self.assertEqual(res_dlg.selected_replacements(), [])
+        self.assertFalse(res_dlg.apply_only_btn.isEnabled())
+        self.assertFalse(res_dlg.apply_and_translate_btn.isEnabled())
+        self.assertTrue(res_dlg.select_all_btn.isEnabled())
+
 
 if __name__ == "__main__":
     unittest.main()

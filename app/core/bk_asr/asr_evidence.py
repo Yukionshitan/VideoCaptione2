@@ -402,6 +402,23 @@ class SubtitleCueProjection:
         )
 
 
+def unique_word_owners(cues):
+    """Keep ambiguous word lineage unbound, even before segment IDs are assigned."""
+    owners = {}
+    for cue in cues:
+        for word_id in cue.source_word_ids:
+            if owners.setdefault(word_id, cue) is not cue:
+                owners[word_id] = None
+    return owners
+
+
+def cue_for_words(owners, word_ids):
+    if not word_ids:
+        return None
+    cue = owners.get(word_ids[0])
+    return cue if cue and all(owners.get(wid) is cue for wid in word_ids) else None
+
+
 @dataclass
 class SubtitleProjectionEvidence:
     """Layer 3: Subtitle cue projections with source_word_ids lineage."""
@@ -791,6 +808,42 @@ def _map_cues_to_raw_words(
                         break
                 if found_slice is not None:
                     break
+
+            if found_slice is None:
+                # Fallback for cues whose display boundaries were tightened (e.g., DTW
+                # re-anchoring across an intra-cue silence gap) while preserving exact text.
+                search_limit = min(total, cursor + 40)
+                for start_idx in range(cursor, search_limit):
+                    w0 = raw_words[start_idx]
+                    if w0.start_ms > seg.end_time + 800:
+                        break
+                    acc = ""
+                    for end_idx in range(start_idx, min(total, start_idx + 32)):
+                        w = raw_words[end_idx]
+                        if w.start_ms > seg.end_time + 60_000:
+                            break
+                        acc += word_norms[end_idx]
+                        if acc == target:
+                            k = end_idx + 1
+                            while (
+                                k < total
+                                and not word_norms[k]
+                                and raw_words[k].end_ms <= max(seg.end_time, w.end_ms) + 250
+                                and raw_words[k].text in seg.text
+                            ):
+                                k += 1
+                            cand = raw_words[start_idx:k]
+                            if any(
+                                cw.end_ms >= seg.start_time - 1500 and cw.start_ms <= seg.end_time + 1500
+                                for cw in cand
+                            ):
+                                found_slice = (start_idx, k)
+                                cursor = k
+                            break
+                        if len(acc) > len(target) or not target.startswith(acc):
+                            break
+                    if found_slice is not None:
+                        break
 
         if found_slice is not None:
             start_i, end_i = found_slice

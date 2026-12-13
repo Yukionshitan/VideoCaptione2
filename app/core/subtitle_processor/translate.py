@@ -159,6 +159,7 @@ class BaseTranslator(ABC):
         self.is_running = True
         self._stop_event = threading.Event()
         self.update_callback = update_callback
+        self.row_result_callback = None
         self.custom_prompt = custom_prompt
         self.skip_keys: Set[str] = {str(k) for k in (skip_keys or ())}
         self.frozen_segment_ids: Set[str] = {str(s) for s in (frozen_segment_ids or ()) if s}
@@ -353,14 +354,16 @@ class BaseTranslator(ABC):
         runner = getattr(self, "_request_runner", None)
         if runner is not None:
             runner.start_pass()
+            if self.skip_failed:
+                # One dictionary per request, retained only for that request's
+                # retries. Read-only context rows must never become write targets.
+                for _, options in requests:
+                    options["_validated"] = {}
         deferred = self._collect_batches(
             requests, translated_dict, failed_rows, defer_overload=self.skip_failed and runner is not None,
         )
         if deferred:
-            logger.info("LLM 冷却后补跑翻译块 batches=%d", len(deferred))
-            self.metrics.inc("replayed_batches", len(deferred))
-            runner.start_pass(replay=True)
-            self._collect_batches(deferred, translated_dict, failed_rows, defer_overload=False)
+            self._resume_deferred(deferred, translated_dict, failed_rows, runner)
         if failed_rows:
             failed_rows.sort(key=lambda item: (int(item.row_key) if item.row_key.isdigit() else 0, item.row_key))
             keys_text = format_row_keys([item.row_key for item in failed_rows])
@@ -374,12 +377,56 @@ class BaseTranslator(ABC):
             )
         return translated_dict
 
+    def _resume_deferred(self, pending, translated_dict, failed_rows, runner):
+        """Probe with a real pending batch, then resume at the shared limiter's pace."""
+        remaining = runner.max_retry_after
+        budget = self.max_rate_limit_retries if runner.overload_status == 429 else self.max_transient_retries
+        probes = 1 + min(2, max(0, budget))
+        for attempt in range(probes):
+            self._check_running()
+            remaining = runner.wait_for_replay(remaining)
+            if remaining is None:
+                break
+            logger.info("LLM 冷却后探测 attempt=%d pending=%d", attempt + 1, len(pending))
+            self.metrics.inc("recovery_probes")
+            self.metrics.inc("replayed_batches")
+            runner.start_pass(replay=True)
+            probe, options = pending[0]
+            already_done = set(options.get("_validated", ()))
+            retry = self._collect_batches(pending[:1], translated_dict, failed_rows, defer_overload=True)
+            if retry:
+                continue
+            pending = pending[1:]
+            if not pending:
+                return
+            if runner.overload_status is not None:
+                # A non-retryable Retry-After rejects this probe and all unsent requests.
+                break
+            if not any(
+                getattr(translated_dict.get(key), "translation", translated_dict.get(key))
+                for key in probe if key not in self._frozen_rows and key not in self.skip_keys and key not in already_done
+            ):
+                # An empty or failed probe gives us no evidence of recovery.
+                # Its per-row failures are already recorded, so try the next block alone.
+                continue
+            runner.start_pass()
+            self.metrics.inc("replayed_batches", len(pending))
+            pending = self._collect_batches(pending, translated_dict, failed_rows, defer_overload=True)
+            if not pending:
+                return
+
+        status = runner.overload_status
+        reason = "LLM 服务持续受限，暂停发出剩余请求" + (f"（HTTP {status}）" if status else "")
+        for chunk, options in pending:
+            self._check_running()
+            self._skip_failed_chunk(chunk, translated_dict, reason, options.get("_validated"))
+
     def _collect_batches(self, requests, translated_dict, failed_rows, *, defer_overload):
         futures = {
             self.executor.submit(self._safe_translate_chunk, chunk, **options): (chunk, options)
             for chunk, options in requests
         }
-        deferred = []
+        deferred = set()
         for future in as_completed(futures):
             self._check_running()
             chunk, options = futures[future]
@@ -396,33 +443,11 @@ class BaseTranslator(ABC):
                     and getattr(e, "retryable", True)
                     and e.status_code in OVERLOAD_STATUSES
                 ):
-                    deferred.append((chunk, options))
+                    deferred.add(future)
                     continue
                 logger.error(f"翻译块失败：{str(e)}")
                 if self.skip_failed:
-                    skipped = []
-                    note = f"翻译失败已跳过：{truncate_preview(str(e), 80)}"
-                    display = {}
-                    for key, value in chunk.items():
-                        src = self._source_text(value)
-                        if key in self._frozen_rows:
-                            translated_dict[key] = self._frozen_rows[key]
-                            display[key] = self._frozen_rows[key].translation
-                            continue
-                        translated_dict[key] = TranslationRow(src, "", review_note=note)
-                        display[key] = ""
-                        if key not in self.skip_keys:
-                            skipped.append(
-                                RowFailure(
-                                    row_key=key,
-                                    stage="translate",
-                                    reason=note,
-                                    original_text=src,
-                                )
-                            )
-                    self._record_skipped(skipped)
-                    if self.update_callback and self.is_running:
-                        self.update_callback(display)
+                    self._skip_failed_chunk(chunk, translated_dict, str(e), options.get("_validated"))
                 elif isinstance(e, SubtitleValidationError) and e.failed_rows:
                     failed_rows.extend(e.failed_rows)
                 else:
@@ -438,7 +463,43 @@ class BaseTranslator(ABC):
                                 suggestion="请检查翻译接口后重试，也可点击“跳过失败行并继续”保留空译文并在完成后补翻。",
                             )
                         )
-        return deferred
+            else:
+                # Deliver validated rows (including corrections) once, outside request retry handling.
+                if self.row_result_callback and self.is_running:
+                    self.row_result_callback(result)
+        return [request for future, request in futures.items() if future in deferred]
+
+    def _skip_failed_chunk(self, chunk, translated_dict, reason, validated=None):
+        skipped = []
+        note = f"翻译失败已跳过：{truncate_preview(reason, 80)}"
+        display = {}
+        for key, value in chunk.items():
+            src = self._source_text(value)
+            if key in self._frozen_rows:
+                translated_dict[key] = self._frozen_rows[key]
+                display[key] = self._frozen_rows[key].translation
+                continue
+            if validated and key in validated:
+                translated_dict[key] = validated[key]
+                display[key] = validated[key].translation
+                continue
+            skipped_note = "已跳过翻译，请手动补翻" if key in self.skip_keys else note
+            translated_dict[key] = TranslationRow(src, "", review_note=skipped_note)
+            display[key] = ""
+            if key not in self.skip_keys:
+                skipped.append(
+                    RowFailure(
+                        row_key=key,
+                        stage="translate",
+                        reason=note,
+                        original_text=src,
+                    )
+                )
+        self._record_skipped(skipped)
+        if self.update_callback and self.is_running:
+            self.update_callback(display)
+        if self.row_result_callback and self.is_running:
+            self.row_result_callback({key: translated_dict[key] for key in chunk})
 
     def _translate_active(self, chunk, active, options):
         return self._translate_chunk(active, **options)
@@ -1042,7 +1103,9 @@ class OpenAITranslator(BaseTranslator):
         results = self._translate_chunk(window, **request_options, _known_rows=read_only)
         return {k: value for k, value in results.items() if k in active or k in frozen}
 
-    def _translate_chunk(self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None):
+    def _translate_chunk(
+        self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
+    ):
         self._check_running()
         template = REFLECT_TRANSLATE_PROMPT if self.is_reflect else TRANSLATE_PROMPT
         prompt = Template(template).safe_substitute(
@@ -1061,6 +1124,8 @@ class OpenAITranslator(BaseTranslator):
         seg_request = None
         known_rows = _known_rows or {}
         cached_partial_rows = {k: known_rows[k] for k in all_keys if k in known_rows}
+        if _validated:
+            cached_partial_rows.update({k: _validated[k] for k in all_keys if k in _validated and k not in known_rows})
         if use_segment_cache:
             eff_base = self._base_url
             snapshot = BatchContextSnapshot.build(
@@ -1085,6 +1150,8 @@ class OpenAITranslator(BaseTranslator):
                 readonly_keys=cached_partial_rows,
             )
             cached_partial_rows.update(seg_request.cached_rows)
+            if _validated is not None:
+                _validated.update(seg_request.cached_rows)
             self.metrics.inc("cache_hits", len(seg_request.cached_rows))
             self.metrics.inc("cache_misses", len(seg_request.missing_keys))
         active_keys = [k for k in all_keys if k not in cached_partial_rows]
@@ -1151,7 +1218,7 @@ class OpenAITranslator(BaseTranslator):
             not cached and bool(draft) and self._looks_truncated_json(draft)
         )
         if is_truncated and len(keys) >= 2 and _bisect_depth < self.max_bisect_depth:
-            bisected = self._bisect_chunk(subtitle_chunk, before, after, _bisect_depth, cached_partial_rows)
+            bisected = self._bisect_chunk(subtitle_chunk, before, after, _bisect_depth, cached_partial_rows, _validated)
             merged_bisected = {**cached_partial_rows, **bisected}
             if seg_request is not None and self.use_cache:
                 persist_healthy_segment_cache(
@@ -1189,7 +1256,7 @@ class OpenAITranslator(BaseTranslator):
                     and _bisect_depth < self.max_bisect_depth
                 ):
                     bisected = self._bisect_chunk(
-                        subtitle_chunk, before, after, _bisect_depth, cached_partial_rows
+                        subtitle_chunk, before, after, _bisect_depth, cached_partial_rows, _validated
                     )
                     merged_bisected = {**cached_partial_rows, **bisected}
                     if seg_request is not None and self.use_cache:
@@ -1208,7 +1275,7 @@ class OpenAITranslator(BaseTranslator):
 
             if parse_failed and len(keys) >= 2 and _bisect_depth < min(1, self.max_bisect_depth):
                 bisected = self._bisect_chunk(
-                    subtitle_chunk, before, after, _bisect_depth, cached_partial_rows
+                    subtitle_chunk, before, after, _bisect_depth, cached_partial_rows, _validated
                 )
                 merged_bisected = {**cached_partial_rows, **bisected}
                 if seg_request is not None and self.use_cache:
@@ -1367,7 +1434,7 @@ class OpenAITranslator(BaseTranslator):
             if key not in rows or key in auto_skipped_keys:
                 continue
             src = sources[pos]
-            if "役" not in src:
+            if self.source_is_final or "役" not in src:
                 continue
             row = rows[key]
             proposed = row.corrected_text if row.translation_basis == "proposed_correction" else ""
@@ -1423,6 +1490,13 @@ class OpenAITranslator(BaseTranslator):
         if l2_risks and self.enable_l3_review:
             l3_positions = high_confidence_l3_candidates(l2_risks)
             if l3_positions:
+                # An outage during targeted review must not discard the rows
+                # that already passed both alignment and content checks.
+                if _validated is not None:
+                    _validated.update({
+                        key_at_pos[pos]: row for pos, row in l2_checkable.items()
+                        if pos not in l2_risks and pos not in remaining and row.translation and not row.review_note
+                    })
                 self._run_l3_targeted_review(
                     prompt,
                     l3_positions,
@@ -1554,7 +1628,7 @@ class OpenAITranslator(BaseTranslator):
             if candidate is not None:
                 rows[key] = candidate
 
-    def _bisect_chunk(self, subtitle_chunk, before, after, depth: int, known_rows=None):
+    def _bisect_chunk(self, subtitle_chunk, before, after, depth: int, known_rows=None, validated=None):
         items = list(subtitle_chunk.items())
         known_rows = known_rows or {}
         missing = {k: v for k, v in items if k not in known_rows}
@@ -1574,10 +1648,14 @@ class OpenAITranslator(BaseTranslator):
         left_after = [*right_chunk.values(), *after]
         right_before = [*before, *left_chunk.values()]
         left_res = self._translate_chunk(
-            left_chunk, before=before, after=left_after, _bisect_depth=depth + 1, _known_rows=known_rows
+            left_chunk, before=before, after=left_after, _bisect_depth=depth + 1, _known_rows=known_rows,
+            _validated=validated,
         )
+        if validated is not None:
+            validated.update({k: row for k, row in left_res.items() if k not in known_rows and row and row.translation})
         right_res = self._translate_chunk(
-            right_chunk, before=right_before, after=after, _bisect_depth=depth + 1, _known_rows=known_rows
+            right_chunk, before=right_before, after=after, _bisect_depth=depth + 1, _known_rows=known_rows,
+            _validated=validated,
         )
         merged = {}
         merged.update(left_res)

@@ -84,7 +84,7 @@ from app.core.subtitle_processor.review_assistant import (
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.task_factory import TaskFactory
-from app.thread.review_threads import CompareCandidatesThread
+from app.thread.review_threads import CompareCandidatesThread, ShadowVerifierJobs
 
 ASR_MODE_LABELS = {
     "fast": "快速模式",
@@ -170,6 +170,9 @@ class ASRReviewInterface(QWidget):
         elif workspace.model is None:
             workspace.model = SubtitleTableModel("")
         self.workspace = workspace
+        self._shadow_jobs = ShadowVerifierJobs.for_workspace(workspace)
+        self._shadow_jobs.completed.connect(self._on_shadow_result)
+        self._show_shadow_when_ready = False
         self.model: SubtitleTableModel = workspace.model
         self.edit_service = workspace.edit_service
         self.project_service = workspace.project_service
@@ -510,6 +513,7 @@ class ASRReviewInterface(QWidget):
             self.original_audio_checkbox.blockSignals(prev)
 
     def _on_project_loaded(self, _file_path: str) -> None:
+        self._show_shadow_when_ready = False
         self._cancel_compare_worker()
         self._pending_translation = None
         self._auto_fixed_count = 0
@@ -631,10 +635,6 @@ class ASRReviewInterface(QWidget):
             return active_mode
 
         self._pending_translation = (str(file_path), str(video_path or ""))
-        try:
-            self.project_service.load_or_run_shadow_verifier()
-        except Exception:
-            pass
 
         if active_mode in ("smart", "pro") and self.model.rowCount() > 0:
             repaired = self.edit_service.auto_fix_timing_anomalies()
@@ -659,6 +659,7 @@ class ASRReviewInterface(QWidget):
                     return active_mode
                 self.workspace.dirty = False
 
+        self._shadow_jobs.request()
         if active_mode in ("fast", "smart"):
             self.proceed_to_translation.emit(str(file_path), str(video_path or ""))
         return active_mode
@@ -952,11 +953,26 @@ class ASRReviewInterface(QWidget):
     def _on_shadow_audit_clicked(self) -> None:
         if self.is_processing:
             return
+        if self.workspace.subtitle_path and self.workspace.shadow_report is None:
+            self._show_shadow_when_ready = True
+            self._shadow_jobs.request(force=True)
+            return
         self.dialog_coordinator.open_shadow_verifier_dialog(
             on_locate=lambda start_ms, _end_ms=0: self._locate_by_time(start_ms),
-            refresh_if_missing=True,
+            refresh_if_missing=False,
         )
         self._refresh_queue()
+
+    def _on_shadow_result(self, result, error):
+        if not self._show_shadow_when_ready:
+            return
+        self._show_shadow_when_ready = False
+        if self._is_tab_sleeping():
+            return
+        if error or self.workspace.shadow_report is None:
+            InfoBar.info(self.tr("异常核查"), error or self.tr("当前字幕暂无词级 ASR 证据"), parent=self)
+        else:
+            self._on_shadow_audit_clicked()
 
     def _locate_by_time(self, start_ms: int) -> None:
         for idx, item in enumerate(self._items):
@@ -1285,6 +1301,7 @@ class ASRReviewInterface(QWidget):
         self.ai_opinion_label.setText(self.tr("临时中文诊断生成失败：") + str(err))
 
     def closeEvent(self, event) -> None:
+        self._shadow_jobs.stop()
         self.stop_audition()
         self._cancel_compare_worker()
         if self._owns_audition_controller:

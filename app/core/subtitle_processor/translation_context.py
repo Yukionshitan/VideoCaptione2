@@ -30,6 +30,15 @@ VALID_GLOSSARY_STATUSES = ("user_verified", "model_suggested", "rejected")
 _GLOSSARY_SPLIT_RE = re.compile(r"\s*(?:->|=>|→|＝|=)\s*")
 
 
+def with_auto_glossary(prompt: str, glossary: str) -> str:
+    """Compose the project instructions and its generated glossary once."""
+    base = prompt or ""
+    block = (glossary or "").strip()
+    if not block or block in base:
+        return base
+    return f"{base.strip()}\n\n{block}" if base.strip() else block
+
+
 @dataclass
 class GlossaryEntry:
     source: str
