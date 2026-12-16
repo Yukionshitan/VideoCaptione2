@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+import hashlib
+import json
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -34,6 +36,57 @@ from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("row_retranscriber")
+# Cached relisten entries keep two layers. Model readings are acoustic evidence and
+# stay valid. Context scores (fit / Chinese gloss) depend on the scoring prompt and
+# on what context was sent, so they are reused only under the same signature.
+RELISTEN_SCORING_VERSION = "relisten-scoring-v2"
+
+
+def relisten_scoring_signature(request: dict, target_language: str = "", custom_prompt: str = "") -> str:
+    """Identify the context a candidate score was produced under (version, language, prompt, source, neighbours)."""
+    prompt_slice = str(custom_prompt or "").strip()[:1200]
+    basis = {
+        "v": RELISTEN_SCORING_VERSION,
+        "lang": str(target_language or ""),
+        "prompt": hashlib.sha256(prompt_slice.encode("utf-8")).hexdigest()[:16] if prompt_slice else "",
+        "original_asr_text": str(request.get("original_asr_text") or ""),
+        "current_text": str(request.get("current_text") or ""),
+        "current_translation": str(request.get("current_translation") or ""),
+        "before": [list(pair) for pair in request.get("before") or ()],
+        "after": [list(pair) for pair in request.get("after") or ()],
+        "source_unverified": bool(request.get("source_unverified")),
+        "source_confirmed": bool(request.get("source_confirmed")),
+    }
+    digest = hashlib.sha256(json.dumps(basis, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return f"{RELISTEN_SCORING_VERSION}:{digest[:20]}"
+
+
+def has_current_scoring(signature: str) -> bool:
+    return str(signature or "").startswith(f"{RELISTEN_SCORING_VERSION}:")
+
+
+def has_context_scores(entry) -> bool:
+    """Return True when a relisten result carries any LLM-produced fit or Chinese gloss."""
+    if isinstance(entry, MultiPassRowResult):
+        return any(c.chinese_gloss or c.fit_note or c.context_fit for c in entry.candidates)
+    return bool(getattr(entry, "chinese_gloss_map", None))
+
+
+def _saved_scoring_state(data: dict) -> Tuple[str, bool]:
+    """Return ``(signature_to_keep, scores_still_valid)`` for a persisted relisten entry.
+
+    Records written before scoring signatures existed (no ``scoring_signature`` key),
+    records signed by an older scoring version, and records explicitly marked stale lose
+    their scores. Readings are always kept.
+    """
+    signature = str(data.get("scoring_signature") or "")
+    if data.get("stale_scoring") is True or "scoring_signature" not in data:
+        return "", False
+    if signature and not has_current_scoring(signature):
+        return "", False
+    return signature, True
+
+
 _TRAILING_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}[、。,.!?！？…ー〜~\s]*$")
 _JAPANESE_CHAR_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龥]")
 _KANJI_CHAR_RE = re.compile(r"[一-龥]")
@@ -176,10 +229,14 @@ class RowRetranscribeResult:
     member_spans: tuple = ()
     baseline_text: str = ""
     unresolved_verification: bool = False
+    scoring_signature: str = ""
+    stale_scoring: bool = False
 
     def to_dict(self) -> dict:
         return {
             "kind": "row",
+            "scoring_signature": self.scoring_signature,
+            "stale_scoring": self.stale_scoring,
             "unresolved_verification": self.unresolved_verification,
             "baseline_text": self.baseline_text,
             "decode_succeeded": self.decode_succeeded,
@@ -211,7 +268,12 @@ class RowRetranscribeResult:
         recommended, note = _choose_recommended(whisper, qwen, agreement, current)
         if recommended == (data.get("recommended_text") or "") and previous_note:
             note = previous_note
+        signature, keep_scores = _saved_scoring_state(data)
+        scored = keep_scores
+        stale = not keep_scores and (bool(data.get("chinese_gloss_map")) or data.get("stale_scoring") is True)
         result = cls(
+            scoring_signature=signature,
+            stale_scoring=stale,
             unresolved_verification=data.get("unresolved_verification") is True,
             baseline_text=_sanitize_trailing_kana_loop(data.get("baseline_text") or data.get("recommended_text") or recommended),
             row_index=int(data.get("row_index", -1)),
@@ -229,7 +291,12 @@ class RowRetranscribeResult:
             is_merged=bool(data.get("is_merged", False)),
             source_rows=tuple(int(r) for r in (data.get("source_rows") or ())),
             audio_metrics=dict(data["audio_metrics"]) if isinstance(data.get("audio_metrics"), dict) else None,
-            chinese_gloss_map=dict(data["chinese_gloss_map"]) if isinstance(data.get("chinese_gloss_map"), dict) else None,
+            # Context scores from an older scoring prompt or another context are dropped.
+            chinese_gloss_map=(
+                dict(data["chinese_gloss_map"])
+                if scored and isinstance(data.get("chinese_gloss_map"), dict)
+                else None
+            ),
         )
 
         return result.with_context_ranking()
@@ -262,6 +329,8 @@ class RowRetranscribeResult:
                 cand.fit_note = str(g.get("note") or "")
                 cand.fit = str(g.get("fit") or "")
         ranked = apply_multipass_context_ranking(MultiPassRowResult(
+            scoring_signature=self.scoring_signature,
+            stale_scoring=self.stale_scoring,
             unresolved_verification=self.unresolved_verification,
             baseline_text=self.baseline_text or self.recommended_text,
             row_index=self.row_index,
@@ -622,10 +691,15 @@ class MultiPassRowResult:
     baseline_text: str = ""
     needs_audition: bool = False
     unresolved_verification: bool = False
+    scoring_signature: str = ""
+    # Saved context scores were dropped as outdated; recommend nothing unheard until re-scored.
+    stale_scoring: bool = False
 
     def to_dict(self) -> dict:
         return {
             "kind": "multipass",
+            "scoring_signature": self.scoring_signature,
+            "stale_scoring": self.stale_scoring,
             "unresolved_verification": self.unresolved_verification,
             "baseline_text": self.baseline_text,
             "needs_audition": self.needs_audition,
@@ -659,11 +733,14 @@ class MultiPassRowResult:
         cands, recommended, note = _rank_multipass_candidates(
             readings or [("Whisper重听", whisper), ("Qwen3-ASR重听", qwen)], current,
         )
+        signature, keep_scores = _saved_scoring_state(data)
+        stale = not keep_scores and any(c.chinese_gloss or c.fit_note or c.fit for c in saved)
         by_text = {}
         by_norm = {}
         rejected_cleaned = set()
         for c in saved:
-            if not (c.chinese_gloss or c.fit_note or c.fit):
+            # Readings are reused; fits and glosses only while their scoring is still valid.
+            if not keep_scores or not (c.chinese_gloss or c.fit_note or c.fit):
                 continue
             if c.context_fit == "unlikely":
                 rejected_cleaned.add(normalize(_sanitize_trailing_kana_loop(c.text)))
@@ -682,6 +759,8 @@ class MultiPassRowResult:
             elif normalize(cand.text) in rejected_cleaned:
                 cand.fit = "unlikely"
         return apply_multipass_context_ranking(cls(
+            scoring_signature=signature,
+            stale_scoring=stale or (data.get("stale_scoring") is True and not keep_scores),
             unresolved_verification=data.get("unresolved_verification") is True,
             row_index=int(data.get("row_index", -1)),
             member_spans=tuple(tuple(v) for v in data.get("member_spans") or ()),
@@ -720,12 +799,18 @@ class MultiPassRowResult:
 
     def choice_record(self, text, *, explicit):
         candidate = self.candidate_for(text)
-        return {"text": text, "explicit": explicit, "high_risk": bool(
-            candidate and (candidate.risky or self.needs_audition))}
+        candidate_risky = bool(candidate.risky) if candidate is not None else False
+        return {
+            "text": text,
+            "explicit": bool(explicit),
+            "high_risk": bool(self.needs_audition or candidate_risky),
+        }
 
     def to_row_result(self) -> RowRetranscribeResult:
         """Convert to `RowRetranscribeResult` for seamless display in `RowRetranscribeDialog`."""
         return RowRetranscribeResult(
+            scoring_signature=self.scoring_signature,
+            stale_scoring=self.stale_scoring,
             unresolved_verification=self.unresolved_verification,
             row_index=self.row_index,
             row_key=self.row_key,
@@ -875,9 +960,33 @@ def _general_audition_reason(
     ):
         return "单模型将短原文扩写成了多句"
 
-    # Wide-window-only candidate without strong context fit often bleeds neighbor dialogue.
-    if best.sources and all("扩窗" in str(src) for src in best.sources) and best.context_fit != "good":
-        return "仅扩窗通道命中且缺少窄窗与语境支持"
+    # Wide-window-only single-model candidate without narrow-window support often bleeds neighbor dialogue
+    # or clips edge words. Require audition unless it is clearly corroborated and non-divergent.
+    if best.sources and all("扩窗" in str(src) for src in best.sources):
+        has_competing_narrow_novel = any(
+            c is not best
+            and not c.matches_rejected
+            and not c.is_looping
+            and not _single_model_stock(c)
+            and any("扩窗" not in str(s) for s in c.sources)
+            for c in ranked
+        )
+        is_truncated_sub = bool(cur_norm and best_norm and len(best_norm) < len(cur_norm) and best_norm in cur_norm)
+        is_bleed_rewrite = False
+        if cur_norm and best_norm and SequenceMatcher(None, cur_norm, best_norm, autojunk=False).ratio() < 0.25:
+            from app.core.bk_asr.asr_verifier import compute_kana_similarity
+
+            if (compute_kana_similarity(cur_norm, best_norm) or 0.0) < 0.30:
+                is_bleed_rewrite = True
+        if (
+            best.context_fit != "good"
+            or has_competing_narrow_novel
+            or is_nonverbal(best.text)
+            or len(best_norm) <= 2
+            or is_truncated_sub
+            or is_bleed_rewrite
+        ):
+            return "仅扩窗通道命中且缺少窄窗支持，可能混入邻句"
 
     other = {"whisper", "qwen"} - _model_families(best.sources)
     if other:
@@ -955,7 +1064,13 @@ def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = 
     dual_support = best is not None and best.both_models
     audition = best is None or (withdrawn and not dual_support)
     note = result.status_note
-    if (best and not dual_support
+    if best and result.stale_scoring:
+        # Old scores were dropped. Readings stay listed, but nothing is recommended
+        # until they are scored again under the current context or heard.
+        best = None
+        audition = True
+        note = "需试听：保存的语境评分已过期（评分规则或上下文已变），读数仍可用，请重新评分或试听确认"
+    elif (best and not dual_support
             and any(c.matches_rejected and not c.is_looping and c.context_fit == "good" and c.both_models
                     for c in ranked)
             and _minor_boundary_edit(result.current_text, best.text)):

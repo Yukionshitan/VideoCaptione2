@@ -165,6 +165,162 @@ class CompareCandidatesThread(CancellableThread):
             self.error.emit(str(exc))
 
 
+_FIT_LABELS = {"good": "契合剧情", "possible": "可能", "unlikely": "不太通顺/疑幻觉"}
+
+
+def relisten_scoring_request(item, subtitle_rows: Optional[dict], idx: int = 0) -> Optional[dict]:
+    """Build the context-scoring request for one relisten result from the current table rows."""
+    from app.core.bk_asr.row_retranscriber import MultiPassRowResult
+
+    if isinstance(item, MultiPassRowResult):
+        candidates = item.texts_for_context()
+    else:
+        candidates = [
+            t for t in dict.fromkeys((item.whisper_text, item.qwen_text, item.recommended_text)) if t and t.strip()
+        ]
+    if not candidates:
+        return None
+    target_rows = list(item.source_rows) or ([item.row_index] if item.row_index >= 0 else [])
+    context = review_assistant.relisten_context_for_rows(dict(subtitle_rows or {}), target_rows)
+    return {"id": str(idx), "current_text": item.current_text, "candidates": candidates, **context}
+
+
+def score_relisten_results(
+    results: Sequence[Any],
+    subtitle_rows: Optional[dict],
+    *,
+    subtitle_config: Optional[SubtitleConfig],
+    custom_prompt: str = "",
+    target_language: str = "",
+    stop_event: Optional[threading.Event] = None,
+    progress=None,
+    gloss_fn=None,
+) -> list:
+    """Attach context scores (fit and Chinese gloss) to relisten results and sign them.
+
+    The signature records the scoring version and the exact context sent, so a cached
+    score is reused only while that context still holds. Rows the model did not answer
+    stay unsigned and are scored again next time.
+    """
+    from dataclasses import replace
+
+    from app.core.bk_asr.row_retranscriber import (
+        MultiPassRowResult,
+        has_context_scores,
+        relisten_scoring_signature,
+    )
+
+    results = list(results)
+    requests = [req for idx, item in enumerate(results) if (req := relisten_scoring_request(item, subtitle_rows, idx))]
+    if not requests or subtitle_config is None:
+        return results
+    if progress:
+        progress(88, f"正在为 {len(requests)} 项重听候选生成中文语境参考…")
+    gloss = gloss_fn or review_assistant.gloss_candidates_batch_in_chinese
+    gloss_by_id = gloss(
+        requests,
+        subtitle_config=subtitle_config,
+        custom_prompt=custom_prompt,
+        target_language=target_language,
+        stop_event=stop_event,
+        progress=(
+            (lambda done, total: progress(88 + int(10 * done / max(1, total)), f"正在生成中文语境参考 ({done}/{total})…"))
+            if progress
+            else None
+        ),
+    )
+    by_id = {req["id"]: req for req in requests}
+    scored = []
+    for idx, item in enumerate(results):
+        request = by_id.get(str(idx))
+        gloss_map = gloss_by_id.get(str(idx)) or {}
+        if request is None:
+            scored.append(item)
+            continue
+        if not gloss_map:
+            scored.append(
+                item if has_context_scores(item) else replace(item, scoring_signature="", stale_scoring=True)
+            )
+            continue
+        signature = relisten_scoring_signature(request, target_language, custom_prompt=custom_prompt)
+        if isinstance(item, MultiPassRowResult):
+            for cand in item.candidates:
+                entry = gloss_map.get(cand.text)
+                if entry:
+                    cand.chinese_gloss = entry.get("chinese", "")
+                    cand.fit = entry.get("fit", "")
+                    cand.fit_note = " · ".join(
+                        p for p in (_FIT_LABELS.get(cand.fit, ""), entry.get("note", "")) if p
+                    )
+            scored.append(replace(item, scoring_signature=signature, stale_scoring=False))
+        else:
+            scored.append(
+                replace(item, chinese_gloss_map=dict(gloss_map), scoring_signature=signature, stale_scoring=False)
+            )
+    return scored
+
+
+class RelistenRescoreThread(CancellableThread):
+    """Re-score cached relisten readings whose context scores are stale, without decoding audio again."""
+
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(list)
+    error = pyqtSignal(str)
+
+    def __init__(
+        self,
+        results: Sequence[Any],
+        *,
+        subtitle_rows: Optional[dict],
+        subtitle_config: Optional[SubtitleConfig],
+        custom_prompt: str = "",
+        target_language: str = "",
+    ):
+        super().__init__()
+        self.results = list(results)
+        self.subtitle_rows = dict(subtitle_rows or {})
+        self.subtitle_config = subtitle_config
+        self.custom_prompt = str(custom_prompt or "")
+        self.target_language = str(target_language or "")
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        super().stop()
+        self._stop_event.set()
+
+    @cancellable_run
+    def run(self):
+        from app.core.bk_asr.row_retranscriber import (
+            MultiPassRowResult,
+            apply_multipass_context_ranking,
+            extract_glossary_source_terms,
+        )
+
+        try:
+            scored = score_relisten_results(
+                self.results,
+                self.subtitle_rows,
+                subtitle_config=self.subtitle_config,
+                custom_prompt=self.custom_prompt,
+                target_language=self.target_language,
+                stop_event=self._stop_event,
+                progress=self.progress.emit,
+            )
+            check_cancelled()
+            protected_terms = extract_glossary_source_terms(self.custom_prompt)
+            ranked = [
+                apply_multipass_context_ranking(item, protected_terms=protected_terms)
+                if isinstance(item, MultiPassRowResult)
+                else item.with_context_ranking()
+                for item in scored
+            ]
+            self.progress.emit(100, f"已按当前语境重新评分 {len(ranked)} 项重听结果")
+            self.finished.emit(ranked)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))
+
+
 class MultiPassRetranscribeThread(CancellableThread):
     """Run local multi-pass re-transcription + automatic read-only Chinese gloss in one background task."""
 
@@ -205,33 +361,13 @@ class MultiPassRetranscribeThread(CancellableThread):
         super().stop()
         self._stop_event.set()
 
+    def _row_source_meta(self, source_rows: Sequence[int]):
+        ctx = review_assistant.relisten_context_for_rows(self.subtitle_rows, source_rows)
+        return ctx["original_asr_text"], ctx["source_confirmed"], ctx["source_unverified"]
+
     def _context_for_rows(self, source_rows: Sequence[int], window: int = 2):
-        if not self.subtitle_rows or not source_rows:
-            return [], [], ""
-        keys = list(self.subtitle_rows.keys())
-        first_idx, last_idx = min(source_rows), max(source_rows)
-        before = [
-            (
-                self.subtitle_rows[keys[i]].get("original_subtitle") or "",
-                self.subtitle_rows[keys[i]].get("translated_subtitle") or "",
-            )
-            for i in range(max(0, first_idx - window), first_idx)
-            if 0 <= i < len(keys)
-        ]
-        after = [
-            (
-                self.subtitle_rows[keys[i]].get("original_subtitle") or "",
-                self.subtitle_rows[keys[i]].get("translated_subtitle") or "",
-            )
-            for i in range(last_idx + 1, min(len(keys), last_idx + 1 + window))
-            if 0 <= i < len(keys)
-        ]
-        cur_tr = " ".join(
-            (self.subtitle_rows[keys[i]].get("translated_subtitle") or "").strip()
-            for i in sorted(source_rows)
-            if 0 <= i < len(keys)
-        ).strip()
-        return before, after, cur_tr
+        ctx = review_assistant.relisten_context_for_rows(self.subtitle_rows, source_rows, window=window)
+        return ctx["before"], ctx["after"], ctx["current_translation"]
 
     @cancellable_run
     def run(self):
@@ -242,6 +378,13 @@ class MultiPassRetranscribeThread(CancellableThread):
         )
 
         try:
+            logger.info(
+                "开始多路重听 rows=%d merged=%s wide=%s gloss=%s",
+                len(self.rows_payload),
+                self.include_merged,
+                self.include_wide,
+                self.auto_chinese_gloss,
+            )
             protected_terms = extract_glossary_source_terms(self.custom_prompt)
             mp_results = multipass_retranscribe_rows(
                 self.media_path,
@@ -254,58 +397,28 @@ class MultiPassRetranscribeThread(CancellableThread):
             )
             check_cancelled()
             if self.auto_chinese_gloss and mp_results and self.subtitle_config is not None:
-                reqs = []
-                for idx, item in enumerate(mp_results):
-                    cand_texts = item.texts_for_context()
-                    if not cand_texts:
-                        continue
-                    before, after, cur_tr = self._context_for_rows(
-                        item.source_rows or ([item.row_index] if item.row_index >= 0 else [])
-                    )
-                    reqs.append(
-                        {
-                            "id": str(idx),
-                            "before": before,
-                            "after": after,
-                            "current_text": item.current_text,
-                            "current_translation": cur_tr,
-                            "candidates": cand_texts,
-                        }
-                    )
-                if reqs:
-                    self.progress.emit(88, f"正在为 {len(reqs)} 项重听候选生成中文语境参考…")
-                    gloss_by_id = review_assistant.gloss_candidates_batch_in_chinese(
-                        reqs,
-                        subtitle_config=self.subtitle_config,
-                        custom_prompt=self.custom_prompt,
-                        target_language=self.target_language,
-                        stop_event=self._stop_event,
-                        progress=lambda done, total: self.progress.emit(
-                            88 + int(10 * done / max(1, total)),
-                            f"正在生成中文语境参考 ({done}/{total})…",
-                        ),
-                    )
-                    for idx, item in enumerate(mp_results):
-                        gmap = gloss_by_id.get(str(idx)) or {}
-                        for cand in item.candidates:
-                            entry = gmap.get(cand.text)
-                            if entry:
-                                cand.chinese_gloss = entry.get("chinese", "")
-                                fit = entry.get("fit", "")
-                                note = entry.get("note", "")
-                                cand.fit = fit
-                                fit_zh = {
-                                    "good": "契合剧情",
-                                    "possible": "可能",
-                                    "unlikely": "不太通顺/疑幻觉",
-                                }.get(fit, "")
-                                cand.fit_note = " · ".join(p for p in (fit_zh, note) if p)
+                mp_results = score_relisten_results(
+                    mp_results,
+                    self.subtitle_rows,
+                    subtitle_config=self.subtitle_config,
+                    custom_prompt=self.custom_prompt,
+                    target_language=self.target_language,
+                    stop_event=self._stop_event,
+                    progress=self.progress.emit,
+                )
             check_cancelled()
-            self.progress.emit(100, f"多路重听完成（共 {len(mp_results)} 项）")
-            self.finished.emit([
+            ranked_results = [
                 apply_multipass_context_ranking(item, protected_terms=protected_terms)
                 for item in mp_results
-            ])
+            ]
+            logger.info(
+                "完成多路重听 items=%d decoded=%d needs_audition=%d",
+                len(ranked_results),
+                sum(1 for item in ranked_results if item.decode_succeeded),
+                sum(1 for item in ranked_results if item.needs_audition),
+            )
+            self.progress.emit(100, f"多路重听完成（共 {len(ranked_results)} 项）")
+            self.finished.emit(ranked_results)
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))

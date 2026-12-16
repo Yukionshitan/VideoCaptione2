@@ -1,7 +1,7 @@
 import atexit
 import hashlib
 from string import Template
-from typing import Callable, Dict, Iterable, Optional, List, Any, Set, Union
+from typing import Callable, Dict, Iterable, Optional, List, Any, Sequence, Set, Union
 import logging
 from pathlib import Path
 import os
@@ -27,6 +27,7 @@ from app.core.bk_asr.asr_data import (
     ASRDataSeg,
     compute_basis_status,
     compute_basis_text_hash,
+    trim_subtitle_ending,
 )
 from app.core.subtitle_processor.errors import (
     RowFailure,
@@ -64,9 +65,19 @@ from app.core.subtitle_processor.cast_validator import (
     resolve_cast_pairs,
     validate_self_intro,
 )
+from app.core.subtitle_processor.term_rules import (
+    BatchDntMaskResult,
+    compute_batch_rules_version,
+    format_batch_glossary_prompt,
+    mask_texts_for_dnt,
+    match_glossary_for_texts,
+    verify_and_unmask_text,
+)
 from app.core.subtitle_processor.translation_alignment import (
+    L3_PENDING_REVIEW_NOTE,
     RiskFlag,
     RowIssue,
+    SOURCE_LOCKED_REVIEW_PREFIX,
     TranslationRow,
     alignment_issues,
     apply_sequence_risk_notes,
@@ -148,12 +159,16 @@ class BaseTranslator(ABC):
         frozen_segment_ids: Optional[Iterable[str]] = None,
         source_language: str = "",
         glossary_version: str = "",
+        do_not_translate_rules: Optional[Sequence[Any]] = None,
+        glossary_entries: Optional[Sequence[Any]] = None,
     ):
         self.thread_num = thread_num
         self.batch_num = batch_num
         self.target_language = target_language
         self.source_language = source_language
         self.glossary_version = glossary_version
+        self.do_not_translate_rules: List[Any] = list(do_not_translate_rules or ())
+        self.glossary_entries: List[Any] = list(glossary_entries or ())
         self.retry_times = retry_times
         self.timeout = timeout
         self.is_running = True
@@ -286,6 +301,9 @@ class BaseTranslator(ABC):
         logger.info("翻译请求指标 %s", json.dumps({**self.metrics.to_dict(), "skipped_rows": len(self.skipped_rows)}))
 
     def _check_running(self):
+        runner = getattr(self, "_request_runner", None)
+        if runner is not None and runner.fatal_error is not None:
+            raise runner.fatal_error
         if not self.is_running:
             raise RuntimeError("翻译已取消")
 
@@ -434,6 +452,8 @@ class BaseTranslator(ABC):
                 result = future.result()
                 translated_dict.update(result)
             except FatalAPIError:
+                for pending_future in futures:
+                    pending_future.cancel()
                 raise
             except Exception as e:
                 self._check_running()
@@ -540,8 +560,7 @@ class BaseTranslator(ABC):
             return combined_result
 
         for i in range(self.retry_times):
-            if not self.is_running:
-                raise RuntimeError("翻译已取消")
+            self._check_running()
             try:
                 result = self._translate_active(chunk, active_chunk, options)
                 display = {k: v.translation if isinstance(v, TranslationRow) else v for k, v in result.items()}
@@ -608,6 +627,12 @@ class BaseTranslator(ABC):
                 logger.warning(f"翻译重试 {i+1}/{self.retry_times}: {str(e)}")
 
     @staticmethod
+    def _same_proposal_wording(saved: str, proposed: str) -> bool:
+        return bool(saved and proposed) and (
+            saved == proposed or trim_subtitle_ending(saved) == trim_subtitle_ending(proposed)
+        )
+
+    @staticmethod
     def _create_segments(
         original_segments: List[ASRDataSeg], translated_dict, *, selected_keys=None,
     ) -> List[ASRDataSeg]:
@@ -626,6 +651,17 @@ class BaseTranslator(ABC):
                         if value.corrected_text and value.corrected_text != seg.text
                         else ""
                     )
+                    # A decision only covers the proposal it was made on (ignoring trailing
+                    # punctuation stripped by remove_punctuation). A new or different proposal
+                    # starts pending; re-proposing the rejected wording keeps that rejection.
+                    same_decided_proposal = (
+                        seg.correction_decision in ("accepted", "rejected")
+                        and BaseTranslator._same_proposal_wording(seg.correction_decision_text, proposed)
+                    )
+                    same_current_proposal = BaseTranslator._same_proposal_wording(seg.corrected_text, proposed)
+                    if proposed and not same_decided_proposal and not same_current_proposal:
+                        seg.correction_decision = "pending"
+                        seg.correction_decision_text = ""
                     seg.corrected_text = proposed
                     seg.translation_note = value.review_note
                     effective_basis_text = value.basis_text or (proposed or seg.text)
@@ -724,7 +760,9 @@ class OpenAITranslator(BaseTranslator):
         frozen_segment_ids: Optional[Iterable[str]] = None,
         source_language: str = "",
         glossary_version: str = "",
-        verified_glossary: Optional[List[tuple]] = None,
+        verified_glossary: Optional[List[Any]] = None,
+        glossary_entries: Optional[Sequence[Any]] = None,
+        do_not_translate_rules: Optional[Sequence[Any]] = None,
         enable_l3_review: bool = False,
         source_is_final: bool = False,
         cast_pairs: Optional[Iterable[CastPair]] = None,
@@ -743,6 +781,8 @@ class OpenAITranslator(BaseTranslator):
             frozen_segment_ids=frozen_segment_ids,
             source_language=source_language,
             glossary_version=glossary_version,
+            do_not_translate_rules=do_not_translate_rules,
+            glossary_entries=glossary_entries,
         )
 
         self._base_url = base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "")
@@ -782,30 +822,55 @@ class OpenAITranslator(BaseTranslator):
             sample_sources=sample_sources,
         )
 
-    def _effective_glossary_version(self) -> str:
+    def _effective_glossary_version(self, *, batch_rules_version: str = "") -> str:
         base = (self.glossary_version or "").strip()
+        parts: List[str] = []
+        if base:
+            parts.append(base)
         active_pairs = getattr(self, "_active_cast_pairs", None) or ()
-        if not active_pairs:
-            return base
-        serialized_pairs = sorted(
-            [
-                (
-                    getattr(p, "role_ja", ""),
-                    getattr(p, "va_ja", ""),
-                    getattr(p, "role_zh", ""),
-                    getattr(p, "va_zh", ""),
-                    getattr(p, "role_reading", ""),
-                    getattr(p, "va_reading", ""),
-                    tuple(getattr(p, "role_aliases", ()) or ()),
-                    tuple(getattr(p, "va_aliases", ()) or ()),
-                )
-                for p in active_pairs
-            ]
-        )
-        cast_fp = hashlib.sha256(
-            json.dumps(serialized_pairs, ensure_ascii=False).encode("utf-8")
-        ).hexdigest()[:16]
-        return f"{base}|cast:{cast_fp}" if base else f"cast:{cast_fp}"
+        if active_pairs:
+            serialized_pairs = sorted(
+                [
+                    (
+                        getattr(p, "role_ja", ""),
+                        getattr(p, "va_ja", ""),
+                        getattr(p, "role_zh", ""),
+                        getattr(p, "va_zh", ""),
+                        getattr(p, "role_reading", ""),
+                        getattr(p, "va_reading", ""),
+                        tuple(getattr(p, "role_aliases", ()) or ()),
+                        tuple(getattr(p, "va_aliases", ()) or ()),
+                    )
+                    for p in active_pairs
+                ]
+            )
+            cast_fp = hashlib.sha256(
+                json.dumps(serialized_pairs, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+            parts.append(f"cast:{cast_fp}")
+        if batch_rules_version:
+            parts.append(f"br:{batch_rules_version[:24]}")
+        return "|".join(parts)
+
+    def _verified_glossary_for_l2(self) -> List[Any]:
+        """Return verified-only glossary rules for L2 compliance checks (Option A: never alert on model_suggested)."""
+        if self.verified_glossary:
+            return list(self.verified_glossary)
+        out: List[Any] = []
+        for item in self.glossary_entries:
+            status = (
+                item.get("status", "user_verified")
+                if isinstance(item, dict)
+                else getattr(item, "status", "user_verified")
+            )
+            enabled = (
+                item.get("enabled", True)
+                if isinstance(item, dict)
+                else getattr(item, "enabled", True)
+            )
+            if enabled and status == "user_verified":
+                out.append(item)
+        return out
 
     def _split_chunks(self, subtitle_dict):
         """Semantic + timing boundary chunker with parameterized ChunkingConfig."""
@@ -893,14 +958,43 @@ class OpenAITranslator(BaseTranslator):
             return False
         return not body.endswith("}")
 
-    def _read_row(self, value, source):
+    def _read_row(
+        self,
+        value,
+        source,
+        *,
+        row_key: Optional[str] = None,
+        mask_result: Optional[BatchDntMaskResult] = None,
+        already_restored: bool = False,
+    ):
+        row, _issue = self._read_row_checked(
+            value,
+            source,
+            row_key=row_key,
+            mask_result=mask_result,
+            already_restored=already_restored,
+        )
+        return row
+
+    def _read_row_checked(
+        self,
+        value,
+        source,
+        *,
+        row_key: Optional[str] = None,
+        mask_result: Optional[BatchDntMaskResult] = None,
+        already_restored: bool = False,
+    ):
         if not isinstance(value, dict):
-            return None
+            return None, None
         allowed_keys = {"id", "corrected_text", "translation"}
         if "translation" not in value or not set(value).issubset(allowed_keys):
-            return None
+            return None, None
         translated = value.get("translation")
         raw_corrected = value.get("corrected_text", None)
+
+        if not isinstance(translated, str):
+            return None, None
 
         if raw_corrected is None:
             proposed_corrected = None
@@ -912,30 +1006,94 @@ class OpenAITranslator(BaseTranslator):
                 effective_source = source.strip()
             else:
                 if self.source_is_final:
-                    return None
-                if not self._valid_translation(stripped_corr, source):
-                    return None
+                    return None, None
                 proposed_corrected = stripped_corr
                 effective_source = stripped_corr
         else:
-            return None
+            return None, None
 
+        # Strict DNT verification & unmasking BEFORE validation, alignment, L2, and basis_text construction
+        if mask_result is not None and mask_result.has_protections and row_key is not None:
+            rk = str(row_key)
+            expected_bindings = mask_result.bindings_by_row.get(rk, ())
+            if already_restored:
+                expected_counts: Dict[str, int] = {}
+                for b in expected_bindings:
+                    expected_counts[b.raw_text] = expected_counts.get(b.raw_text, 0) + 1
+                for raw_span, need_cnt in expected_counts.items():
+                    if translated.count(raw_span) < need_cnt:
+                        return None, RowIssue(
+                            "translation",
+                            f"缓存译文缺少禁翻内容「{raw_span}」，需重新翻译并原样保留",
+                            True,
+                        )
+            else:
+                unmasked_tr = verify_and_unmask_text(
+                    translated, row_key=rk, mask_result=mask_result, allow_soft_match=True
+                )
+                if not unmasked_tr.ok:
+                    tok_hint = "、".join(b.token for b in expected_bindings)
+                    hint_suffix = f"（本行必须原样保留：{tok_hint}）" if tok_hint else "（本行不应包含任何禁翻占位符）"
+                    return None, RowIssue(
+                        "translation",
+                        f"禁翻占位符校验失败：{unmasked_tr.reason}{hint_suffix}",
+                        True,
+                    )
+                translated = unmasked_tr.text
+
+                if proposed_corrected is not None:
+                    unmasked_corr = verify_and_unmask_text(
+                        proposed_corrected, row_key=rk, mask_result=mask_result, allow_soft_match=True
+                    )
+                    if not unmasked_corr.ok:
+                        # Never let broken/forged placeholder pollute corrected_text or basis_text
+                        proposed_corrected = None
+                        effective_source = source.strip()
+                    else:
+                        restored_corr = unmasked_corr.text.strip()
+                        if not restored_corr or restored_corr == source.strip():
+                            proposed_corrected = None
+                            effective_source = source.strip()
+                        else:
+                            proposed_corrected = restored_corr
+                            effective_source = restored_corr
+
+        if proposed_corrected is not None and not self._valid_translation(proposed_corrected, source):
+            return None, None
         if not self._valid_translation(translated, source):
-            return None
+            return None, None
         if not plausible_columns(
             source, effective_source, translated, self.target_language, self.custom_prompt
         ):
-            return None
-        return make_translation_row(source, proposed_corrected, translated)
+            return None, None
+        return make_translation_row(source, proposed_corrected, translated), None
 
-    def _check_rows(self, raw, keys, sources, offset, *, key_at_pos=None):
+    def _check_rows(
+        self,
+        raw,
+        keys,
+        sources,
+        offset,
+        *,
+        key_at_pos=None,
+        mask_result: Optional[BatchDntMaskResult] = None,
+        already_restored: bool = False,
+    ):
         if key_at_pos is None:
             key_at_pos = dict(enumerate(keys, offset))
         rows, issues = {}, {}
         for pos, key in key_at_pos.items():
-            row = self._read_row(raw.get(key), sources[pos])
+            row, err_issue = self._read_row_checked(
+                raw.get(key),
+                sources[pos],
+                row_key=key,
+                mask_result=mask_result,
+                already_restored=already_restored,
+            )
             if row is None:
-                issues[key] = RowIssue(None, "缺行、重复 ID 或字段无效，请按 items 数组返回合法的 corrected_text 和 translation")
+                issues[key] = err_issue or RowIssue(
+                    None, "缺行、重复 ID 或字段无效，请按 items 数组返回合法的 corrected_text 和 translation"
+                )
             else:
                 rows[pos] = row
         for pos, reason in alignment_issues(sources, rows, self.target_language).items():
@@ -1014,11 +1172,16 @@ class OpenAITranslator(BaseTranslator):
         issues,
         key_to_req_id: Dict[str, str],
         req_id_to_key: Dict[str, str],
+        *,
+        mask_result: Optional[BatchDntMaskResult] = None,
     ):
         requested_ids = [key_to_req_id[k] for k in issues]
-        requested_targets = [
-            self._build_target_entry(key_to_req_id[k], targets[k]) for k in issues
-        ]
+        requested_targets = []
+        for k in issues:
+            entry = self._build_target_entry(key_to_req_id[k], targets[k])
+            if mask_result is not None and mask_result.has_protections and k in mask_result.masked_texts:
+                entry["src"] = mask_result.masked_texts[k]
+            requested_targets.append(entry)
         request = json.dumps(
             {
                 "修复要求": "只重写 repair 中列出的 id，严格按 {\"items\": [{\"id\", \"corrected_text\", \"translation\"}]} 返回，未改原文时 corrected_text 填 null。",
@@ -1103,18 +1266,62 @@ class OpenAITranslator(BaseTranslator):
         results = self._translate_chunk(window, **request_options, _known_rows=read_only)
         return {k: value for k, value in results.items() if k in active or k in frozen}
 
+    def _compose_chunk_prompt(
+        self,
+        *,
+        matched_glossary: Sequence[Any],
+        mask_result: Optional[BatchDntMaskResult],
+    ) -> str:
+        parts: List[str] = []
+        base = (self.custom_prompt or "").strip()
+        if base:
+            parts.append(base)
+        glossary_block = format_batch_glossary_prompt(matched_glossary)
+        if glossary_block:
+            parts.append(glossary_block)
+        if mask_result is not None and mask_result.has_protections:
+            parts.append(mask_result.prompt_instruction())
+        return "\n\n".join(parts)
+
     def _translate_chunk(
         self, subtitle_chunk, before=(), after=(), *, _bisect_depth: int = 0, _known_rows=None, _validated=None,
     ):
         self._check_running()
+        all_keys = list(subtitle_chunk)
+        raw_texts_by_key = {k: self._source_text(subtitle_chunk[k]) for k in all_keys}
+        neighbor_texts = [self._source_text(r) for r in (*before, *after)]
+
+        # 1. DNT placeholder masking (highest priority; row-owned unique tokens)
+        mask_res = mask_texts_for_dnt(
+            raw_texts_by_key,
+            self.do_not_translate_rules,
+            extra_texts_for_salt=neighbor_texts,
+        )
+        # 2. Per-batch glossary matching (only terms actually matching non-DNT text in this chunk)
+        matched_glossary = match_glossary_for_texts(
+            list(raw_texts_by_key.values()),
+            self.glossary_entries,
+            dnt_rules=self.do_not_translate_rules,
+            include_suggested=True,
+        )
+        chunk_custom_prompt = self._compose_chunk_prompt(
+            matched_glossary=matched_glossary,
+            mask_result=mask_res,
+        )
         template = REFLECT_TRANSLATE_PROMPT if self.is_reflect else TRANSLATE_PROMPT
         prompt = Template(template).safe_substitute(
-            target_language=self.target_language, custom_prompt=self.custom_prompt or ""
+            target_language=self.target_language, custom_prompt=chunk_custom_prompt
         )
         if self.source_is_final:
             prompt += "\n待补翻的原文已确认，请只生成译文，每一项的 corrected_text 必须为 null。"
-        all_keys = list(subtitle_chunk)
+        batch_rules_ver = compute_batch_rules_version(
+            matched_glossary=matched_glossary,
+            mask_result=mask_res,
+            row_order=all_keys,
+        )
         params = self._cache_params(prompt)
+        if batch_rules_ver:
+            params["batch_rules_version"] = batch_rules_ver
 
         # Phase 2B two-layer per-segment cache: freeze BatchContextSnapshot BEFORE lookup
         use_segment_cache = (
@@ -1128,6 +1335,7 @@ class OpenAITranslator(BaseTranslator):
             cached_partial_rows.update({k: _validated[k] for k in all_keys if k in _validated and k not in known_rows})
         if use_segment_cache:
             eff_base = self._base_url
+            exact_dnt_slots = [mask_res.exact_spans_by_row.get(k, ()) for k in all_keys]
             snapshot = BatchContextSnapshot.build(
                 batch_rows=list(subtitle_chunk.values()),
                 before=before,
@@ -1139,8 +1347,9 @@ class OpenAITranslator(BaseTranslator):
                 temperature=self.temperature,
                 is_reflect=self.is_reflect,
                 prompt_hash=params["prompt_hash"],
-                glossary_version=self._effective_glossary_version(),
+                glossary_version=self._effective_glossary_version(batch_rules_version=batch_rules_ver),
                 mode="batch",
+                exact_dnt_spans_by_slot=exact_dnt_slots,
             )
             seg_request = build_translation_request(
                 subtitle_chunk=subtitle_chunk,
@@ -1149,6 +1358,21 @@ class OpenAITranslator(BaseTranslator):
                 use_cache=self.use_cache,
                 readonly_keys=cached_partial_rows,
             )
+            if seg_request.cached_rows:
+                # Exact prompt hits can still change their review status when a new
+                # near-homophone is verified or R5 learns a new pattern. Re-evaluate
+                # locally, and send rows that now need it through the same L3 review
+                # a fresh reply would get, so a cache hit cannot keep a rejected rewrite.
+                self._review_cached_rows(
+                    prompt,
+                    subtitle_chunk,
+                    all_keys,
+                    seg_request.cached_rows,
+                    before=before,
+                    after=after,
+                    mask_result=mask_res,
+                    validated=_validated,
+                )
             cached_partial_rows.update(seg_request.cached_rows)
             if _validated is not None:
                 _validated.update(seg_request.cached_rows)
@@ -1166,9 +1390,12 @@ class OpenAITranslator(BaseTranslator):
         }
         req_id_to_key = {rid: k for k, rid in key_to_req_id.items()}
         target_req_ids = [key_to_req_id[k] for k in active_keys]
-        targets_payload = [
-            self._build_target_entry(key_to_req_id[k], active_chunk[k]) for k in active_keys
-        ]
+        targets_payload = []
+        for k in active_keys:
+            entry = self._build_target_entry(key_to_req_id[k], active_chunk[k])
+            if mask_res.has_protections and k in mask_res.masked_texts:
+                entry["src"] = mask_res.masked_texts[k]
+            targets_payload.append(entry)
         # Fold any preceding/following cached rows inside the same window into read-only neighbors
         if cached_partial_rows:
             first_pos = all_keys.index(active_keys[0])
@@ -1292,17 +1519,48 @@ class OpenAITranslator(BaseTranslator):
             for rid, val in raw_by_req_id.items()
             if rid in req_id_to_key
         }
-        rows, issues = self._check_rows(raw, keys, sources, offset, key_at_pos=key_at_pos)
+        cached_already_restored = False
+        if cached and mask_res.has_protections:
+            try:
+                cached_env = json.loads(cached)
+                cached_already_restored = bool(isinstance(cached_env, dict) and cached_env.get("dnt_restored"))
+            except ValueError:
+                cached_already_restored = False
+        rows, issues = self._check_rows(
+            raw,
+            keys,
+            sources,
+            offset,
+            key_at_pos=key_at_pos,
+            mask_result=mask_res,
+            already_restored=cached_already_restored,
+        )
         refresh_cache = not cached or bool(issues) or set(raw) != set(keys)
         trusted_anchors = {
-            k: rows[k].corrected_text for k, issue in issues.items() if issue.column == "translation"
+            k: rows[k].corrected_text for k, issue in issues.items() if issue.column == "translation" and k in rows
         }
         isolate = {k for k, issue in issues.items() if issue.isolate}
         if issues and draft and not parse_failed:
             self._patch_draft(
-                prompt, content, draft, raw, active_chunk, issues, key_to_req_id, req_id_to_key
+                prompt,
+                content,
+                draft,
+                raw,
+                active_chunk,
+                issues,
+                key_to_req_id,
+                req_id_to_key,
+                mask_result=mask_res,
             )
-            rows, issues = self._check_rows(raw, keys, sources, offset, key_at_pos=key_at_pos)
+            rows, issues = self._check_rows(
+                raw,
+                keys,
+                sources,
+                offset,
+                key_at_pos=key_at_pos,
+                mask_result=mask_res,
+                already_restored=False,
+            )
 
         auto_skipped_keys: Set[str] = set()
         consecutive_single_failures = 0
@@ -1434,7 +1692,7 @@ class OpenAITranslator(BaseTranslator):
             if key not in rows or key in auto_skipped_keys:
                 continue
             src = sources[pos]
-            if self.source_is_final or "役" not in src:
+            if self.source_is_final or "役" not in src or mask_res.bindings_by_row.get(key):
                 continue
             row = rows[key]
             proposed = row.corrected_text if row.translation_basis == "proposed_correction" else ""
@@ -1473,20 +1731,24 @@ class OpenAITranslator(BaseTranslator):
                     )
                 auto_verified_cast_positions.add(pos)
 
-        # Phase 3: L2 non-destructive content / glossary / text-phonetic / cast risk assessment
+        # Phase 3: L2 non-destructive content / glossary / DNT / text-phonetic / cast risk assessment
         l2_checkable = {
             i: rows[k]
             for i, k in key_at_pos.items()
             if k in rows and k not in auto_skipped_keys
         }
+        l2_verified = self._verified_glossary_for_l2()
         l2_risks = assess_content_risks(
             sources,
             l2_checkable,
             self.target_language,
-            verified_glossary=self.verified_glossary,
+            source_language=self.source_language,
+            verified_glossary=l2_verified,
+            do_not_translate_rules=self.do_not_translate_rules,
             cast_pairs=active_cast_pairs,
             auto_verified_cast_positions=auto_verified_cast_positions,
         )
+        source_locked_keys: Set[str] = set()
         if l2_risks and self.enable_l3_review:
             l3_positions = high_confidence_l3_candidates(l2_risks)
             if l3_positions:
@@ -1497,7 +1759,7 @@ class OpenAITranslator(BaseTranslator):
                         key_at_pos[pos]: row for pos, row in l2_checkable.items()
                         if pos not in l2_risks and pos not in remaining and row.translation and not row.review_note
                     })
-                self._run_l3_targeted_review(
+                source_locked_keys = self._run_l3_targeted_review(
                     prompt,
                     l3_positions,
                     key_at_pos,
@@ -1507,6 +1769,9 @@ class OpenAITranslator(BaseTranslator):
                     key_to_req_id,
                     req_id_to_key,
                     l2_risks,
+                    before=before,
+                    after=after,
+                    mask_result=mask_res,
                 )
                 l2_checkable = {
                     i: rows[k]
@@ -1517,7 +1782,9 @@ class OpenAITranslator(BaseTranslator):
                     sources,
                     l2_checkable,
                     self.target_language,
-                    verified_glossary=self.verified_glossary,
+                    source_language=self.source_language,
+                    verified_glossary=l2_verified,
+                    do_not_translate_rules=self.do_not_translate_rules,
                     cast_pairs=active_cast_pairs,
                     auto_verified_cast_positions=auto_verified_cast_positions,
                 )
@@ -1539,6 +1806,7 @@ class OpenAITranslator(BaseTranslator):
                     set(auto_skipped_keys)
                     | {key_at_pos[pos] for pos in remaining}
                     | {key_at_pos[pos] for pos in l2_risks}
+                    | source_locked_keys
                 )
                 persist_healthy_segment_cache(
                     request=seg_request,
@@ -1561,14 +1829,108 @@ class OpenAITranslator(BaseTranslator):
                 for k in keys
                 if k in rows
             ]
-            if refresh_cache and not remaining and not auto_skipped_keys:
+            if refresh_cache and not remaining and not auto_skipped_keys and not l2_risks:
+                cache_payload: Dict[str, Any] = {"items": saved_items}
+                if mask_res.has_protections:
+                    cache_payload["dnt_restored"] = True
                 self.cache_manager.set_llm_result(
                     content,
-                    json.dumps({"items": saved_items}, ensure_ascii=False),
+                    json.dumps(cache_payload, ensure_ascii=False),
                     self.model,
                     **params,
                 )
         return merged_rows
+
+    @staticmethod
+    def _mark_l3_pending(rows: Dict[str, TranslationRow], keys: Iterable[str]) -> None:
+        """Record that a high-risk correction could not be re-checked and remains unadopted."""
+        for key in keys:
+            row = rows.get(key)
+            if row is None:
+                continue
+            notes = [n for n in (row.review_note or "").splitlines() if n.strip()]
+            if L3_PENDING_REVIEW_NOTE not in notes:
+                notes.append(L3_PENDING_REVIEW_NOTE)
+            rows[key] = row._replace(review_note="\n".join(notes))
+
+    def _review_cached_rows(
+        self,
+        prompt: str,
+        subtitle_chunk: Dict[str, Any],
+        all_keys: List[str],
+        cached_rows: Dict[str, TranslationRow],
+        *,
+        before: Iterable[Any] = (),
+        after: Iterable[Any] = (),
+        mask_result: Optional[BatchDntMaskResult] = None,
+        validated: Optional[Dict[str, TranslationRow]] = None,
+    ) -> Set[str]:
+        """Re-run L2 on exact cache hits and route rows that now qualify through L3.
+
+        Healthy hits stay as cached. Returns the keys whose cached correction was
+        replaced by a source-locked retranslation.
+        """
+        before = list(before or ())
+        after = list(after or ())
+        sources = [self._source_text(row) for row in (*before, *subtitle_chunk.values(), *after)]
+        offset = len(before)
+        key_at_pos = {pos: key for pos, key in enumerate(all_keys, offset) if key in cached_rows}
+        if not key_at_pos:
+            return set()
+        verified = self._verified_glossary_for_l2()
+
+        def assess() -> Dict[int, List[RiskFlag]]:
+            return assess_content_risks(
+                sources,
+                {pos: cached_rows[key] for pos, key in key_at_pos.items()},
+                self.target_language,
+                source_language=self.source_language,
+                verified_glossary=verified,
+                do_not_translate_rules=self.do_not_translate_rules,
+                cast_pairs=self._active_cast_pairs,
+            )
+
+        risks = assess()
+        locked: Set[str] = set()
+        l3_positions = high_confidence_l3_candidates(risks) if (risks and self.enable_l3_review) else []
+        if l3_positions:
+            # Preserve already-clean cached rows in the chunk before L3 sends any request.
+            if validated is not None:
+                validated.update({
+                    key_at_pos[pos]: cached_rows[key_at_pos[pos]]
+                    for pos in key_at_pos
+                    if pos not in risks and cached_rows[key_at_pos[pos]].translation
+                })
+            key_to_req_id = {
+                key: (str(row["id"]) if isinstance(row, dict) and row.get("id") else str(key))
+                for key, row in subtitle_chunk.items()
+            }
+            req_id_to_key = {rid: key for key, rid in key_to_req_id.items()}
+            locked = self._run_l3_targeted_review(
+                prompt,
+                l3_positions,
+                key_at_pos,
+                sources,
+                cached_rows,
+                subtitle_chunk,
+                key_to_req_id,
+                req_id_to_key,
+                risks,
+                before=before,
+                after=after,
+                mask_result=mask_result,
+            )
+            risks = assess()
+        for pos, flags in risks.items():
+            key = key_at_pos[pos]
+            row = cached_rows[key]
+            notes = [n for n in (row.review_note or "").splitlines() if n.strip()]
+            for flag in flags:
+                if flag.requires_review and flag.message not in notes:
+                    notes.append(flag.message)
+            if notes:
+                cached_rows[key] = row._replace(review_note="\n".join(dict.fromkeys(notes)))
+        return locked
 
     def _run_l3_targeted_review(
         self,
@@ -1581,8 +1943,24 @@ class OpenAITranslator(BaseTranslator):
         key_to_req_id: Dict[str, str],
         req_id_to_key: Dict[str, str],
         l2_risks: Dict[int, List[RiskFlag]],
-    ) -> None:
-        """L3 targeted second-pass review ONLY for high-confidence L2 risk rows."""
+        *,
+        before: Iterable[Any] = (),
+        after: Iterable[Any] = (),
+        mask_result: Optional[BatchDntMaskResult] = None,
+    ) -> Set[str]:
+        """L3 targeted second-pass review ONLY for high-confidence L2 risk rows.
+
+        For rows flagged with high-severity `phonetic_divergence`, locks onto the original ASR
+        sentence (`corrected_text: null`) with read-only neighboring context and refuses any L3
+        reply that re-introduces an unverified correction.
+        """
+        before_texts = [self._source_text(item) for item in (before or ()) if self._source_text(item)]
+        after_texts = [self._source_text(item) for item in (after or ()) if self._source_text(item)]
+        source_locked_positions = {
+            pos
+            for pos in positions
+            if any(f.code == "phonetic_divergence" and f.severity == "high" for f in l2_risks.get(pos, ()))
+        }
         review_targets = []
         review_req_ids = []
         risk_notes = {}
@@ -1593,16 +1971,38 @@ class OpenAITranslator(BaseTranslator):
             rid = key_to_req_id[key]
             review_req_ids.append(rid)
             entry = self._build_target_entry(rid, active_chunk[key])
+            if mask_result is not None and mask_result.has_protections and key in mask_result.masked_texts:
+                entry["src"] = mask_result.masked_texts[key]
             entry["current_translation"] = rows[key].translation
-            if rows[key].translation_basis == "proposed_correction":
+            ctx_before = [s for s in sources[max(0, pos - 2):pos] if s]
+            if len(ctx_before) < 2 and before_texts:
+                ctx_before = [*before_texts[-(2 - len(ctx_before)):], *ctx_before]
+            ctx_after = [s for s in sources[pos + 1:min(len(sources), pos + 3)] if s]
+            if len(ctx_after) < 2 and after_texts:
+                ctx_after = [*ctx_after, *after_texts[:(2 - len(ctx_after))]]
+            if ctx_before:
+                entry["context_before"] = ctx_before
+            if ctx_after:
+                entry["context_after"] = ctx_after
+            if pos in source_locked_positions:
+                entry["lock_source"] = True
+                if rows[key].translation_basis == "proposed_correction":
+                    entry["rejected_corrected_text"] = rows[key].corrected_text
+            elif rows[key].translation_basis == "proposed_correction":
                 entry["current_corrected_text"] = rows[key].corrected_text
             review_targets.append(entry)
             risk_notes[rid] = "；".join(f.message for f in l2_risks.get(pos, ()))
         if not review_req_ids:
-            return
+            return set()
+        instruction = (
+            "仅复核以下高风险条目；context_before/context_after 仅供只读上下文参考，不要输出它们。"
+            "若条目含 lock_source=true，严禁改写原文，必须将 corrected_text 设为 null 并严格按原 ASR 句 src 忠实重译。"
+            "其余条目若原译文已合理请保持，若确有术语遗漏、漏翻或片段纠错请修正为完整整句，"
+            '仍按 {"items": [{"id", "corrected_text", "translation"}]} 输出。'
+        )
         review_payload = json.dumps(
             {
-                "定向复核要求": "仅复核以下高风险条目；若原译文已合理请保持，若确有术语遗漏、漏翻或片段纠错请修正为完整整句，仍按 {\"items\": [{\"id\", \"corrected_text\", \"translation\"}]} 输出。",
+                "定向复核要求": instruction,
                 "risks": risk_notes,
                 "targets": review_targets,
             },
@@ -1616,17 +2016,65 @@ class OpenAITranslator(BaseTranslator):
                 metric_field="l3_review_requests",
             )
             parsed = self._batch_reply(draft, allowed_ids=set(review_req_ids))
-        except (FatalAPIError, BatchTransportError):
+        except FatalAPIError:
             raise
+        except BatchTransportError as exc:
+            # Propagate retryable 429/503 overload only on the initial skip_failed pass
+            # so _collect_batches can defer and replay unresolved L3 rows. All terminal
+            # transport outages (500/502/504, connection/timeout, non-retryable cap, or
+            # failed replay) keep existing translations and mark source-locked rows pending.
+            if (
+                self.skip_failed
+                and getattr(exc, "retryable", True)
+                and exc.status_code in OVERLOAD_STATUSES
+                and not getattr(self._request_runner, "_replay", False)
+            ):
+                raise
+            self._check_running()
+            logger.warning("L3 定向复核传输受阻（保留原 L2 风险提示并标为待核）：%s", exc)
+            self._mark_l3_pending(rows, [key_at_pos[pos] for pos in source_locked_positions])
+            return set()
         except Exception as exc:
+            self._check_running()
             logger.warning("L3 定向复核失败（保留原 L2 风险提示）：%s", exc)
-            return
+            self._mark_l3_pending(rows, [key_at_pos[pos] for pos in source_locked_positions])
+            return set()
+        source_locked_handled: Set[str] = set()
         for pos in positions:
             key = key_at_pos[pos]
             rid = key_to_req_id[key]
-            candidate = self._read_row(parsed.get(rid), sources[pos])
+            candidate = self._read_row(
+                parsed.get(rid),
+                sources[pos],
+                row_key=key,
+                mask_result=mask_result,
+            )
+            if pos in source_locked_positions:
+                if (
+                    candidate is not None
+                    and candidate.translation_basis == "source"
+                    and (candidate.translation or "").strip()
+                ):
+                    old_corr = rows[key].corrected_text if rows[key].translation_basis == "proposed_correction" else ""
+                    advisory = (
+                        f"{SOURCE_LOCKED_REVIEW_PREFIX}「{old_corr}」，已按原 ASR 重译，请点击「试听」确认原声"
+                        if old_corr
+                        else f"{SOURCE_LOCKED_REVIEW_PREFIX}，已按原 ASR 重译，请点击「试听」确认原声"
+                    )
+                    rows[key] = make_translation_row(
+                        sources[pos],
+                        None,
+                        candidate.translation,
+                        review_note=advisory,
+                    )
+                    source_locked_handled.add(key)
+                else:
+                    # Keep original candidate + real basis + high-risk L2 flag, and say so.
+                    self._mark_l3_pending(rows, [key])
+                continue
             if candidate is not None:
                 rows[key] = candidate
+        return source_locked_handled
 
     def _bisect_chunk(self, subtitle_chunk, before, after, depth: int, known_rows=None, validated=None):
         items = list(subtitle_chunk.items())
@@ -1743,14 +2191,37 @@ class OpenAITranslator(BaseTranslator):
         }
 
     def _translate_single(self, text, before, after):
+        single_mask = mask_texts_for_dnt(
+            {"0": text},
+            self.do_not_translate_rules,
+            extra_texts_for_salt=[*(before or ()), *(after or ())],
+        )
+        single_glossary = match_glossary_for_texts(
+            [text],
+            self.glossary_entries,
+            dnt_rules=self.do_not_translate_rules,
+            include_suggested=True,
+        )
+        single_custom = self._compose_chunk_prompt(
+            matched_glossary=single_glossary,
+            mask_result=single_mask,
+        )
         prompt = (
             f"你是字幕译者。只翻译最后一条用户消息，保留人称和语气，"
             f"只输出这一句的{self.target_language}译文。"
         )
-        if self.custom_prompt:
-            prompt += "\n术语和文稿要求：\n" + self.custom_prompt
+        if single_custom:
+            prompt += "\n术语和文稿要求：\n" + single_custom
+        single_rules_ver = compute_batch_rules_version(
+            matched_glossary=single_glossary,
+            mask_result=single_mask,
+            row_order=["0"],
+        )
         content = json.dumps({"before": before, "target": text, "after": after}, ensure_ascii=False)
         params = self._cache_params(prompt)
+        if single_rules_ver:
+            params["batch_rules_version"] = single_rules_ver
+            params["dnt_exact_spans"] = list(single_mask.exact_spans_by_row.get("0", ()))
         cached = (
             self.cache_manager.get_llm_result(content, self.model, **params)
             if self.use_cache
@@ -1761,23 +2232,43 @@ class OpenAITranslator(BaseTranslator):
             and self._usable_single(cached, text)
             and not ((before or after) and same_wording(cached, CONTEXT_ACKNOWLEDGEMENT))
         ):
-            return cached
+            if not single_mask.has_protections or all(
+                cached.count(b.raw_text) >= sum(1 for x in single_mask.bindings_by_row["0"] if x.raw_text == b.raw_text)
+                for b in single_mask.bindings_by_row.get("0", ())
+            ):
+                return cached
         references = [{"before": before, "after": after}]
         if before or after:
             references.append({"before": [], "after": []})
+        elif single_mask.has_protections:
+            # Always give DNT-protected single-row translation one targeted retry on placeholder slip
+            references.append({"before": [], "after": []})
+        send_text = single_mask.masked_texts["0"] if single_mask.has_protections else text
+        last_dnt_reason = ""
         for reference in references:
             self._check_running()
-            value, _ = self._invoke_api(prompt, text, reference=reference, metric_field="single_requests")
+            value, _ = self._invoke_api(prompt, send_text, reference=reference, metric_field="single_requests")
             self._check_running()
             value = re.sub(r"<think>.*?</think>", "", value or "", flags=re.DOTALL).strip()
             if (reference["before"] or reference["after"]) and same_wording(
                 value, CONTEXT_ACKNOWLEDGEMENT
             ):
                 continue
+            if single_mask.has_protections:
+                unmasked = verify_and_unmask_text(
+                    value, row_key="0", mask_result=single_mask, allow_soft_match=True
+                )
+                if not unmasked.ok:
+                    last_dnt_reason = unmasked.reason
+                    logger.warning("单行补翻禁翻占位符校验失败（将重试或中止）：%s", unmasked.reason)
+                    continue
+                value = unmasked.text
             if self._usable_single(value, text):
                 if self.use_cache:
                     self.cache_manager.set_llm_result(content, value, self.model, **params)
                 return value
+        if last_dnt_reason:
+            raise ValueError(f"禁翻占位符校验未通过：{last_dnt_reason}")
         raise ValueError("补翻未返回与当前字幕对应的有效译文")
 
     def _usable_single(self, value, source):
@@ -1820,11 +2311,16 @@ class OpenAITranslator(BaseTranslator):
         level = self._format_level
         try:
             return self.client.chat.completions.create(**options, **formats[level])
-        except APIStatusError as error:
-            if level < len(formats) - 1 and error.status_code in (400, 422) and re.search(
-                r"response[_. -]?(?:format|schema)|json[_. -]?(?:schema|object)|structured output|"
-                r"anyOf|nullable|\bstrict\b|additionalProperties",
-                str(error), re.I,
+        except Exception as error:
+            if (
+                level < len(formats) - 1
+                and getattr(error, "status_code", None) in (400, 422)
+                and re.search(
+                    r"response[_. -]?(?:format|schema)|json[_. -]?(?:schema|object)|structured output|"
+                    r"anyOf|nullable|\bstrict\b|additionalProperties",
+                    str(error),
+                    re.I,
+                )
             ):
                 raise _UnsupportedResponseFormat(level) from error
             raise
@@ -1856,6 +2352,7 @@ class GoogleTranslator(BaseTranslator):
         skip_keys: Optional[Iterable[str]] = None,
         skip_failed: bool = False,
         use_cache: bool = True,
+        do_not_translate_rules: Optional[Sequence[Any]] = None,
     ):
         self.target_code = _target_code(target_language, "Google", "zh-CN", "zh-TW", {"jw": "jv"})
         super().__init__(
@@ -1868,6 +2365,7 @@ class GoogleTranslator(BaseTranslator):
             skip_keys=skip_keys,
             skip_failed=skip_failed,
             use_cache=use_cache,
+            do_not_translate_rules=do_not_translate_rules,
         )
         self.session = requests.Session()
         self.endpoint = "https://translate.google.com/m"
@@ -1882,9 +2380,14 @@ class GoogleTranslator(BaseTranslator):
 
         for idx, text in subtitle_chunk.items():
             try:
-                lookup_text = text[:5000]  # google translate max length (read/write use identical key)
-                # 检查缓存
-                cache_params = {"target_language": target_lang}
+                line_mask = mask_texts_for_dnt({str(idx): text}, self.do_not_translate_rules)
+                send_text = line_mask.masked_texts[str(idx)] if line_mask.has_protections else text
+                lookup_text = send_text[:5000]  # google translate max length (read/write use identical key)
+                cache_params: Dict[str, Any] = {"target_language": target_lang}
+                if line_mask.has_protections:
+                    cache_params["dnt_version"] = compute_batch_rules_version(
+                        mask_result=line_mask, row_order=[str(idx)]
+                    )
                 cache_result = (
                     self.cache_manager.get_translation(
                         lookup_text, TranslatorType.GOOGLE.value, **cache_params
@@ -1898,20 +2401,47 @@ class GoogleTranslator(BaseTranslator):
                     logger.info(f"使用缓存的Google翻译结果：{idx}")
                     continue
 
-                response = self.session.get(
-                    self.endpoint,
-                    params={"tl": target_lang, "sl": "auto", "q": lookup_text},
-                    headers=self.headers,
-                    timeout=self.timeout,
-                )
+                attempts = 2 if line_mask.has_protections else 1
+                last_dnt_reason = ""
+                translated_text = None
+                for _attempt in range(attempts):
+                    response = self.session.get(
+                        self.endpoint,
+                        params={"tl": target_lang, "sl": "auto", "q": lookup_text},
+                        headers=self.headers,
+                        timeout=self.timeout,
+                    )
+                    response.raise_for_status()
+                    re_result = re.findall(
+                        r'(?s)class="(?:t0|result-container)">(.*?)<', response.text
+                    )
+                    if not re_result:
+                        translated_text = "ERROR"
+                        logger.warning(f"无法从Google翻译响应中提取翻译结果: {idx}")
+                        break
+                    candidate = html.unescape(re_result[0])
+                    if line_mask.has_protections:
+                        unmasked = verify_and_unmask_text(
+                            candidate, row_key=str(idx), mask_result=line_mask, allow_soft_match=True
+                        )
+                        if not unmasked.ok:
+                            last_dnt_reason = unmasked.reason
+                            logger.warning("Google 翻译行 %s 禁翻校验失败：%s", idx, unmasked.reason)
+                            continue
+                        candidate = unmasked.text
+                    translated_text = candidate
+                    break
 
-                response.raise_for_status()
-                re_result = re.findall(
-                    r'(?s)class="(?:t0|result-container)">(.*?)<', response.text
-                )
-                if re_result:
-                    translated_text = html.unescape(re_result[0])
-                    # 保存到缓存
+                if translated_text is None:
+                    result[idx] = RowFailure(
+                        row_key=idx,
+                        stage="translate",
+                        original_text=text,
+                        reason=f"Google 翻译禁翻占位符校验未通过：{last_dnt_reason}",
+                    )
+                elif translated_text == "ERROR":
+                    result[idx] = "ERROR"
+                else:
                     if self.use_cache:
                         self.cache_manager.set_translation(
                             lookup_text,
@@ -1920,9 +2450,6 @@ class GoogleTranslator(BaseTranslator):
                             **cache_params,
                         )
                     result[idx] = translated_text
-                else:
-                    result[idx] = "ERROR"
-                    logger.warning(f"无法从Google翻译响应中提取翻译结果: {idx}")
             except Exception as e:
                 result[idx] = RowFailure(row_key=idx, stage="translate", original_text=text,
                                          reason=f"Google 翻译到 {target_lang} 失败：{e}")
@@ -1944,6 +2471,7 @@ class DeepLXTranslator(BaseTranslator):
         skip_failed: bool = False,
         use_cache: bool = True,
         endpoint: Optional[str] = None,
+        do_not_translate_rules: Optional[Sequence[Any]] = None,
     ):
         self.target_code = _target_code(target_language, "DeepLX", "zh", "zh-Hant", {"no": "nb", "jw": "jv"})
         super().__init__(
@@ -1956,6 +2484,7 @@ class DeepLXTranslator(BaseTranslator):
             skip_keys=skip_keys,
             skip_failed=skip_failed,
             use_cache=use_cache,
+            do_not_translate_rules=do_not_translate_rules,
         )
         self.session = requests.Session()
         resolved_endpoint = (endpoint or os.getenv("DEEPLX_ENDPOINT") or "").strip()
@@ -1970,14 +2499,19 @@ class DeepLXTranslator(BaseTranslator):
 
         for idx, text in subtitle_chunk.items():
             try:
-                # 检查缓存
-                cache_params = {
+                line_mask = mask_texts_for_dnt({str(idx): text}, self.do_not_translate_rules)
+                send_text = line_mask.masked_texts[str(idx)] if line_mask.has_protections else text
+                cache_params: Dict[str, Any] = {
                     "target_language": target_lang,
                     "endpoint": self.endpoint,
                 }
+                if line_mask.has_protections:
+                    cache_params["dnt_version"] = compute_batch_rules_version(
+                        mask_result=line_mask, row_order=[str(idx)]
+                    )
                 cache_result = (
                     self.cache_manager.get_translation(
-                        text, TranslatorType.DEEPLX.value, **cache_params
+                        send_text, TranslatorType.DEEPLX.value, **cache_params
                     )
                     if self.use_cache
                     else None
@@ -1988,28 +2522,49 @@ class DeepLXTranslator(BaseTranslator):
                     logger.info(f"使用缓存的DeepLX翻译结果：{idx}")
                     continue
 
-                response = self.session.post(
-                    self.endpoint,
-                    json={
-                        "text": text,
-                        "source_lang": "auto",
-                        "target_lang": target_lang,
-                    },
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-                payload = response.json()
-                if payload.get("code", 200) != 200 or not isinstance(payload.get("data"), str):
-                    raise ValueError(payload.get("message") or "DeepLX 返回无效译文")
-                translated_text = payload["data"]
-
-                # 保存到缓存
-                if self.use_cache:
-                    self.cache_manager.set_translation(
-                        text, translated_text, TranslatorType.DEEPLX.value, **cache_params
+                attempts = 2 if line_mask.has_protections else 1
+                last_dnt_reason = ""
+                translated_text = None
+                for _attempt in range(attempts):
+                    response = self.session.post(
+                        self.endpoint,
+                        json={
+                            "text": send_text,
+                            "source_lang": "auto",
+                            "target_lang": target_lang,
+                        },
+                        timeout=self.timeout,
                     )
+                    response.raise_for_status()
+                    payload = response.json()
+                    if payload.get("code", 200) != 200 or not isinstance(payload.get("data"), str):
+                        raise ValueError(payload.get("message") or "DeepLX 返回无效译文")
+                    candidate = payload["data"]
+                    if line_mask.has_protections:
+                        unmasked = verify_and_unmask_text(
+                            candidate, row_key=str(idx), mask_result=line_mask, allow_soft_match=True
+                        )
+                        if not unmasked.ok:
+                            last_dnt_reason = unmasked.reason
+                            logger.warning("DeepLX 翻译行 %s 禁翻校验失败：%s", idx, unmasked.reason)
+                            continue
+                        candidate = unmasked.text
+                    translated_text = candidate
+                    break
 
-                result[idx] = translated_text
+                if translated_text is None:
+                    result[idx] = RowFailure(
+                        row_key=idx,
+                        stage="translate",
+                        original_text=text,
+                        reason=f"DeepLX 翻译禁翻占位符校验未通过：{last_dnt_reason}",
+                    )
+                else:
+                    if self.use_cache:
+                        self.cache_manager.set_translation(
+                            send_text, translated_text, TranslatorType.DEEPLX.value, **cache_params
+                        )
+                    result[idx] = translated_text
             except Exception as e:
                 result[idx] = RowFailure(row_key=idx, stage="translate", original_text=text,
                                          reason=f"DeepLX 翻译到 {target_lang} 失败：{e}")
@@ -2040,7 +2595,9 @@ class TranslatorFactory:
         frozen_segment_ids: Optional[Iterable[str]] = None,
         source_language: str = "",
         glossary_version: str = "",
-        verified_glossary: Optional[List[tuple]] = None,
+        verified_glossary: Optional[List[Any]] = None,
+        glossary_entries: Optional[Sequence[Any]] = None,
+        do_not_translate_rules: Optional[Sequence[Any]] = None,
         enable_l3_review: bool = False,
         cast_pairs: Optional[Iterable[CastPair]] = None,
         project_hint: str = "",
@@ -2067,6 +2624,8 @@ class TranslatorFactory:
                     source_language=source_language,
                     glossary_version=glossary_version,
                     verified_glossary=verified_glossary,
+                    glossary_entries=glossary_entries,
+                    do_not_translate_rules=do_not_translate_rules,
                     enable_l3_review=enable_l3_review,
                     cast_pairs=cast_pairs,
                     project_hint=project_hint,
@@ -2081,6 +2640,7 @@ class TranslatorFactory:
                     skip_keys=skip_keys,
                     skip_failed=skip_failed,
                     use_cache=use_cache,
+                    do_not_translate_rules=do_not_translate_rules,
                 )
             elif translator_type == TranslatorType.DEEPLX:
                 batch_num = 5
@@ -2093,6 +2653,7 @@ class TranslatorFactory:
                     skip_failed=skip_failed,
                     use_cache=use_cache,
                     endpoint=deeplx_endpoint,
+                    do_not_translate_rules=do_not_translate_rules,
                 )
             else:
                 raise ValueError(f"不支持的翻译器类型：{translator_type}")

@@ -775,52 +775,101 @@ def _map_cues_to_raw_words(
     total = len(raw_words)
     cursor = 0
 
+    def _slice_overlap_ms(slice_words: Sequence[RawWordEvidence], a: int, b: int) -> int:
+        ov = 0
+        for cw in slice_words:
+            if cw.end_ms > cw.start_ms:
+                ov += max(0, min(cw.end_ms, b) - max(cw.start_ms, a))
+            elif a <= cw.start_ms <= b:
+                ov += 1
+        return ov
+
+    def _next_has_own_slice(
+        from_idx: int,
+        next_seg: ASRDataSeg,
+        next_target: str,
+        after_next_seg: Optional[ASRDataSeg] = None,
+    ) -> bool:
+        """Whether the next cue still has a matching word run after ``from_idx`` that belongs to it."""
+        for start_idx in range(from_idx, total):
+            w0 = raw_words[start_idx]
+            if w0.start_ms > next_seg.end_time + 800:
+                return False
+            if w0.end_ms < next_seg.start_time - 800:
+                continue
+            acc = ""
+            for end_idx in range(start_idx, total):
+                if raw_words[end_idx].start_ms > next_seg.end_time + 800:
+                    break
+                acc += word_norms[end_idx]
+                if acc == next_target:
+                    cand = raw_words[start_idx:end_idx + 1]
+                    ov_self = _slice_overlap_ms(cand, int(next_seg.start_time), int(next_seg.end_time))
+                    ov_after = (
+                        _slice_overlap_ms(cand, int(after_next_seg.start_time), int(after_next_seg.end_time))
+                        if after_next_seg is not None
+                        else 0
+                    )
+                    if ov_self > 0 and ov_self >= ov_after:
+                        return True
+                    break
+                if len(acc) > len(next_target) or not next_target.startswith(acc):
+                    break
+        return False
+
+    def _next_claims_slice(
+        min_start: int,
+        cand_start: int,
+        cand_word_end: int,
+        next_seg: ASRDataSeg,
+        next_target: str,
+    ) -> bool:
+        """Whether ``next_seg`` matches a word run covering ``[cand_start, cand_word_end)``."""
+        if not next_target:
+            return False
+        scan_from = max(min_start, cand_start - len(next_target) - 8)
+        for s in range(scan_from, cand_start + 1):
+            w0 = raw_words[s]
+            if w0.start_ms > next_seg.end_time + 800:
+                break
+            if w0.end_ms < next_seg.start_time - 1500:
+                continue
+            acc = ""
+            for e in range(s, total):
+                if raw_words[e].start_ms > next_seg.end_time + 800:
+                    break
+                acc += word_norms[e]
+                if acc == next_target:
+                    if e + 1 >= cand_word_end:
+                        return True
+                    break
+                if len(acc) > len(next_target) or not next_target.startswith(acc):
+                    break
+        return False
+
     for idx, seg in enumerate(cues, 1):
         target = normalize_asr_text(seg.text)
         found_slice: Optional[Tuple[int, int]] = None
+        next_seg = cues[idx] if idx < len(cues) else None
+        next_target = normalize_asr_text(next_seg.text) if next_seg is not None else ""
+        after_next_seg = cues[idx + 1] if idx + 1 < len(cues) else None
 
         if target:
-            for start_idx in range(cursor, total):
-                w0 = raw_words[start_idx]
-                if w0.start_ms > seg.end_time + 800:
-                    break
-                if w0.end_ms < seg.start_time - 800:
-                    continue
-                acc = ""
-                for end_idx in range(start_idx, total):
-                    w = raw_words[end_idx]
-                    if w.start_ms > seg.end_time + 800:
-                        break
-                    acc += word_norms[end_idx]
-                    if acc == target:
-                        k = end_idx + 1
-                        while (
-                            k < total
-                            and not word_norms[k]
-                            and raw_words[k].end_ms <= seg.end_time + 250
-                            and raw_words[k].text in seg.text
-                        ):
-                            k += 1
-                        found_slice = (start_idx, k)
-                        cursor = k
-                        break
-                    if len(acc) > len(target) or not target.startswith(acc):
-                        break
-                if found_slice is not None:
-                    break
-
-            if found_slice is None:
-                # Fallback for cues whose display boundaries were tightened (e.g., DTW
-                # re-anchoring across an intra-cue silence gap) while preserving exact text.
-                search_limit = min(total, cursor + 40)
-                for start_idx in range(cursor, search_limit):
+            def _collect_matches(allow_earlier_lead: bool) -> List[Tuple[int, int, int, bool]]:
+                # Returns list of (start_idx, end_excl, overlap_ms, stolen_from_next)
+                matches: List[Tuple[int, int, int, bool]] = []
+                limit = min(total, cursor + 60) if allow_earlier_lead else total
+                for start_idx in range(cursor, limit):
                     w0 = raw_words[start_idx]
                     if w0.start_ms > seg.end_time + 800:
                         break
+                    if not allow_earlier_lead and w0.end_ms < seg.start_time - 800:
+                        continue
                     acc = ""
-                    for end_idx in range(start_idx, min(total, start_idx + 32)):
+                    end_limit = min(total, start_idx + 32) if allow_earlier_lead else total
+                    for end_idx in range(start_idx, end_limit):
                         w = raw_words[end_idx]
-                        if w.start_ms > seg.end_time + 60_000:
+                        if w.start_ms > seg.end_time + (60_000 if allow_earlier_lead else 800):
                             break
                         acc += word_norms[end_idx]
                         if acc == target:
@@ -833,17 +882,58 @@ def _map_cues_to_raw_words(
                             ):
                                 k += 1
                             cand = raw_words[start_idx:k]
-                            if any(
+                            if not allow_earlier_lead or any(
                                 cw.end_ms >= seg.start_time - 1500 and cw.start_ms <= seg.end_time + 1500
                                 for cw in cand
                             ):
-                                found_slice = (start_idx, k)
-                                cursor = k
+                                ov = _slice_overlap_ms(cand, int(seg.start_time), int(seg.end_time))
+                                ov_next = (
+                                    _slice_overlap_ms(cand, int(next_seg.start_time), int(next_seg.end_time))
+                                    if next_seg is not None
+                                    else 0
+                                )
+                                # A run sitting mostly inside the next cue belongs to it when
+                                # the next cue uses these words and has no own run afterward.
+                                # A boundary drift of a few ms must not hand it to this cue.
+                                stolen = bool(
+                                    next_seg is not None
+                                    and ov_next > 0
+                                    and (
+                                        ov == 0
+                                        or (
+                                            ov_next > ov
+                                            and target in next_target
+                                            and (
+                                                next_target.startswith(target)
+                                                or _next_claims_slice(cursor, start_idx, end_idx + 1, next_seg, next_target)
+                                            )
+                                            and not _next_has_own_slice(k, next_seg, next_target, after_next_seg)
+                                        )
+                                    )
+                                )
+                                matches.append((start_idx, k, ov, stolen))
                             break
                         if len(acc) > len(target) or not target.startswith(acc):
                             break
-                    if found_slice is not None:
+                    if not allow_earlier_lead and matches and matches[-1][2] > 0 and not matches[-1][3]:
                         break
+                return matches
+
+            candidates = _collect_matches(allow_earlier_lead=False)
+            usable = [m for m in candidates if not m[3]]
+            if not usable or all(m[2] == 0 for m in usable):
+                fb_candidates = _collect_matches(allow_earlier_lead=True)
+                seen_pairs = {(m[0], m[1]) for m in candidates}
+                for m in fb_candidates:
+                    if (m[0], m[1]) not in seen_pairs:
+                        candidates.append(m)
+                        seen_pairs.add((m[0], m[1]))
+            non_stolen = [m for m in candidates if not m[3]]
+            if non_stolen:
+                # Prefer actual overlap with this cue, then earliest word-stream index.
+                best = min(non_stolen, key=lambda m: (0 if m[2] > 0 else 1, m[0]))
+                found_slice = (best[0], best[1])
+                cursor = best[1]
 
         if found_slice is not None:
             start_i, end_i = found_slice
@@ -858,6 +948,15 @@ def _map_cues_to_raw_words(
                 if all(w.timing_origin == TIMING_ORIGIN_REAL_WORD for w in slice_words)
                 else default_origin
             )
+            if all(w.end_ms <= w.start_ms for w in slice_words):
+                align_status = "zero_duration_words"
+            elif (
+                all(w.start_ms > seg.end_time for w in slice_words)
+                or all(w.end_ms < seg.start_time for w in slice_words)
+            ):
+                align_status = "boundary_disjoint"
+            else:
+                align_status = "exact_word_mapped"
             projections.append(
                 SubtitleCueProjection(
                     cue_index=idx,
@@ -866,7 +965,7 @@ def _map_cues_to_raw_words(
                     end_ms=int(seg.end_time),
                     text=seg.text,
                     timing_origin=cue_origin,
-                    alignment_status="exact_word_mapped",
+                    alignment_status=align_status,
                     source_word_ids=wids,
                 )
             )

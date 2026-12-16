@@ -50,6 +50,8 @@ from app.core.bk_asr.row_retranscriber import (
     apply_multipass_context_ranking,
     audition_placeholder,
     extract_glossary_source_terms,
+    has_context_scores,
+    relisten_scoring_signature,
     relisten_span_key,
     retranscribe_subtitle_rows,
     with_verification_spans,
@@ -64,12 +66,16 @@ from app.core.subtitle_processor.review_assistant import (
     PRIORITY_ORDER,
     gloss_candidates_batch_in_chinese,
     is_chinese_target_language,
+    relisten_context_for_rows,
 )
 from app.core.utils.cancellation import check_cancelled
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from app.thread.review_threads import (
     CompareCandidatesThread,
     MultiPassRetranscribeThread,
+    RelistenRescoreThread,
+    relisten_scoring_request,
+    score_relisten_results,
 )
 
 
@@ -125,51 +131,16 @@ class RowRetranscribeThread(CancellableThread):
             )
             check_cancelled()
             if self.auto_chinese_gloss and results and self.subtitle_config is not None:
-                keys = list(self.subtitle_rows.keys())
-                reqs = []
-                for idx, item in enumerate(results):
-                    cands = [t for t in dict.fromkeys((item.whisper_text, item.qwen_text, item.recommended_text)) if t and t.strip()]
-                    if not cands:
-                        continue
-                    src_rows = sorted(item.source_rows) if item.source_rows else ([item.row_index] if item.row_index >= 0 else [])
-                    before = [
-                        (self.subtitle_rows[keys[i]].get("original_subtitle") or "", self.subtitle_rows[keys[i]].get("translated_subtitle") or "")
-                        for i in range(max(0, src_rows[0] - 2), src_rows[0])
-                        if src_rows and 0 <= i < len(keys)
-                    ]
-                    after = [
-                        (self.subtitle_rows[keys[i]].get("original_subtitle") or "", self.subtitle_rows[keys[i]].get("translated_subtitle") or "")
-                        for i in range(src_rows[-1] + 1, min(len(keys), src_rows[-1] + 3))
-                        if src_rows and 0 <= i < len(keys)
-                    ]
-                    cur_tr = " ".join(
-                        (self.subtitle_rows[keys[i]].get("translated_subtitle") or "").strip()
-                        for i in src_rows
-                        if 0 <= i < len(keys)
-                    ).strip()
-                    reqs.append({
-                        "id": str(idx),
-                        "before": before,
-                        "after": after,
-                        "current_text": item.current_text,
-                        "current_translation": cur_tr,
-                        "candidates": cands,
-                    })
-                if reqs:
-                    self.progress.emit(90, f"正在为 {len(reqs)} 项重听结果批量生成中文参考…")
-                    glosses = gloss_candidates_batch_in_chinese(
-                        reqs,
-                        subtitle_config=self.subtitle_config,
-                        custom_prompt=self.custom_prompt,
-                        target_language=self.target_language,
-                        stop_event=self._stop_event,
-                        progress=lambda done, total: self.progress.emit(
-                            90 + int(8 * done / max(1, total)),
-                            f"正在生成中文参考 ({done}/{total})…",
-                        ),
-                    )
-                    for idx, item in enumerate(results):
-                        setattr(item, "chinese_gloss_map", glosses.get(str(idx)) or {})
+                results = score_relisten_results(
+                    results,
+                    self.subtitle_rows,
+                    subtitle_config=self.subtitle_config,
+                    custom_prompt=self.custom_prompt,
+                    target_language=self.target_language,
+                    stop_event=self._stop_event,
+                    progress=self.progress.emit,
+                    gloss_fn=gloss_candidates_batch_in_chinese,
+                )
             check_cancelled()
             self.progress.emit(100, f"重听完成，共 {len(results)} 项结果")
             self.finished.emit([item.with_context_ranking() for item in results])
@@ -219,6 +190,8 @@ class RowRetranscribeDialog(QDialog):
         self._verification_spans = verification_spans
         self._on_results_ready = on_results_ready
         self._pending_cached_entries: list = []
+        self._rescore_fallback: list = []
+        self._rescore_attempted = False
         self._active_run_mode: str = ""
         self.restored_from_cache: bool = False
         self.results: List[RowRetranscribeResult] = []
@@ -492,6 +465,33 @@ class RowRetranscribeDialog(QDialog):
             return MultiPassRowResult.from_dict(payload)
         return RowRetranscribeResult.from_dict(payload)
 
+    def _expected_scoring_signature(self, entry) -> str:
+        request = relisten_scoring_request(entry, self.subtitle_rows)
+        return (
+            relisten_scoring_signature(request, self._target_language, custom_prompt=self.custom_prompt)
+            if request
+            else ""
+        )
+
+    @staticmethod
+    def _without_scoring(entry):
+        """Keep the cached model readings but drop fits/glosses scored under another context."""
+        payload = {**entry.to_dict(), "scoring_signature": "", "stale_scoring": True}
+        if isinstance(entry, MultiPassRowResult):
+            return MultiPassRowResult.from_dict(payload)
+        return RowRetranscribeResult.from_dict(payload)
+
+    def _needs_rescoring(self, entry) -> bool:
+        """Re-score cached entries whose saved scores are stale or were never scored yet."""
+        needs_score = bool(entry.stale_scoring or (not entry.scoring_signature and not has_context_scores(entry)))
+        return bool(
+            self.subtitle_config is not None
+            and self.auto_chinese_checkbox.isChecked()
+            and entry.decode_succeeded
+            and needs_score
+            and relisten_scoring_request(entry, self.subtitle_rows) is not None
+        )
+
     def _match_cached_payload(self, mode):
         cached, missing = [], []
         expected = MultiPassRowResult if mode == "multipass" else RowRetranscribeResult
@@ -500,8 +500,13 @@ class RowRetranscribeDialog(QDialog):
                                     is_merged=target["is_merged"])
             hit = self._cached_results.get(f"{mode}|{key}")
             if isinstance(hit, expected):
-                cached.append(self._rebind_cached_entry(hit, row_index=target["row_index"],
-                              row_key=target["row_key"], source_rows=target["source_rows"]))
+                entry = self._rebind_cached_entry(hit, row_index=target["row_index"],
+                                                  row_key=target["row_key"], source_rows=target["source_rows"])
+                # The key binds time and wording only. Scores also depend on the
+                # original ASR, neighbours, translations and language, so re-check them.
+                if entry.scoring_signature and entry.scoring_signature != self._expected_scoring_signature(entry):
+                    entry = self._without_scoring(entry)
+                cached.append(entry)
             elif target.get("audition_only"):
                 cached.append(audition_placeholder(target, multipass=mode == "multipass"))
             else:
@@ -595,10 +600,43 @@ class RowRetranscribeDialog(QDialog):
             self.status_label.setText(self.tr("没有可重听的字幕行"))
         self._sync_apply_enabled()
 
+    def _start_rescore(self, cached: list, *, keep: Sequence = ()) -> bool:
+        """Re-score cached readings whose saved context scores are stale. No audio is decoded."""
+        if self._rescore_attempted:
+            return False
+        stale = [entry for entry in cached if self._needs_rescoring(entry)]
+        if not stale:
+            return False
+        self._rescore_attempted = True
+        stale_ids = {id(entry) for entry in stale}
+        entries = [*keep, *cached]
+        self._pending_cached_entries = [entry for entry in entries if id(entry) not in stale_ids]
+        self._rescore_fallback = stale
+        self.busy_bar.show()
+        self.busy_bar.start()
+        self.rerun_btn.setEnabled(False)
+        self.status_label.setText(
+            self.tr(f"已复用 {len(entries)} 项重听读数，其中 {len(stale)} 项语境评分已过期，正在按当前语境重新评分…")
+        )
+        self.worker = RelistenRescoreThread(
+            stale,
+            subtitle_rows=self.subtitle_rows,
+            subtitle_config=self.subtitle_config,
+            custom_prompt=self.custom_prompt,
+            target_language=self._target_language,
+        )
+        self.worker.progress.connect(self._on_retranscribe_progress)
+        self.worker.finished.connect(self._on_finished)
+        self.worker.error.connect(self._on_error)
+        self.worker.start()
+        return True
+
     def _start_worker(self, *, force: bool = False):
         self._stop_workers()
         self._compare_cache.clear()
         self._pending_cached_entries = []
+        self._rescore_fallback = []
+        self._rescore_attempted = False
         self.restored_from_cache = False
         self.compare_chinese_btn.setEnabled(False)
         self.compare_result_label.hide()
@@ -612,6 +650,8 @@ class RowRetranscribeDialog(QDialog):
         if not force and self._cached_results and run_payload:
             cached_entries, missing_payload = self._match_cached_payload(mode)
             if cached_entries and not missing_payload:
+                if self._start_rescore(cached_entries):
+                    return
                 self.busy_bar.stop()
                 self.busy_bar.hide()
                 self.rerun_btn.setEnabled(True)
@@ -689,8 +729,10 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.stop()
         self.busy_bar.hide()
         self.rerun_btn.setEnabled(True)
-        pending = list(self._pending_cached_entries)
+        # A failed re-score still shows the cached readings, just without context scores.
+        pending = list(self._pending_cached_entries) + list(self._rescore_fallback)
         self._pending_cached_entries = []
+        self._rescore_fallback = []
         if pending:
             self._render_results(pending, from_cache=True)
             hits = sum(entry.decode_succeeded for entry in pending)
@@ -712,9 +754,20 @@ class RowRetranscribeDialog(QDialog):
         fresh_results = [with_verification_spans(entry, self._verification_spans) for entry in results or ()]
         mode = self._active_run_mode or self._current_cache_mode()
         self._persist_results(fresh_results, mode)
+        rescored = bool(self._rescore_fallback)
         pending = list(self._pending_cached_entries)
         self._pending_cached_entries = []
+        self._rescore_fallback = []
         combined = pending + fresh_results
+        # Partially cached runs decode the missing rows first; stale cached scores follow.
+        if not rescored and self._start_rescore(pending, keep=fresh_results):
+            return
+        if rescored:
+            self._render_results(combined, from_cache=True)
+            self.status_label.setText(
+                self.tr(f"已复用保存的重听读数，并按当前语境重新评分（共 {len(combined)} 项）。")
+            )
+            return
         self._render_results(combined, from_cache=False, partial_cached_count=sum(r.decode_succeeded for r in pending))
 
     @staticmethod
@@ -963,27 +1016,11 @@ class RowRetranscribeDialog(QDialog):
     def _surrounding_context_for_item(self, item: RowRetranscribeResult, window: int = 2):
         if not self.subtitle_rows:
             return [], [], ""
-        keys = list(self.subtitle_rows.keys())
         source_rows = sorted(item.source_rows) if item.source_rows else ([item.row_index] if item.row_index >= 0 else [])
         if not source_rows:
             return [], [], ""
-        first_idx, last_idx = source_rows[0], source_rows[-1]
-        before = [
-            (self.subtitle_rows[keys[i]].get("original_subtitle") or "", self.subtitle_rows[keys[i]].get("translated_subtitle") or "")
-            for i in range(max(0, first_idx - window), first_idx)
-            if 0 <= i < len(keys)
-        ]
-        after = [
-            (self.subtitle_rows[keys[i]].get("original_subtitle") or "", self.subtitle_rows[keys[i]].get("translated_subtitle") or "")
-            for i in range(last_idx + 1, min(len(keys), last_idx + 1 + window))
-            if 0 <= i < len(keys)
-        ]
-        cur_tr = " ".join(
-            (self.subtitle_rows[keys[i]].get("translated_subtitle") or "").strip()
-            for i in source_rows
-            if 0 <= i < len(keys)
-        ).strip()
-        return before, after, cur_tr
+        ctx = relisten_context_for_rows(self.subtitle_rows, source_rows, window=window)
+        return ctx["before"], ctx["after"], ctx["current_translation"]
 
     def _compare_selected_in_chinese(self):
         row = self.table.currentRow()

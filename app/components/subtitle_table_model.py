@@ -28,8 +28,10 @@ from app.core.bk_asr.asr_data import (
 )
 from app.core.subtitle_processor.errors import stage_display_name
 from app.core.subtitle_processor.translation_alignment import (
+    _JAPANESE,
     assess_content_risks,
     is_failed_translation,
+    is_high_risk_correction_note,
     make_translation_row,
 )
 from app.core.subtitle_workspace import SubtitleWorkspace
@@ -331,40 +333,63 @@ class SubtitleTableModel(QAbstractTableModel):
             groups = self.review_groups()
         return {"total": self.rowCount(), **{mode: len(rows) for mode, rows in groups.items()}}
 
-    def adopt_corrected_text(self, rows) -> int:
+    def _is_protected_for_bulk_adopt(self, seg: dict) -> bool:
+        return (
+            seg.get("review_status") in ("frozen", "ignored")
+            or seg.get("edit_origin") == "user_edited"
+            or seg.get("correction_decision") == "rejected"
+            or is_high_risk_correction_note(seg.get("translation_note") or "")
+        )
+
+    def count_bulk_adopt_skipped(self, rows) -> int:
+        skipped = 0
+        for row in sorted(set(rows)):
+            seg = self._data.get(str(row + 1))
+            if seg and seg.get("corrected_text") and self._is_protected_for_bulk_adopt(seg):
+                skipped += 1
+        return skipped
+
+    def adopt_corrected_text(self, rows, *, skip_high_risk: bool = False) -> int:
         changed = []
         for row in sorted(set(rows)):
             seg = self._data.get(str(row + 1))
-            if seg and seg.get("corrected_text"):
-                adopted = seg.pop("corrected_text")
-                if not seg.get("original_asr_text"):
-                    seg["original_asr_text"] = seg["original_subtitle"]
-                seg["original_subtitle"] = adopted
-                seg["edit_origin"] = "user_edited"
-                if seg.get("translation_note"):
-                    note = "\n".join(
-                        line for line in seg["translation_note"].splitlines() if not is_manual_review_flag(line)
-                    )
-                    if note != seg["translation_note"]:
-                        seg["translation_note"] = note
-                basis_hash = seg.get("basis_text_hash", "")
-                # Older projects may have stored the pre-trim correction as the basis.
-                was_trimmed = seg.get("translation_basis") == "proposed_correction" and matches_trimmed_correction(
-                    adopted, seg.get("basis_text", ""), basis_hash
+            if not seg or not seg.get("corrected_text"):
+                continue
+            if seg.get("review_status") in ("frozen", "ignored"):
+                continue
+            if skip_high_risk and self._is_protected_for_bulk_adopt(seg):
+                continue
+            adopted = seg.pop("corrected_text")
+            if not seg.get("original_asr_text"):
+                seg["original_asr_text"] = seg["original_subtitle"]
+            seg["original_subtitle"] = adopted
+            seg["edit_origin"] = "user_edited"
+            seg["correction_decision"] = "accepted"
+            seg["correction_decision_text"] = adopted
+            if seg.get("translation_note"):
+                note = "\n".join(
+                    line for line in seg["translation_note"].splitlines() if not is_manual_review_flag(line)
                 )
-                if is_translation_basis_mismatched(adopted, basis_hash) and not was_trimmed:
-                    seg["review_status"] = "pending"
-                    seg["basis_status"] = BASIS_STATUS_SOURCE_CHANGED
-                    seg["translation_note"] = self.tr("已采纳校正，但当前译文依据不同，请核对或重译")
-                else:
-                    seg["translation_basis"] = "source"
-                    seg["basis_text"] = adopted
-                    seg["basis_text_hash"] = compute_basis_text_hash(adopted)
-                    seg["basis_status"] = (
-                        BASIS_STATUS_ALIGNED if (seg.get("translated_subtitle") or "").strip() else ""
-                    )
-                self._bump_row_revision(seg, kind="source")
-                changed.append(row)
+                if note != seg["translation_note"]:
+                    seg["translation_note"] = note
+            basis_hash = seg.get("basis_text_hash", "")
+            # Older projects may have stored the pre-trim correction as the basis.
+            was_trimmed = seg.get("translation_basis") == "proposed_correction" and matches_trimmed_correction(
+                adopted, seg.get("basis_text", ""), basis_hash
+            )
+            if is_translation_basis_mismatched(adopted, basis_hash) and not was_trimmed:
+                seg["review_status"] = "pending"
+                seg["basis_status"] = BASIS_STATUS_SOURCE_CHANGED
+                seg["translation_note"] = self.tr("已采纳校正，但当前译文依据不同，请核对或重译")
+            else:
+                seg["translation_basis"] = "source"
+                seg["basis_text"] = adopted
+                seg["basis_text_hash"] = compute_basis_text_hash(adopted)
+                seg["basis_status"] = (
+                    BASIS_STATUS_ALIGNED if (seg.get("translated_subtitle") or "").strip() else ""
+                )
+            self._bump_row_revision(seg, kind="source")
+            changed.append(row)
         if changed:
             self.dataChanged.emit(
                 self.index(min(changed), 0),
@@ -381,8 +406,9 @@ class SubtitleTableModel(QAbstractTableModel):
             seg = self._data.get(str(row + 1))
             if not seg or not seg.get("corrected_text"):
                 continue
-            seg.pop("corrected_text", None)
+            rejected = seg.pop("corrected_text", None) or ""
             seg["correction_decision"] = "rejected"
+            seg["correction_decision_text"] = rejected
             current_src = seg.get("original_subtitle", "")
             basis_hash = seg.get("basis_text_hash", "")
             was_proposed = seg.get("translation_basis") == "proposed_correction"
@@ -586,6 +612,8 @@ class SubtitleTableModel(QAbstractTableModel):
                         segment["basis_text"] = basis
                         segment["basis_text_hash"] = compute_basis_text_hash(basis)
                     segment.pop("corrected_text", None)
+                    segment.pop("correction_decision", None)
+                    segment.pop("correction_decision_text", None)
                     self._row_errors.pop(row_key, None)
                     segment["original_subtitle"] = value
                     if segment.get("review_status") == "ignored":
@@ -671,6 +699,8 @@ class SubtitleTableModel(QAbstractTableModel):
         if bool(cfg.needs_remove_punctuation.value):
             tr_text = trim_subtitle_ending(tr_text)
         segment.pop("corrected_text", None)
+        segment.pop("correction_decision", None)
+        segment.pop("correction_decision_text", None)
         segment.pop("translation_note", None)
         self._row_errors.pop(row_key, None)
         segment["original_subtitle"] = src
@@ -729,10 +759,15 @@ class SubtitleTableModel(QAbstractTableModel):
 
     def update_data(
         self, new_data, *, clean_corrections=False, target_language=None, verified_glossary=(),
-        retain_notes=(), resumed_rows=None,
+        do_not_translate_rules=(), retain_notes=(), resumed_rows=None, source_language: str = "",
     ):
         """更新字幕数据"""
         updated_rows = set()
+        effective_source_lang = str(source_language or "").strip()
+        if not effective_source_lang and any(
+            _JAPANESE.search(str(row.get("original_subtitle") or "")) for row in self._data.values()
+        ):
+            effective_source_lang = "ja"
 
         # 更新内部数据
         for key, value in new_data.items():
@@ -743,13 +778,22 @@ class SubtitleTableModel(QAbstractTableModel):
                     proposal = (resumed.corrected_text or "").strip()
                     source = (self._data[key].get("original_subtitle") or "").strip()
                     if clean_corrections:
-                        proposal = trim_subtitle_ending(proposal)
-                        source = trim_subtitle_ending(source)
+                        proposal = trim_subtitle_ending(
+                            proposal, do_not_translate_rules=do_not_translate_rules, source_text=source
+                        )
+                        source = trim_subtitle_ending(
+                            source, do_not_translate_rules=do_not_translate_rules
+                        )
                     if proposal and proposal != source:
                         self._data[key]["corrected_text"] = proposal
                         self._data[key]["correction_decision"] = "pending"
+                        self._data[key].pop("correction_decision_text", None)
                 elif clean_corrections and self._data[key].get("corrected_text"):
-                    self._data[key]["corrected_text"] = trim_subtitle_ending(self._data[key]["corrected_text"])
+                    self._data[key]["corrected_text"] = trim_subtitle_ending(
+                        self._data[key]["corrected_text"],
+                        source_text=self._data[key].get("original_subtitle", ""),
+                        do_not_translate_rules=do_not_translate_rules,
+                    )
                 effective_src = (
                     self._data[key].get("corrected_text")
                     or self._data[key].get("original_subtitle")
@@ -779,7 +823,12 @@ class SubtitleTableModel(QAbstractTableModel):
                     source = self._data[key].get("original_subtitle", "")
                     checked = make_translation_row(source, self._data[key].get("corrected_text"), value)
                     risks = assess_content_risks(
-                        [source], {0: checked}, target_language, verified_glossary=verified_glossary,
+                        [source],
+                        {0: checked},
+                        target_language,
+                        source_language=effective_source_lang,
+                        verified_glossary=verified_glossary,
+                        do_not_translate_rules=do_not_translate_rules,
                     )
                     notes.extend(flag.message for flag in risks.get(0, ()) if flag.requires_review)
                 if notes:

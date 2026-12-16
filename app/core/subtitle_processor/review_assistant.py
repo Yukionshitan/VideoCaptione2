@@ -24,8 +24,10 @@ from app.core.bk_asr.asr_verifier import compute_kana_similarity
 from app.core.entities import SubtitleConfig, TranslatorServiceEnum
 from app.core.storage.cache_manager import CacheManager
 from app.core.subtitle_processor.rate_limit import (
+    FatalAPIError,
     LLMRequestRunner,
     RateLimitRegistry,
+    classify_fatal_api_error,
     close_llm_client,
     extract_cached_prompt_tokens,
     normalize_llm_credentials,
@@ -427,7 +429,12 @@ def is_chinese_target_language(target_language: Any) -> bool:
 
 
 _BATCH_GLOSS_SYSTEM_PROMPT = """你是一位专门协助不懂外语（如不懂日语）用户的字幕复听中文译者与审校顾问。
-用户对部分字幕做了二次重听，得到若干候选原文。注意：输入的 current_text / current_translation 只是待核查的现有字幕，它本身**很可能是正确的**（尤其是当它包含作品背景/术语表中的人名、称呼或与前后句一致时），绝不可先入为主地认为现有字幕一定有错。请结合每条的前后语境与作品背景，为每个候选原文提供**可直接作为中文字幕上屏的自然译文**，并客观标注它与前后剧情的契合度。
+用户对部分字幕做了二次重听，得到若干声学候选原文。请先**严格依据每个候选原文自身的真实字面含义**给出自然中文译文，再结合前后句语境（before / after）与作品背景客观判断其契合度。
+
+重要防偏置原则：
+- **严禁为了迎合语境强行编造或曲解字面含义**（例如将与语境无关的日语汉字词「金剛」「銀行」强行译成「好硬」或拟声词）；若候选字面意思不通顺，请如实直译其字面含义并将 fit 标为 "unlikely"。
+- 若输入同时提供了 original_asr_text（原始语音识别）与 unverified_edited_text（未经人工确认的改写文本），绝不可将未经确认的改写文本或旧译文当作真值来否定真实声学候选；当声学候选与 original_asr_text 读音吻合且符合前后语境时，即使它与 unverified_edited_text 不同，也不应仅因此标为 "unlikely"。
+- 若输入仅有 current_text（未标记为未确认改写），也只将其视作待核查的现有字幕参考，综合声学候选与前后剧情客观评判。
 
 严格要求：
 1. 只输出一个合法 JSON 对象，不要 markdown 代码块或多余文字。
@@ -439,16 +446,145 @@ _BATCH_GLOSS_SYSTEM_PROMPT = """你是一位专门协助不懂外语（如不懂
          "glosses": [
            {
              "text": "原样抄录对应候选原文",
-             "chinese": "自然、口语化、可直接上屏的中文字幕译文（不要加括号解释、出处说明或点评）",
+             "chinese": "严格忠于该候选字面意思、自然口语化的中文字幕译文（不要加括号解释、出处说明或点评）",
              "fit": "good | possible | unlikely",
-             "note": "不超过 18 字的契合度或幻觉提醒（如：契合前文漫画话题 / 疑似片尾套话 / 疑似听错人名）"
+             "note": "不超过 18 字的契合度或幻觉提醒（如：契合前文话题 / 疑似片尾套话 / 疑似听错人名 / 实词与语境不符）"
            }
          ]
        }
      ]
    }
-3. "chinese" 字段必须干净自然、贴合上下文语气，可直接作为成片字幕使用；所有解释、提醒、语气说明只写在 "note" 字段里。
-4. 严禁虚构不存在的 id；如果是明显套话、复读、与上下文无关的胡言乱语，或把术语表/前后句已出现的人名与专名误听成无关同音词（如把角色名误听为“父亲大人”等），fit 必须标为 "unlikely"。"""
+3. "chinese" 字段必须干净自然、忠实于对应候选文本本身，严禁无中生有或跨义项脑补；所有解释、提醒、语气说明只写在 "note" 字段里。
+4. 严禁虚构不存在的 id；如果是明显套话、复读、与上下文无关的胡言乱语、字面意思与剧情明显违和的同音错词，或把前后句/术语表已确认的人名与专名误听成无关词，fit 必须标为 "unlikely"。"""
+
+
+_UNTRUSTED_BASIS_STATUSES = ("mismatch", "source_changed")
+
+
+def _row_source_trust(row: Dict[str, Any]) -> Tuple[str, str, bool, bool]:
+    """Return ``(original_asr, current_source, confirmed, unverified)`` for one table row.
+
+    A rewrite counts as confirmed only after a concrete per-row action: an explicit
+    low-risk relisten choice of this wording, or a manual edit that is not simply an
+    adopted model proposal. Freezing a batch does not prove anyone checked each word.
+    """
+    current = str(row.get("original_subtitle") or "").strip()
+    original = str(row.get("original_asr_text") or "").strip() or current
+    rewritten = bool(original and current and original != current)
+    choice = row.get("relisten_choice") if isinstance(row.get("relisten_choice"), dict) else {}
+    heard = bool(
+        choice
+        and str(choice.get("text") or "").strip() == current
+        and choice.get("explicit")
+        and not choice.get("high_risk")
+    )
+    decision = str(row.get("correction_decision") or "")
+    decision_text = str(row.get("correction_decision_text") or "").strip()
+    adopted_proposal = decision == "accepted" and decision_text in ("", current)
+    legacy_unverified_adopt = False
+    if (
+        rewritten
+        and not heard
+        and not adopted_proposal
+        and decision == "pending"
+        and row.get("edit_origin") == "user_edited"
+    ):
+        # Legacy adopt_corrected_text wrote edit_origin="user_edited" while leaving
+        # correction_decision="pending". Treat high-risk phonetic rewrites in that
+        # shape as unverified until confirmed by an explicit low-risk relisten choice.
+        from app.core.subtitle_processor.translation_alignment import _classify_proposed_correction_risk
+
+        risk = _classify_proposed_correction_risk(original, current, is_japanese=False)
+        if risk is not None and risk[1] == "high":
+            legacy_unverified_adopt = True
+    typed = (
+        row.get("edit_origin") in ("user_edited", "user_requested")
+        and not adopted_proposal
+        and not legacy_unverified_adopt
+    )
+    if not rewritten:
+        return original, current, row.get("review_status") == "frozen" or heard, False
+    confirmed = heard or typed
+    return original, current, confirmed, not confirmed
+
+
+def _row_translation_trusted(row: Dict[str, Any], current: str, unverified: bool) -> bool:
+    """A translation may be shown to the scorer only if it was made from the wording on screen."""
+    translation = str(row.get("translated_subtitle") or "").strip()
+    if not translation or unverified:
+        return False
+    if str(row.get("basis_status") or "") in _UNTRUSTED_BASIS_STATUSES:
+        return False
+    if row.get("translation_basis") == "proposed_correction":
+        # Built from a proposal that is still pending (or was rejected), not from this text.
+        if str(row.get("corrected_text") or "").strip():
+            return False
+        basis = str(row.get("basis_text") or "").strip()
+        if basis and basis != current:
+            return False
+    return True
+
+
+def relisten_context_for_rows(
+    subtitle_rows: Dict[str, Dict[str, Any]],
+    source_rows: Sequence[int],
+    *,
+    window: int = 2,
+) -> Dict[str, Any]:
+    """Build the context fields of one relisten scoring request from table rows.
+
+    Rows whose wording is an unverified rewrite contribute their original ASR text,
+    and translations made from a pending proposal or an unverified rewrite are left
+    out, for both the target rows and their neighbours.
+    """
+    empty = {
+        "before": [],
+        "after": [],
+        "current_translation": "",
+        "original_asr_text": "",
+        "source_confirmed": False,
+        "source_unverified": False,
+    }
+    if not subtitle_rows or not source_rows:
+        return empty
+    keys = list(subtitle_rows.keys())
+    targets = [i for i in sorted(set(source_rows)) if 0 <= i < len(keys)]
+    if not targets:
+        return empty
+
+    def neighbour(i: int) -> Tuple[str, str]:
+        row = subtitle_rows[keys[i]]
+        original, current, _confirmed, unverified = _row_source_trust(row)
+        text = original if unverified else current
+        translation = (
+            str(row.get("translated_subtitle") or "").strip()
+            if _row_translation_trusted(row, current, unverified)
+            else ""
+        )
+        return text, translation
+
+    first, last = targets[0], targets[-1]
+    before = [neighbour(i) for i in range(max(0, first - window), first)]
+    after = [neighbour(i) for i in range(last + 1, min(len(keys), last + 1 + window))]
+    trust = [_row_source_trust(subtitle_rows[keys[i]]) for i in targets]
+    translations = [
+        str(subtitle_rows[keys[i]].get("translated_subtitle") or "").strip()
+        if _row_translation_trusted(subtitle_rows[keys[i]], current, unverified)
+        else None
+        for i, (_original, current, _confirmed, unverified) in zip(targets, trust)
+    ]
+    # One untrusted part makes the joined translation misleading, so drop it whole.
+    current_translation = (
+        " ".join(t for t in translations if t) if all(t is not None for t in translations) else ""
+    )
+    return {
+        "before": before,
+        "after": after,
+        "current_translation": current_translation.strip(),
+        "original_asr_text": " / ".join(original for original, *_ in trust).strip(),
+        "source_confirmed": all(confirmed for _o, _c, confirmed, _u in trust),
+        "source_unverified": any(unverified for *_rest, unverified in trust),
+    }
 
 
 def gloss_candidates_batch_in_chinese(
@@ -505,16 +641,29 @@ def gloss_candidates_batch_in_chinese(
                 cands.append(s)
         if not cands:
             continue
-        payload_items.append(
-            {
-                "id": str(req["id"]),
-                "before": [f"{t or o}" for o, t in (req.get("before") or ())[-2:] if (t or o).strip()],
-                "after": [f"{t or o}" for o, t in (req.get("after") or ())[:2] if (t or o).strip()],
-                "current_text": (req.get("current_text") or "").strip(),
-                "current_translation": (req.get("current_translation") or "").strip(),
-                "candidates": cands,
-            }
+        orig_asr = (req.get("original_asr_text") or "").strip()
+        cur_txt = (req.get("current_text") or "").strip()
+        cur_tr = (req.get("current_translation") or "").strip()
+        source_unverified = bool(req.get("source_unverified")) or bool(
+            orig_asr and cur_txt and orig_asr != cur_txt and not bool(req.get("source_confirmed"))
         )
+        entry_payload: Dict[str, Any] = {
+            "id": str(req["id"]),
+            "before": [f"{t or o}" for o, t in (req.get("before") or ())[-2:] if (t or o).strip()],
+            "after": [f"{t or o}" for o, t in (req.get("after") or ())[:2] if (t or o).strip()],
+            "candidates": cands,
+        }
+        if source_unverified and orig_asr:
+            entry_payload["original_asr_text"] = orig_asr
+            if cur_txt and cur_txt != orig_asr:
+                entry_payload["unverified_edited_text"] = cur_txt
+        else:
+            entry_payload["current_text"] = cur_txt
+            if cur_tr:
+                entry_payload["current_translation"] = cur_tr
+            if orig_asr and orig_asr != cur_txt:
+                entry_payload["original_asr_text"] = orig_asr
+        payload_items.append(entry_payload)
     if not payload_items:
         return {}
 
@@ -611,7 +760,12 @@ def gloss_candidates_batch_in_chinese(
                                     gloss_map[str(txt).strip()] = {"chinese": zh, "fit": fit, "note": note}
                         if gloss_map:
                             out[rid] = gloss_map
+            except FatalAPIError:
+                raise
             except Exception as chunk_exc:
+                fatal = classify_fatal_api_error(chunk_exc)
+                if fatal is not None:
+                    raise fatal from chunk_exc
                 check_cancelled()
                 logger.warning(
                     "批量生成重听候选中文参考分批失败 (%d–%d/%d)：%s",
@@ -625,6 +779,9 @@ def gloss_candidates_batch_in_chinese(
                     progress(min(offset + len(chunk), total_items), total_items)
                 except Exception:
                     pass
+        return out
+    except FatalAPIError as exc:
+        logger.warning("批量生成重听候选中文参考因不可重试接口错误中止：%s", exc)
         return out
     except Exception as exc:
         check_cancelled()
