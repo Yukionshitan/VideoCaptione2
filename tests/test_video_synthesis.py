@@ -20,6 +20,7 @@ from PyQt5 import sip
 from qfluentwidgets.common.config import QConfig
 
 from app.common.config import cfg
+from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.entities import (
     BatchTaskStatus, BatchTaskType, SubtitleConfig, SynthesisConfig, SynthesisTask,
     TargetLanguageEnum, VIDEO_BITRATES_MBPS,
@@ -159,17 +160,28 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(self.widget.status_label.toolTip(), "video.srt")
         self.assertIn("字幕文件已就绪", self.widget.status_label.text())
 
+    def _batch_inputs(self, extension):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        video = Path(folder.name) / f"SPSF-93.{extension}"
+        video.write_bytes(folder.name.encode())
+        subtitle = video.with_suffix(".ass")
+        ASRData([ASRDataSeg("こんにちは", 0, 1000, "Hello")]).save(str(subtitle))
+        return str(video), str(subtitle)
+
     def test_batch_soft_subtitles_finish_without_starting_a_video_worker(self):
         cfg.set(cfg.need_video, True)
         cfg.set(cfg.soft_subtitle, True)
         worker = BatchProcessThread()
-        batch_task = BatchTask("SPSF-93.mp4", BatchTaskType.FULL_PROCESS)
+        video, subtitle = self._batch_inputs("mp4")
+        batch_task = BatchTask(video, BatchTaskType.FULL_PROCESS)
         batch_task.status = BatchTaskStatus.RUNNING
         completed = []
         worker.task_completed.connect(completed.append)
         with patch("app.thread.batch_process_thread.VideoSynthesisThread") as synthesis:
-            worker.on_full_process_subtitle_finished(batch_task, batch_task.file_path, "subtitle.ass")
+            worker.on_full_process_subtitle_finished(batch_task, batch_task.file_path, subtitle)
         synthesis.assert_not_called()
+        self.assertTrue(Path(video).with_suffix(".srt").is_file())
         self.assertEqual(batch_task.status, BatchTaskStatus.COMPLETED)
         self.assertEqual(completed, [batch_task.file_path])
 
@@ -177,14 +189,15 @@ class InterfaceTests(unittest.TestCase):
         cfg.set(cfg.need_video, True)
         cfg.set(cfg.soft_subtitle, False)
         worker = BatchProcessThread()
-        batch_task = BatchTask("SPSF-93.mkv", BatchTaskType.FULL_PROCESS)
+        video, subtitle = self._batch_inputs("mkv")
+        batch_task = BatchTask(video, BatchTaskType.FULL_PROCESS)
         batch_task.status = BatchTaskStatus.RUNNING
         subtitle_config = SubtitleConfig(need_translate=True, target_language=TargetLanguageEnum.ENGLISH.value)
         with patch("app.thread.batch_process_thread.VideoSynthesisThread") as synthesis:
             worker.on_full_process_subtitle_finished(
-                batch_task, batch_task.file_path, "subtitle.ass", subtitle_config=subtitle_config,
+                batch_task, batch_task.file_path, subtitle, subtitle_config=subtitle_config,
             )
-        self.assertEqual(synthesis.call_args.args[0].output_path, "SPSF-93英语字幕.mp4")
+        self.assertEqual(Path(synthesis.call_args.args[0].output_path), Path(video).with_name("SPSF-93英语字幕.mp4"))
         synthesis.return_value.start.assert_called_once()
 
 

@@ -20,9 +20,7 @@ from pathlib import Path
 from typing import Any, List, Optional, Set
 
 from app.common.config import cfg
-from app.core.bk_asr.asr_data import (
-    ASRData, BASIS_STATUS_MISMATCH, BASIS_STATUS_SOURCE_CHANGED, compute_basis_status, compute_basis_text_hash,
-)
+from app.core.bk_asr.asr_data import ASRData
 from app.core.bk_asr.asr_evidence import ASREvidenceTrack, project_evidence_path
 from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
 from app.core.bk_asr.hallucination_audit import unresolved_verification_regions
@@ -113,18 +111,10 @@ def _is_raw_subtitle(path) -> bool:
 
 
 def _check_translation_basis(data: ASRData, *, freeze_all: bool = False) -> None:
-    stale_statuses = (BASIS_STATUS_SOURCE_CHANGED, BASIS_STATUS_MISMATCH)
-    stale_segments = []
-    for seg in data.segments:
-        if not (seg.translated_text or "").strip() or (seg.review_status == "ignored" and not freeze_all):
-            continue
-        status = compute_basis_status(
-            seg.text, translated_text=seg.translated_text, translation_basis=seg.translation_basis,
-            basis_text_hash=seg.basis_text_hash or compute_basis_text_hash(seg.basis_text),
-            corrected_text=seg.corrected_text,
-        )
-        if seg.basis_status in stale_statuses or status in stale_statuses:
-            stale_segments.append(seg)
+    stale_segments = [
+        seg for seg in data.segments
+        if (freeze_all or seg.review_status != "ignored") and seg.has_stale_translation
+    ]
     if stale_segments:
         first = stale_segments[0]
         raise ValueError(
@@ -898,9 +888,8 @@ class ProjectService:
                     self._check_loaded_subtitle_inputs(state_source)
                 self._check_reviewed_output_inputs(resolved_target)
                 gap_file = gap_store_path(resolved_target)
-                ignored_file = ASRData._ignored_rows_path(resolved_target)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
-                snapshots = {path: snapshot_file(path) for path in (output_path, gap_file, ignored_file)}
+                snapshots = {path: snapshot_file(path) for path in (*ASRData.output_files(output_path), gap_file)}
                 subtitle_written = True
                 if resolved_target.lower().endswith(".ass"):
                     asr_data.to_ass(style_str, resolved_layout, resolved_target)

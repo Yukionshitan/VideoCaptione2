@@ -728,7 +728,6 @@ class SubtitlePipelineRunner:
 
             Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
             output_path = Path(task.output_path).resolve()
-            ignored_file = ASRData._ignored_rows_path(str(output_path))
             output_snapshots: Dict[Path, Any] = {}
 
             def rollback_output():
@@ -749,7 +748,7 @@ class SubtitlePipelineRunner:
                 on_rollback=rollback_output,
             ):
                 output_snapshots = {
-                    path: snapshot_file(path) for path in (output_path, ignored_file)
+                    path: snapshot_file(path) for path in ASRData.output_files(output_path)
                 }
                 asr_data.save(
                     save_path=task.output_path,

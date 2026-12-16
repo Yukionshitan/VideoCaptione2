@@ -1,6 +1,5 @@
 import hashlib
 import json
-import tempfile
 import math
 import re
 import unicodedata
@@ -180,18 +179,13 @@ def _srt_layout_cache_path(content_sha256: str) -> Path:
 
 
 def _save_srt_layout(path, content, layout, breaks):
+    from app.core.utils.atomic_io import atomic_write_json
+
     digest = hashlib.sha256(content.encode()).hexdigest()
     metadata = {"sha256": digest, "layout": layout, "breaks": breaks}
-    target = _srt_layout_cache_path(digest)
+    atomic_write_json(_srt_layout_path(path), metadata, keep_backup=False)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
-        try:
-            with tmp:
-                json.dump(metadata, tmp, ensure_ascii=False)
-            os.replace(tmp.name, target)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+        atomic_write_json(_srt_layout_cache_path(digest), metadata, keep_backup=False)
     except OSError:
         pass
 
@@ -265,6 +259,17 @@ class ASRDataSeg:
             )
         fields.update(changes)
         return ASRDataSeg(**fields)
+
+    @property
+    def has_stale_translation(self) -> bool:
+        if not (self.translated_text or "").strip():
+            return False
+        stale = (BASIS_STATUS_SOURCE_CHANGED, BASIS_STATUS_MISMATCH)
+        return self.basis_status in stale or compute_basis_status(
+            self.text, translated_text=self.translated_text, translation_basis=self.translation_basis,
+            basis_text_hash=self.basis_text_hash or compute_basis_text_hash(self.basis_text),
+            corrected_text=self.corrected_text,
+        ) in stale
 
     def to_srt_ts(self) -> str:
         """Convert to SRT timestamp format"""
@@ -556,6 +561,15 @@ class ASRData:
         )
 
     @staticmethod
+    def output_files(path):
+        """Files that must be rolled back together when saving a subtitle."""
+        output = Path(path)
+        yield output
+        yield ASRData._ignored_rows_path(output)
+        if output.suffix.lower() == ".srt":
+            yield _srt_layout_path(output)
+
+    @staticmethod
     def _ignored_rows_path(path):
         from app.config import CACHE_PATH
 
@@ -647,6 +661,8 @@ class ASRData:
             self._save_ignored_rows(save_path, srt_text, layout)
             if multiline:
                 _save_srt_layout(save_path, srt_text, layout, breaks)
+            else:
+                _srt_layout_path(save_path).unlink(missing_ok=True)
         return srt_text
 
     def to_lrc(self, save_path=None) -> str:
@@ -922,7 +938,8 @@ class ASRData:
         if suffix == ".srt":
             breaks = None
             digest = hashlib.sha256(content.encode()).hexdigest()
-            for meta_path in (_srt_layout_cache_path(digest), _srt_layout_path(file_path)):
+            # Identical SRT bytes may have different source/translation boundaries.
+            for meta_path in (_srt_layout_path(file_path), _srt_layout_cache_path(digest)):
                 try:
                     if not meta_path.is_file():
                         continue

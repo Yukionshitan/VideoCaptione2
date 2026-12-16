@@ -1119,7 +1119,8 @@ def load_review_subtitle(file_path, layout=None, *, video_path=None, include_sou
         if not data.segments and not is_saved_empty_subtitle(file_path, store):
             raise ValueError("字幕文件中没有有效字幕")
         swapped = layout is None and not is_raw and source.suffix.casefold() == ".srt" and _restore_srt_orientation(data, state)
-        source_layout = (layout or ("译文在上" if swapped else "原文在上")) if any(
+        detected_layout = data.file_layout if getattr(data, "file_layout", None) in ("原文在上", "译文在上") else None
+        source_layout = (layout or detected_layout or ("译文在上" if swapped else "原文在上")) if any(
             (seg.translated_text or "").strip() for seg in data.segments
         ) else "仅原文"
         restore_segment_links(data.segments, store)

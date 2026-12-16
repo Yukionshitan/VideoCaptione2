@@ -265,14 +265,15 @@ class SubtitleOutputRulesTests(unittest.TestCase):
                     "demo-仅原文.srt",
                     "demo-仅译文.srt",
                     "demo-原文在上.srt",
+                    "demo-原文在上.srt.layout.json",
                     "demo-译文在上.srt",
+                    "demo-译文在上.srt.layout.json",
                     "demo.ass",
                     "demo.raw.srt",
                 ],
             )
-            self.assertFalse(any(name.endswith(".layout.json") for name in files))
 
-    def test_bilingual_srt_layout_metadata_stored_in_cache_not_user_folder(self):
+    def test_bilingual_srt_layout_metadata_portable_with_cache_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / "cache"
             out_dir = Path(tmp) / "user_out"
@@ -282,8 +283,8 @@ class SubtitleOutputRulesTests(unittest.TestCase):
                 data = ASRData([ASRDataSeg("Hello", 0, 1000, "你好")])
                 data.save(str(srt_path), layout="译文在上")
 
-                # User folder stays completely clean (no .layout.json sidecar)
-                self.assertEqual([p.name for p in out_dir.iterdir()], ["sample.srt"])
+                self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["sample.srt", "sample.srt.layout.json"])
+                srt_path.with_suffix(".srt.layout.json").unlink()
                 reloaded = ASRData.from_subtitle_file(str(srt_path))
                 self.assertEqual(len(reloaded.segments), 1)
                 self.assertEqual(reloaded.segments[0].text, "Hello")
@@ -521,7 +522,9 @@ class ReviewCheckpointWorkflowTests(unittest.TestCase):
                     "movie-仅原文.srt",
                     "movie-仅译文.srt",
                     "movie-原文在上.srt",
+                    "movie-原文在上.srt.layout.json",
                     "movie-译文在上.srt",
+                    "movie-译文在上.srt.layout.json",
                 ],
             )
 

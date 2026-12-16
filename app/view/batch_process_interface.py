@@ -418,7 +418,7 @@ class BatchProcessInterface(QWidget):
             task = self.batch_thread.current_tasks.get(file_path)
             lines = []
             if task and task.untranslated_rows:
-                lines.append(f"缺译行：第 {', '.join(task.untranslated_rows[:12])} 行")
+                lines.append(f"缺译或译文已过期：第 {', '.join(task.untranslated_rows[:12])} 行")
             if task and task.review_rows:
                 lines.extend(
                     f"第 {entry['row_key']} 行：{entry['reason']}"
@@ -486,8 +486,8 @@ class BatchProcessInterface(QWidget):
             elif notify and task is not None and task.untranslated_rows:
                 rows_preview = ", ".join(task.untranslated_rows[:10])
                 InfoBar.warning(
-                    title="仍有缺译行未补齐",
-                    content=f"第 {rows_preview} 行仍缺少译文，请先右键「打开审校补翻」补齐并保存后再继续合成",
+                    title="仍有缺译或过期译文",
+                    content=f"第 {rows_preview} 行需要补翻或重译，请右键「打开审校补翻」修订并保存后再继续合成",
                     duration=4500,
                     position=InfoBarPosition.TOP,
                     parent=self,
