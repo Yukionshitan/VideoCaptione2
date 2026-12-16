@@ -200,6 +200,7 @@ class ASRDataSeg:
         translation_language: str = "", row_version: int = 0,
         timing_origin: str = "", source_word_ids: Optional[List[str]] = None,
         relisten_choice: Optional[dict] = None,
+        correction_decision: str = "pending", correction_decision_text: str = "",
     ):
         self.text = text
         self.original_asr_text = original_asr_text
@@ -215,6 +216,8 @@ class ASRDataSeg:
         self.relisten_choice = dict(relisten_choice) if isinstance(relisten_choice, dict) else {}
         self.edit_origin = edit_origin
         self.review_status = review_status
+        self.correction_decision = correction_decision if correction_decision in ("accepted", "rejected") else "pending"
+        self.correction_decision_text = str(correction_decision_text or "") if self.correction_decision != "pending" else ""
         self.translation_language = translation_language
         self.row_version = int(row_version or 0)
         self.timing_origin = timing_origin if timing_origin in VALID_TIMING_ORIGINS else ""
@@ -241,6 +244,8 @@ class ASRDataSeg:
             "edit_origin": self.edit_origin,
             "relisten_choice": dict(self.relisten_choice),
             "review_status": self.review_status,
+            "correction_decision": self.correction_decision,
+            "correction_decision_text": self.correction_decision_text,
             "translation_language": self.translation_language,
             "row_version": self.row_version,
             "timing_origin": self.timing_origin,
@@ -661,6 +666,9 @@ class ASRData:
                 result_json[str(i)]["basis_text_hash"] = segment.basis_text_hash
             if segment.basis_status:
                 result_json[str(i)]["basis_status"] = segment.basis_status
+            if segment.correction_decision != "pending":
+                result_json[str(i)]["correction_decision"] = segment.correction_decision
+                result_json[str(i)]["correction_decision_text"] = segment.correction_decision_text
             if segment.relisten_choice:
                 result_json[str(i)]["relisten_choice"] = dict(segment.relisten_choice)
             if segment.edit_origin:
@@ -959,6 +967,8 @@ class ASRData:
                 basis_status=segment_data.get("basis_status", ""),
                 edit_origin=segment_data.get("edit_origin", ""),
                 relisten_choice=segment_data.get("relisten_choice"),
+                correction_decision=segment_data.get("correction_decision", "pending"),
+                correction_decision_text=segment_data.get("correction_decision_text", ""),
                 review_status=segment_data.get("review_status", ""),
                 translation_language=segment_data.get("translation_language", ""),
                 row_version=segment_data.get("row_version", 0),

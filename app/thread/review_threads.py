@@ -207,11 +207,25 @@ def score_relisten_results(
     from app.core.bk_asr.row_retranscriber import (
         MultiPassRowResult,
         has_context_scores,
+        missing_scored_candidates,
         relisten_scoring_signature,
     )
 
     results = list(results)
-    requests = [req for idx, item in enumerate(results) if (req := relisten_scoring_request(item, subtitle_rows, idx))]
+    requests, signatures = [], {}
+    for idx, item in enumerate(results):
+        request = relisten_scoring_request(item, subtitle_rows, idx)
+        if not request:
+            continue
+        signature = relisten_scoring_signature(
+            request, target_language, custom_prompt=custom_prompt, subtitle_config=subtitle_config,
+        )
+        pending = request["candidates"]
+        if item.scoring_signature == signature and not item.stale_scoring:
+            pending = missing_scored_candidates(item, pending)
+        if pending:
+            requests.append({**request, "candidates": pending})
+            signatures[str(idx)] = signature
     if not requests or subtitle_config is None:
         return results
     if progress:
@@ -233,29 +247,36 @@ def score_relisten_results(
     scored = []
     for idx, item in enumerate(results):
         request = by_id.get(str(idx))
-        gloss_map = gloss_by_id.get(str(idx)) or {}
         if request is None:
             scored.append(item)
             continue
+        raw = gloss_by_id.get(str(idx)) or {}
+        gloss_map = {
+            text: entry for text, entry in raw.items()
+            if text in request["candidates"] and isinstance(entry, dict)
+            and str(entry.get("chinese") or "").strip()
+        }
         if not gloss_map:
             scored.append(
                 item if has_context_scores(item) else replace(item, scoring_signature="", stale_scoring=True)
             )
             continue
-        signature = relisten_scoring_signature(request, target_language, custom_prompt=custom_prompt)
+        signature = signatures[str(idx)]
         if isinstance(item, MultiPassRowResult):
+            candidates = []
             for cand in item.candidates:
                 entry = gloss_map.get(cand.text)
                 if entry:
-                    cand.chinese_gloss = entry.get("chinese", "")
-                    cand.fit = entry.get("fit", "")
-                    cand.fit_note = " · ".join(
-                        p for p in (_FIT_LABELS.get(cand.fit, ""), entry.get("note", "")) if p
-                    )
-            scored.append(replace(item, scoring_signature=signature, stale_scoring=False))
+                    fit = entry.get("fit", "")
+                    note = " · ".join(p for p in (_FIT_LABELS.get(fit, ""), entry.get("note", "")) if p)
+                    cand = replace(cand, chinese_gloss=entry["chinese"], fit=fit, fit_note=note)
+                candidates.append(cand)
+            scored.append(replace(item, candidates=candidates, scoring_signature=signature, stale_scoring=False))
         else:
+            prior = item.chinese_gloss_map if item.scoring_signature == signature and not item.stale_scoring else None
             scored.append(
-                replace(item, chinese_gloss_map=dict(gloss_map), scoring_signature=signature, stale_scoring=False)
+                replace(item, chinese_gloss_map={**(prior or {}), **gloss_map},
+                        scoring_signature=signature, stale_scoring=False)
             )
     return scored
 

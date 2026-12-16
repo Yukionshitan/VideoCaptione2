@@ -83,6 +83,7 @@ class BatchContextSnapshot:
         prompt_hash: str,
         glossary_version: str,
         mode: str = "batch",
+        exact_dnt_spans_by_slot: Optional[Sequence[Sequence[str]]] = None,
     ) -> "BatchContextSnapshot":
         # Window fingerprint captures all texts & silence buckets visible to the LLM
         # while remaining decoupled from absolute global row numbers and absolute timestamps.
@@ -95,6 +96,8 @@ class BatchContextSnapshot:
             ],
             "after": [_row_norm_text(r) for r in after],
         }
+        if exact_dnt_spans_by_slot is not None and any(exact_dnt_spans_by_slot):
+            window_payload["exact_dnt_spans"] = [list(spans) for spans in exact_dnt_spans_by_slot]
         window_hash = hashlib.sha256(
             json.dumps(window_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()

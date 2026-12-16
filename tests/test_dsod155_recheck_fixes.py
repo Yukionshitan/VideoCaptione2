@@ -394,13 +394,15 @@ class RelistenDialogRescoreTests(unittest.TestCase):
             data.pop("stale_scoring")
         return MultiPassRowResult.from_dict(data)
 
-    def _open(self, entry, *, rows=None, custom_prompt=""):
+    def _open(self, entry, *, rows=None, custom_prompt="", config=None, score_fn=None):
         from app.components.row_retranscribe_dialog import RowRetranscribeDialog
         from app.core.bk_asr.row_retranscriber import relisten_span_key
         from app.core.entities import SubtitleConfig
 
         def gloss(requests, **_kwargs):
             seen.extend(requests)
+            if score_fn is not None:
+                return score_fn(requests)
             return {req["id"]: {"破滅の刃": {"chinese": "破灭之刃", "fit": "good", "note": ""}} for req in requests}
 
         seen = []
@@ -412,7 +414,7 @@ class RelistenDialogRescoreTests(unittest.TestCase):
         ):
             dlg = RowRetranscribeDialog(
                 "dummy.mp4", [(0, "1", first["start_time"], first["end_time"], first["original_subtitle"])], None,
-                subtitle_rows=active_rows, subtitle_config=SubtitleConfig(), custom_prompt=custom_prompt,
+                subtitle_rows=active_rows, subtitle_config=config or SubtitleConfig(), custom_prompt=custom_prompt,
                 multipass_mode=True, auto_chinese_gloss=True, cached_results={key: entry},
             )
             worker = dlg.worker
@@ -489,6 +491,71 @@ class RelistenDialogRescoreTests(unittest.TestCase):
             decode.assert_not_called()
             self.assertEqual(len(seen), 1)
             self.assertNotEqual(dlg._multipass_details[0].scoring_signature, sig_a)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+
+    def test_model_or_endpoint_change_rescores_but_matching_config_reuses_scores(self):
+        from app.core.entities import SubtitleConfig
+
+        cfg = SubtitleConfig(llm_model="model-a", base_url="https://one.invalid/v1", api_key="dummy")
+        first, _, _, _ = self._open(self._entry(), config=cfg)
+        saved = first._multipass_details[0]
+        first.close()
+        first.deleteLater()
+        for model, endpoint, expect_refresh in (
+            ("model-a", "https://one.invalid/v1/", False),
+            ("model-b", "https://one.invalid/v1", True),
+            ("model-a", "https://two.invalid/v1", True),
+        ):
+            with self.subTest(model=model, endpoint=endpoint):
+                active = SubtitleConfig(llm_model=model, base_url=endpoint, api_key="rotated-dummy")
+                dlg, worker, decode, seen = self._open(saved, config=active)
+                try:
+                    self.assertEqual(worker is not None, expect_refresh)
+                    self.assertEqual(len(seen), int(expect_refresh))
+                    decode.assert_not_called()
+                    if expect_refresh:
+                        self.assertNotEqual(dlg._multipass_details[0].scoring_signature, saved.scoring_signature)
+                finally:
+                    dlg.close()
+                    dlg.deleteLater()
+
+    def test_partial_result_is_completed_without_reasking_or_decoding(self):
+        from app.core.entities import SubtitleConfig
+        from app.thread.review_threads import score_relisten_results
+
+        a, b = "破滅の刃", "次の人です"
+        row = MultiPassRowResult(
+            row_index=0, row_key="1", start_ms=1000, end_ms=2000, current_text="雨の刃", source_rows=(0,),
+            candidates=[MultiPassCandidate(a, ["Whisper"]), MultiPassCandidate(b, ["Qwen"])],
+        )
+        config = SubtitleConfig(llm_model="model-a", base_url="https://one.invalid/v1")
+        partial = score_relisten_results(
+            [row], self.ROWS, subtitle_config=config, target_language="简体中文",
+            gloss_fn=lambda _reqs, **_kw: {"0": {a: {"chinese": "已有释义", "fit": "good"}}},
+        )[0]
+        self.assertEqual(row.candidate_for(a).chinese_gloss, "")
+        self.assertEqual(partial.candidate_for(b).chinese_gloss, "")
+        dlg, worker, decode, seen = self._open(
+            MultiPassRowResult.from_dict(partial.to_dict()), config=config,
+            score_fn=lambda requests: {req["id"]: {b: {"chinese": "下一位", "fit": "good"}} for req in requests},
+        )
+        try:
+            self.assertEqual(type(worker).__name__, "RelistenRescoreThread")
+            self.assertEqual([req["candidates"] for req in seen], [[b]])
+            decode.assert_not_called()
+            detail = dlg._multipass_details[0]
+            self.assertEqual(detail.candidate_for(a).chinese_gloss, "已有释义")
+            self.assertEqual(detail.candidate_for(b).chinese_gloss, "下一位")
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+        dlg, worker, decode, seen = self._open(detail, config=config)
+        try:
+            self.assertIsNone(worker)
+            self.assertEqual(seen, [])
+            decode.assert_not_called()
         finally:
             dlg.close()
             dlg.deleteLater()
@@ -840,6 +907,22 @@ class HiraganaNameMatchTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertFalse(glossary_entry_matches_text(GlossaryEntry(term, "X"), text))
+
+
+class ExactTermCacheCompatibilityTests(unittest.TestCase):
+    def test_only_nonempty_term_spans_change_batch_identity(self):
+        from app.core.subtitle_processor.segment_cache import BatchContextSnapshot
+
+        kwargs = dict(
+            batch_rows=[{"src": "かんなさん"}], before=(), after=(), source_language="ja",
+            target_language="简体中文", base_url="https://test.invalid/v1", model_name="mock",
+            temperature=0.1, is_reflect=False, prompt_hash="test", glossary_version="glossary",
+        )
+        ordinary = BatchContextSnapshot.build(**kwargs)
+        empty = BatchContextSnapshot.build(**kwargs, exact_dnt_spans_by_slot=[()])
+        protected = BatchContextSnapshot.build(**kwargs, exact_dnt_spans_by_slot=[("かんな",)])
+        self.assertEqual(ordinary.segment_cache_key(0, "かんなさん"), empty.segment_cache_key(0, "かんなさん"))
+        self.assertNotEqual(ordinary.segment_cache_key(0, "かんなさん"), protected.segment_cache_key(0, "かんなさん"))
 
 
 class Http400PriorityTests(unittest.TestCase):

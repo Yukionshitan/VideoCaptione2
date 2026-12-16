@@ -80,6 +80,7 @@ class PersistedSegmentAnchor:
     translation_note: str = ""
     translation_language: str = ""
     row_version: int = 0
+    correction_decision_text: str = ""
 
     def restore_translation(self, seg: ASRDataSeg) -> None:
         if seg.translated_text and seg.translated_text != self.translated_text:
@@ -93,6 +94,8 @@ class PersistedSegmentAnchor:
             if not self.translated_text:
                 return
             seg.corrected_text = ""
+            seg.correction_decision = "pending"
+            seg.correction_decision_text = ""
             seg.translation_language = self.translation_language
             if self.review_status:
                 seg.review_status = self.review_status
@@ -120,6 +123,8 @@ class PersistedSegmentAnchor:
             seg.translation_note = "\n".join(notes)
             return
         seg.corrected_text = self.corrected_text
+        seg.correction_decision = self.correction_decision if self.correction_decision in ("accepted", "rejected") else "pending"
+        seg.correction_decision_text = self.correction_decision_text if seg.correction_decision != "pending" else ""
         seg.translation_note = self.translation_note
         seg.translation_language = self.translation_language
         if self.review_status:

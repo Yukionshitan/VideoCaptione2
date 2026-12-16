@@ -58,6 +58,53 @@ class FatalAPIError(RuntimeError):
         self.status_code = status_code
 
 
+def classify_fatal_api_error(error: Exception) -> Optional[FatalAPIError]:
+    """Identify provider-wide failures without treating a bad batch as a bad account."""
+    if isinstance(error, FatalAPIError):
+        return error
+    status = getattr(error, "status_code", None)
+    if status in (401, 403, 404):
+        hint = "请检查模型名称或 Base URL" if status == 404 else "请检查 API Key、账户权限或余额"
+        return FatalAPIError(f"LLM 请求失败（HTTP {status}，{hint}）", status_code=status)
+    if status != 400:
+        return None
+
+    # SDKs/providers may put the specific code only in the response body. Never
+    # include its contents in the user-facing exception.
+    details = f"{error} {getattr(error, 'body', '')}".lower().replace("_", " ").replace("-", " ")
+    if any(s in details for s in (
+        "api key invalid", "invalid api key", "incorrect api key",
+        "api key not valid", "api key expired",
+    )):
+        hint = "请检查 API Key"
+    elif any(s in details for s in (
+        "location is not supported", "unsupported location", "country not supported",
+        "region not supported", "unsupported country", "unsupported region",
+    )):
+        hint = "请检查服务支持的地区"
+    elif any(s in details for s in (
+        "model not found", "invalid model", "model does not exist", "unsupported model",
+    )):
+        hint = "请检查模型名称或 Base URL"
+    elif any(s in details for s in (
+        "billing not enabled", "billing has not been enabled", "billing account",
+        "billing disabled", "billing hard limit", "insufficient quota", "insufficient balance",
+        "payment required",
+    )):
+        hint = "请检查账户余额或账单设置"
+    elif any(s in details for s in (
+        "context length", "context window", "too many tokens", "token limit",
+        "max tokens", "content filter", "safety filter", "invalid input",
+        "invalid prompt", "invalid argument", "malformed request",
+    )):
+        return None
+    elif any(s in details for s in ("failed precondition", "permission denied", "unauthenticated")):
+        hint = "请检查 API Key、账户权限或余额"
+    else:
+        return None
+    return FatalAPIError(f"LLM 请求失败（HTTP {status}，{hint}）", status_code=status)
+
+
 class BatchTransportError(RuntimeError):
     """Retryable transport/rate-limit error (429/5xx/timeout) after bounded retries exhausted.
 
@@ -649,11 +696,13 @@ class LLMRequestRunner:
                         status = getattr(error, "status_code", None)
                         if isinstance(error, RateLimitError):
                             status = 429
-                        if status in (401, 403, 404):
-                            hint = "请检查模型名称或 Base URL" if status == 404 else "请检查 API Key、账户权限或余额"
-                            self.fatal_error = FatalAPIError(f"LLM 请求失败（HTTP {status}，{hint}）", status_code=status)
+                        fatal = classify_fatal_api_error(error)
+                        if fatal is not None:
+                            self.fatal_error = fatal
                             self.stop_event.set()
-                            raise self.fatal_error from error
+                            if fatal is error:
+                                raise
+                            raise fatal from error
                         if status not in (408, 409, 429, 500, 502, 503, 504) and not isinstance(error, APIConnectionError):
                             raise
                         rate_limited = status == 429

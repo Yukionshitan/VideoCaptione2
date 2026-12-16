@@ -522,6 +522,7 @@ class ProjectTranslationState:
             edit_origin=str(rec.get("edit_origin", "")),
             review_status=str(rec.get("review_status", "")),
             correction_decision=str(rec.get("correction_decision", "")),
+            correction_decision_text=str(rec.get("correction_decision_text") or ""),
             source_gap_id=str(rec.get("source_gap_id", "")),
             revision_history=list(rec.get("revision_history") or []),
             row_version=int(rec.get("row_version", 0) or 0),
@@ -628,6 +629,8 @@ class ProjectTranslationState:
                 saved = current
             else:
                 saved = current.get("other_translations", {}).get(language, {})
+            seg.correction_decision = "pending"
+            seg.correction_decision_text = ""
             if not saved and not seg.translation_language:
                 if (
                     was_persisted
@@ -707,6 +710,10 @@ class ProjectTranslationState:
             seg.review_status = str(saved.get("review_status", "") or "pending")
             seg.row_version = int(saved.get("row_version", 0) or 0)
             seg.translation_language = language
+
+            if not source_changed and saved.get("correction_decision") in ("accepted", "rejected"):
+                seg.correction_decision = saved["correction_decision"]
+                seg.correction_decision_text = str(saved.get("correction_decision_text") or "")
 
             if source_changed and seg.translated_text:
                 # Preserve historical translation & frozen protection; express source drift explicitly.
@@ -841,6 +848,8 @@ class ProjectTranslationState:
                 or str(prev.get("review_status", "")) != review_status
                 or str(prev.get("basis_status", "")) != basis_status
                 or previous_language != seg.translation_language
+                or str(prev.get("correction_decision") or "pending") != seg.correction_decision
+                or str(prev.get("correction_decision_text") or "") != seg.correction_decision_text
             )
             row_version = max(1, prev_row_version + (1 if row_changed else 0))
             row_content_hash = compute_row_content_hash(
@@ -877,7 +886,8 @@ class ProjectTranslationState:
                 "edit_origin": seg.edit_origin or prev.get("edit_origin") or "llm",
                 **({"relisten_choice": seg.relisten_choice} if seg.relisten_choice.get("text") == seg.text else {}),
                 "review_status": review_status,
-                "correction_decision": prev.get("correction_decision", "pending"),
+                "correction_decision": seg.correction_decision,
+                "correction_decision_text": seg.correction_decision_text,
                 "source_gap_id": seg.source_gap_id or prev.get("source_gap_id", ""),
                 "timing_origin": seg.timing_origin or prev.get("timing_origin", ""),
                 "source_word_ids": seg.source_word_ids or prev.get("source_word_ids", []),
@@ -1035,7 +1045,8 @@ def _read_reviewed_rows(source: Path, state: ProjectTranslationState) -> Optiona
     rows = []
     fields = ("corrected_text", "translation_note", "original_asr_text", "source_gap_id", "translation_basis",
               "basis_text", "basis_text_hash", "basis_status", "edit_origin", "review_status",
-              "translation_language", "row_version", "timing_origin", "source_word_ids", "relisten_choice")
+              "translation_language", "row_version", "timing_origin", "source_word_ids", "relisten_choice",
+              "correction_decision", "correction_decision_text")
     for sid in ids:
         rec = state.segments[sid]
         rows.append(ASRDataSeg(

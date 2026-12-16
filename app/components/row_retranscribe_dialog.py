@@ -51,6 +51,7 @@ from app.core.bk_asr.row_retranscriber import (
     audition_placeholder,
     extract_glossary_source_terms,
     has_context_scores,
+    missing_scored_candidates,
     relisten_scoring_signature,
     relisten_span_key,
     retranscribe_subtitle_rows,
@@ -468,7 +469,9 @@ class RowRetranscribeDialog(QDialog):
     def _expected_scoring_signature(self, entry) -> str:
         request = relisten_scoring_request(entry, self.subtitle_rows)
         return (
-            relisten_scoring_signature(request, self._target_language, custom_prompt=self.custom_prompt)
+            relisten_scoring_signature(
+                request, self._target_language, custom_prompt=self.custom_prompt, subtitle_config=self.subtitle_config,
+            )
             if request
             else ""
         )
@@ -483,14 +486,16 @@ class RowRetranscribeDialog(QDialog):
 
     def _needs_rescoring(self, entry) -> bool:
         """Re-score cached entries whose saved scores are stale or were never scored yet."""
-        needs_score = bool(entry.stale_scoring or (not entry.scoring_signature and not has_context_scores(entry)))
-        return bool(
-            self.subtitle_config is not None
-            and self.auto_chinese_checkbox.isChecked()
-            and entry.decode_succeeded
-            and needs_score
-            and relisten_scoring_request(entry, self.subtitle_rows) is not None
-        )
+        if self.subtitle_config is None or not self.auto_chinese_checkbox.isChecked() or not entry.decode_succeeded:
+            return False
+        request = relisten_scoring_request(entry, self.subtitle_rows)
+        if not request:
+            return False
+        if entry.stale_scoring:
+            return True
+        if not entry.scoring_signature:
+            return not has_context_scores(entry)
+        return bool(missing_scored_candidates(entry, request["candidates"]))
 
     def _match_cached_payload(self, mode):
         cached, missing = [], []

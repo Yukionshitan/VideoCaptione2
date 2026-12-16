@@ -131,6 +131,12 @@ def cancellation_scope(token):
         _state.token = previous
 
 
+def current_cancel_event():
+    """Return the event for this thread's active task, if any."""
+    token = getattr(_state, "token", None)
+    return token.event if token is not None else None
+
+
 def check_cancelled():
     token = getattr(_state, "token", None)
     if token is not None:

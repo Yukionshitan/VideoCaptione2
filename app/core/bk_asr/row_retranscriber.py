@@ -11,6 +11,7 @@ import re
 from types import SimpleNamespace
 import tempfile
 from typing import Callable, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 import wave
 
 from app.config import MODEL_PATH
@@ -39,14 +40,24 @@ logger = setup_logger("row_retranscriber")
 # Cached relisten entries keep two layers. Model readings are acoustic evidence and
 # stay valid. Context scores (fit / Chinese gloss) depend on the scoring prompt and
 # on what context was sent, so they are reused only under the same signature.
-RELISTEN_SCORING_VERSION = "relisten-scoring-v2"
+RELISTEN_SCORING_VERSION = "relisten-scoring-v3"
 
 
-def relisten_scoring_signature(request: dict, target_language: str = "", custom_prompt: str = "") -> str:
-    """Identify the context a candidate score was produced under (version, language, prompt, source, neighbours)."""
+def relisten_scoring_signature(
+    request: dict, target_language: str = "", custom_prompt: str = "", *, subtitle_config=None,
+) -> str:
+    """Bind scores to the review context and scoring backend, not to API credentials."""
     prompt_slice = str(custom_prompt or "").strip()[:1200]
+    model = str(getattr(subtitle_config, "llm_model", "") or "").strip() or "gpt-4o-mini"
+    raw_endpoint = str(getattr(subtitle_config, "base_url", "") or "").strip()
+    try:
+        parsed = urlsplit(raw_endpoint)
+        endpoint = (parsed.scheme.lower(), parsed.netloc.rsplit("@", 1)[-1].lower(), parsed.path.rstrip("/"))
+    except ValueError:
+        endpoint = ()
     basis = {
         "v": RELISTEN_SCORING_VERSION,
+        "scorer": [model, endpoint],
         "lang": str(target_language or ""),
         "prompt": hashlib.sha256(prompt_slice.encode("utf-8")).hexdigest()[:16] if prompt_slice else "",
         "original_asr_text": str(request.get("original_asr_text") or ""),
@@ -70,6 +81,21 @@ def has_context_scores(entry) -> bool:
     if isinstance(entry, MultiPassRowResult):
         return any(c.chinese_gloss or c.fit_note or c.context_fit for c in entry.candidates)
     return bool(getattr(entry, "chinese_gloss_map", None))
+
+
+def missing_scored_candidates(entry, candidates: Sequence[str]) -> list[str]:
+    """Find candidates that received no usable contextual result."""
+    if isinstance(entry, MultiPassRowResult):
+        covered = {
+            c.text for c in entry.candidates
+            if c.chinese_gloss.strip()
+        }
+    else:
+        covered = {
+            text for text, result in (entry.chinese_gloss_map or {}).items()
+            if isinstance(result, dict) and str(result.get("chinese") or "").strip()
+        }
+    return [candidate for candidate in candidates if candidate not in covered]
 
 
 def _saved_scoring_state(data: dict) -> Tuple[str, bool]:
