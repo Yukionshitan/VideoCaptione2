@@ -186,7 +186,7 @@ class TaskFactory:
             if stage_for_review is not None
             else (need_next_task and video_path and cfg.review_before_synthesis.value)
         )
-        staged = bool(need_next_task and video_path and is_soft and defer_publish)
+        staged = bool(need_next_task and video_path and defer_publish)
 
         def _avoid_source_collision(candidate: Path, suffix: str = "-字幕") -> str:
             try:

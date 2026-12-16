@@ -65,13 +65,14 @@ Whenever derived logic changes in any of these pipelines, bump the corresponding
 
 ## 7. Batch Delivery Safety & Portable SRT Layout Sidecars
 
-- **Stale translation gating (`app/core/bk_asr/asr_data.py`, `app/thread/batch_process_thread.py`, `app/application/project_service.py`)**:
+- **Stale translation gating (`app/core/bk_asr/asr_data.py`, `app/core/subtitle_processor/pipeline_runner.py`, `app/thread/batch_process_thread.py`, `app/application/project_service.py`)**:
   - `ASRDataSeg.has_stale_translation` is the single predicate for stale non-empty translations (`source_changed`, `mismatch`, or drifted `basis_text_hash`).
-  - Turning off `review_before_synthesis` or resuming with `force=True` may waive missing translations (`include_missing=False`), but MUST NEVER waive stale translations on non-ignored rows whenever translated output is exported (including `TRANS_SUB`, `FULL_PROCESS`, and `"仅原文"` when `need_translate and export_all_layouts` publishes extra translated SRTs).
+  - Turning off `review_before_synthesis` or resuming with `force=True` may waive missing translations (`include_missing=False`), but MUST NEVER waive stale translations on non-ignored rows whenever translated output is exported (including standalone `SubtitlePipelineRunner.run` when `stage_for_review=False`, `TRANS_SUB`, `FULL_PROCESS` soft/hard, and `"仅原文"` when `need_translate and export_all_layouts` publishes extra translated SRTs).
+  - Check `has_stale_translation` BEFORE `ProjectTranslationState.sync_from_segments`, and preserve explicit `source_changed`/`mismatch` without a stored basis hash in `sync_from_segments`.
   - `TRANS_SUB` locks `SynthesisConfig(need_video=False, soft_subtitle=True)` so resuming after a stale-translation pause publishes soft SRTs only and never triggers video rendering.
-- **Non-overwriting batch SRT publication (`app/thread/batch_process_thread.py`)**:
-  - Both `FULL_PROCESS` and `TRANS_SUB` always stage soft subtitles in the work directory (`stage_for_review=True`) and publish beside the video only via `_publish_staged_soft_subtitle`.
-  - `_reserve_srt_output` atomically claims unused `stem.srt` / `stem (N).srt` paths (avoiding existing `.srt`, `.srt.layout.json`, symlinks, and source files case-insensitively) and rolls back reserved files and sidecars on failure.
+- **Non-overwriting SRT publication (`app/core/bk_asr/asr_data.py`, `app/core/task_factory.py`, `app/core/subtitle_processor/pipeline_runner.py`, `app/thread/batch_process_thread.py`)**:
+  - `TaskFactory.create_subtitle_task` honors `stage_for_review` for BOTH soft and hard subtitle tasks (`staged = bool(need_next_task and video_path and defer_publish)`), so batch tasks never prematurely dump extra layout SRTs during the subtitle stage.
+  - Shared `reserve_srt_output` atomically claims unused `stem.srt` / `stem (N).srt` paths (avoiding existing `.srt`, `.srt.layout.json`, symlinks, and protected paths case-insensitively) across both `BatchProcessThread._publish_staged_soft_subtitle` (including hard-subtitle post-synthesis extra layouts) and `SubtitlePipelineRunner` extra-layout exports, cleaning up/rolling back on failure.
 - **Portable multiline SRT layout sidecar (`app/core/bk_asr/asr_data.py`, `app/core/subtitle_processor/translation_state.py`)**:
   - `ASRData.to_srt` writes `<file>.srt.layout.json` beside multiline `.srt` exports (with content-hashed local cache fallback) and removes stale sidecars when re-saving single-line `.srt` files.
   - `ASRData.from_subtitle_file` checks `<file>.srt.layout.json` before the local cache so identical SRT bytes with different line-split boundaries stay distinct; `load_review_subtitle` honors `data.file_layout`.

@@ -18,7 +18,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from app.core.bk_asr.asr_data import ASRData
+from app.core.bk_asr.asr_data import ASRData, reserve_srt_output
 from app.core.bk_asr.asr_evidence import load_project_evidence
 from app.core.bk_asr.asr_verifier import (
     load_project_shadow_verifier,
@@ -683,6 +683,27 @@ class SubtitlePipelineRunner:
             current_stage = "save"
             check_cancelled()
             self._emit_progress(99, "正在保存字幕")
+            output_path = Path(task.output_path).resolve()
+            staged = bool(getattr(task, "stage_for_review", False))
+            will_export_extra = bool(
+                subtitle_config.need_translate
+                and subtitle_config.export_all_layouts
+                and not staged
+            )
+            exports_translations = (
+                (subtitle_config.subtitle_layout != "仅原文" and output_path.suffix.lower() != ".json")
+                or will_export_extra
+            )
+            stale_rows = [
+                i
+                for i, seg in enumerate(asr_data.segments, 1)
+                if seg.review_status != "ignored" and seg.has_stale_translation
+            ]
+            if not staged and exports_translations and stale_rows:
+                raise ValueError(
+                    f"第 {stale_rows[0]} 行等共 {len(stale_rows)} 行译文的原文依据已变更，"
+                    "请先重译或修订后再导出字幕"
+                )
             if subtitle_config.need_translate and subtitle_config.target_language:
                 lang = subtitle_config.target_language
                 project_state.target_language = str(getattr(lang, "value", lang) or "").strip()
@@ -727,7 +748,6 @@ class SubtitlePipelineRunner:
                     logger.debug("同步 Shadow Verifier segment_id 失败：%s", exc)
 
             Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
-            output_path = Path(task.output_path).resolve()
             output_snapshots: Dict[Path, Any] = {}
 
             def rollback_output():
@@ -784,28 +804,34 @@ class SubtitlePipelineRunner:
             self.deps.remember_media_fn(task.output_path, media_path)
             remember_translation_project(task.output_path, subtitle_path, media_path)
 
-            if (
-                subtitle_config.need_translate
-                and subtitle_config.export_all_layouts
-                and not getattr(task, "stage_for_review", False)
-            ):
+            if will_export_extra:
                 export_dir = Path(task.output_path).parent
-                protected_paths = {
-                    _norm_resolved_path(task.output_path),
-                    _norm_resolved_path(subtitle_path),
-                }
+                protected_paths = [
+                    Path(task.output_path),
+                    Path(subtitle_path),
+                ]
                 canonical_src = resolve_project_source(subtitle_path, media_path)
                 if canonical_src:
-                    protected_paths.add(_norm_resolved_path(canonical_src))
+                    protected_paths.append(Path(canonical_src))
+                protected_keys = {_norm_resolved_path(p) for p in protected_paths}
                 for subtitle_layout in ("原文在上", "译文在上", "仅原文", "仅译文"):
-                    extra_path = export_dir / f"{output_name}-{subtitle_layout}.srt"
-                    if _norm_resolved_path(extra_path) in protected_paths:
+                    requested_path = export_dir / f"{output_name}-{subtitle_layout}.srt"
+                    if _norm_resolved_path(requested_path) in protected_keys:
                         continue
-                    asr_data.save(
-                        save_path=str(extra_path),
-                        ass_style=subtitle_config.subtitle_style,
-                        layout=subtitle_layout,
-                    )
+                    extra_path = reserve_srt_output(requested_path, protected_paths)
+                    try:
+                        asr_data.save(
+                            save_path=str(extra_path),
+                            ass_style=subtitle_config.subtitle_style,
+                            layout=subtitle_layout,
+                        )
+                    except BaseException:
+                        for path in ASRData.output_files(extra_path):
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        raise
                     logger.info("字幕保存到 %s", extra_path)
                     self.deps.remember_media_fn(str(extra_path), media_path)
                     remember_translation_project(extra_path, subtitle_path, media_path)

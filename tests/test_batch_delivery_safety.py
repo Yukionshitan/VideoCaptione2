@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +13,11 @@ from qt_test_support import application  # noqa: F401
 
 from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, compute_basis_text_hash
-from app.core.entities import BatchTaskStatus, BatchTaskType, SubtitleConfig, SynthesisConfig, TranscribeTask
+from app.core.entities import (
+    BatchTaskStatus, BatchTaskType, SubtitleConfig, SubtitleTask, SynthesisConfig,
+    SynthesisTask, TranscribeTask, TranslatorServiceEnum,
+)
+from app.core.subtitle_processor.pipeline_runner import PipelineCallbacks, PipelineDeps, SubtitlePipelineRunner
 from app.core.subtitle_processor.translation_state import ProjectTranslationState, load_review_subtitle
 from app.thread.batch_process_thread import BatchProcessThread, BatchTask
 
@@ -207,21 +212,247 @@ class BatchDeliveryTests(unittest.TestCase):
         self.assertTrue(Path(task.subtitle_output_path).is_file())
         self.assertEqual(Path(task.subtitle_output_path).parent, self.root)
 
-    def test_original_only_with_export_all_layouts_blocks_stale_soft_delivery_only(self):
+    def test_original_only_with_export_all_layouts_blocks_stale_delivery(self):
         self.set_basis("source_changed")
         self.task.subtitle_config.subtitle_layout = "仅原文"
         self.task.subtitle_config.export_all_layouts = True
         with patch.object(self.worker, "isRunning", return_value=True):
-            # Soft subtitle + export_all_layouts exports translated SRTs, so stale rows must pause cleanly.
-            self.task.synthesis_config = SynthesisConfig(need_video=True, soft_subtitle=True)
-            self.assertFalse(self.worker.resume_synthesis(str(self.video), force=True))
-            self.assertEqual(self.task.status, BatchTaskStatus.NEEDS_REVIEW)
-            self.assertEqual(self.task.untranslated_rows, ["1"])
+            # Both soft and hard delivery export extra translated SRTs when export_all_layouts=True.
+            for soft in (True, False):
+                with self.subTest(soft_subtitle=soft):
+                    self.task.synthesis_config = SynthesisConfig(need_video=True, soft_subtitle=soft)
+                    self.assertFalse(self.worker.resume_synthesis(str(self.video), force=True))
+                    self.assertEqual(self.task.status, BatchTaskStatus.NEEDS_REVIEW)
+                    self.assertEqual(self.task.untranslated_rows, ["1"])
 
-            # Hard-burn video with layout="仅原文" does not publish extra translated SRTs, so it may proceed.
+            # Without export_all_layouts, "仅原文" exports no translations and may proceed.
+            self.task.subtitle_config.export_all_layouts = False
             self.task.synthesis_config = SynthesisConfig(need_video=True, soft_subtitle=False)
             with patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False):
                 self.assertTrue(self.worker.resume_synthesis(str(self.video), force=True))
+
+    def test_standalone_pipeline_runner_blocks_stale_source_changed_export(self):
+        src = self.root / "clip.srt"
+        out = self.root / "clip-字幕.srt"
+        stale_data = ASRData([ASRDataSeg("戻ります", 0, 1000, "不会回来", segment_id="s1")])
+        stale_data.save(str(src), layout="原文在上")
+        state, state_path = ProjectTranslationState.load(str(src))
+        state.sync_from_segments(stale_data.segments, freeze_all=True)
+        state.segments["s1"].update(
+            basis_status="source_changed",
+            basis_text="戻りません",
+            basis_text_hash=compute_basis_text_hash("戻りません"),
+        )
+        state.save(state_path)
+
+        class _KeepExistingTranslator:
+            skipped_rows = []
+
+            def translate_subtitle(self, data):
+                return data
+
+            def stop(self):
+                pass
+
+        deps = PipelineDeps(
+            translator_factory=SimpleNamespace(create_translator=lambda **kw: _KeepExistingTranslator()),
+            hallucination_enabled=False,
+        )
+        runner = SubtitlePipelineRunner(deps=deps, callbacks=PipelineCallbacks())
+
+        # 1) Direct standalone run with bilingual layout (both need_translate=False and True) must block!
+        for need_translate, layout, export_all in (
+            (False, "原文在上", False),
+            (True, "原文在上", False),
+            (True, "仅原文", True),
+        ):
+            with self.subTest(need_translate=need_translate, layout=layout, export_all=export_all):
+                task = SubtitleTask(
+                    subtitle_path=str(src),
+                    output_path=str(out),
+                    subtitle_config=SubtitleConfig(
+                        need_split=False,
+                        need_optimize=False,
+                        need_translate=need_translate,
+                        need_remove_punctuation=False,
+                        export_all_layouts=export_all,
+                        translator_service=TranslatorServiceEnum.GOOGLE,
+                        target_language="简体中文",
+                        subtitle_layout=layout,
+                    ),
+                )
+                with self.assertRaisesRegex(ValueError, "重译|修订"):
+                    runner.run(task)
+                self.assertFalse(out.exists())
+                self.assertEqual(list(self.root.glob("clip-仅译文*.srt")), [])
+
+        # 2) Pure "仅原文" without export_all_layouts exports only source text and succeeds.
+        mono_task = SubtitleTask(
+            subtitle_path=str(src),
+            output_path=str(out),
+            subtitle_config=SubtitleConfig(
+                need_split=False,
+                need_optimize=False,
+                need_translate=False,
+                need_remove_punctuation=False,
+                export_all_layouts=False,
+                subtitle_layout="仅原文",
+            ),
+        )
+        runner.run(mono_task)
+        self.assertEqual(out.read_text(encoding="utf-8").splitlines()[2:], ["戻ります"])
+
+        # 3) Staged task (stage_for_review=True) saves staged working copy for review without writing extra SRTs.
+        staged_out = self.root / "work" / "clip.ass"
+        staged_task = SubtitleTask(
+            subtitle_path=str(src),
+            output_path=str(staged_out),
+            stage_for_review=True,
+            subtitle_config=SubtitleConfig(
+                need_split=False,
+                need_optimize=False,
+                need_translate=True,
+                need_remove_punctuation=False,
+                export_all_layouts=True,
+                translator_service=TranslatorServiceEnum.GOOGLE,
+                target_language="简体中文",
+                subtitle_layout="原文在上",
+            ),
+        )
+        runner.run(staged_task)
+        self.assertTrue(staged_out.is_file())
+        self.assertEqual(list(staged_out.parent.glob("clip-*.srt")), [])
+
+    def test_pipeline_runner_extra_layouts_never_overwrite_existing_srt(self):
+        sub_dir = self.root / "standalone"
+        sub_dir.mkdir()
+        raw = sub_dir / "clip.raw.srt"
+        out = sub_dir / "clip.ass"
+        ASRData([ASRDataSeg("戻ります", 0, 1000)]).save(str(raw), layout="仅原文")
+        existing_zh = sub_dir / "clip-仅译文.srt"
+        existing_zh.write_text("HAND EDITED TRANSLATION", encoding="utf-8")
+        existing_sidecar = sub_dir / "clip-原文在上.srt.layout.json"
+        existing_sidecar.write_text('{"keep": true}', encoding="utf-8")
+
+        class _FreshTranslator:
+            skipped_rows = []
+
+            def translate_subtitle(self, data):
+                for seg in data.segments:
+                    seg.translated_text = "会回来"
+                    seg.translation_language = "简体中文"
+                return data
+
+            def stop(self):
+                pass
+
+        task = SubtitleTask(
+            subtitle_path=str(raw),
+            output_path=str(out),
+            stage_for_review=False,
+            subtitle_config=SubtitleConfig(
+                need_split=False,
+                need_optimize=False,
+                need_translate=True,
+                need_remove_punctuation=False,
+                export_all_layouts=True,
+                translator_service=TranslatorServiceEnum.GOOGLE,
+                target_language="简体中文",
+                subtitle_layout="仅原文",
+            ),
+        )
+        deps = PipelineDeps(
+            translator_factory=SimpleNamespace(create_translator=lambda **kw: _FreshTranslator()),
+            hallucination_enabled=False,
+        )
+        SubtitlePipelineRunner(deps=deps, callbacks=PipelineCallbacks()).run(task)
+        self.assertEqual(existing_zh.read_text(encoding="utf-8"), "HAND EDITED TRANSLATION")
+        self.assertEqual(existing_sidecar.read_text(encoding="utf-8"), '{"keep": true}')
+        self.assertTrue((sub_dir / "clip-仅译文 (2).srt").is_file())
+        self.assertTrue((sub_dir / "clip-原文在上 (2).srt").is_file())
+
+    def test_hard_subtitle_batch_stages_extra_layouts_and_preserves_existing_srt(self):
+        video = self.root / "clip.mp4"
+        video.write_bytes(b"hard-batch-video")
+        work_sub = self.root / "work" / "clip.raw.srt"
+        ASRData([ASRDataSeg("戻ります", 0, 1000)]).save(str(work_sub), layout="仅原文")
+
+        hand_work = work_sub.parent / "clip-仅译文.srt"
+        hand_work.write_text("WORK HAND EDITED", encoding="utf-8")
+        hand_video = self.root / "clip-仅译文.srt"
+        hand_video.write_text("VIDEO DIR HAND EDITED", encoding="utf-8")
+
+        for item, val in (
+            (cfg.need_video, True),
+            (cfg.soft_subtitle, False),
+            (cfg.need_translate, True),
+            (cfg.need_split, False),
+            (cfg.need_optimize, False),
+            (cfg.subtitle_layout, "仅原文"),
+            (cfg.export_all_layouts, True),
+        ):
+            self.addCleanup(cfg.set, item, item.value, save=False)
+            cfg.set(item, val, save=False)
+
+        class _FreshTranslator:
+            skipped_rows = []
+
+            def translate_subtitle(self, data):
+                for seg in data.segments:
+                    seg.translated_text = "会回来"
+                    seg.translation_language = "简体中文"
+                return data
+
+            def stop(self):
+                pass
+
+        task = BatchTask(str(video), BatchTaskType.FULL_PROCESS, review_before_synthesis=False)
+        self.worker.current_tasks[str(video)] = task
+        task.status = BatchTaskStatus.RUNNING
+
+        with (
+            patch("app.core.task_factory.is_audio_only_media", return_value=False),
+            patch("app.thread.batch_process_thread.is_audio_only_media", return_value=False),
+            patch.object(self.worker, "_start_worker") as start_worker,
+        ):
+            self.worker.on_full_process_finished(task, TranscribeTask(output_path=str(work_sub)))
+            start_worker.assert_called_once()
+            sub_task = start_worker.call_args.args[1].task
+            self.assertTrue(sub_task.stage_for_review)
+            self.assertEqual(Path(sub_task.output_path).suffix.lower(), ".ass")
+
+            # Running the subtitle pipeline must NOT touch hand-edited clip-仅译文.srt!
+            sub_task.subtitle_config.translator_service = TranslatorServiceEnum.GOOGLE
+            deps = PipelineDeps(
+                translator_factory=SimpleNamespace(create_translator=lambda **kw: _FreshTranslator()),
+                hallucination_enabled=False,
+            )
+            SubtitlePipelineRunner(deps=deps, callbacks=PipelineCallbacks()).run(sub_task)
+            self.assertEqual(hand_work.read_text(encoding="utf-8"), "WORK HAND EDITED")
+            self.assertEqual(hand_video.read_text(encoding="utf-8"), "VIDEO DIR HAND EDITED")
+
+            # Advance to synthesis and simulate VideoSynthesisThread finishing.
+            sub_finish = start_worker.call_args.kwargs
+            start_worker.reset_mock()
+            sub_finish["on_finished"](
+                task, str(video), sub_task.output_path,
+                generation=sub_finish["generation"],
+                **sub_finish.get("finished_kwargs", {}),
+            )
+            start_worker.assert_called_once()
+            synth_finish = start_worker.call_args.kwargs
+            synth_finish["on_finished"](
+                task, SynthesisTask(video_path=str(video), subtitle_path=sub_task.output_path, output_path=str(self.root / "clip中文字幕.mp4")),
+                generation=synth_finish["generation"],
+                **synth_finish.get("finished_kwargs", {}),
+            )
+
+        self.assertEqual(task.status, BatchTaskStatus.COMPLETED)
+        self.assertEqual(hand_work.read_text(encoding="utf-8"), "WORK HAND EDITED")
+        self.assertEqual(hand_video.read_text(encoding="utf-8"), "VIDEO DIR HAND EDITED")
+        self.assertTrue((self.root / "clip-仅译文 (2).srt").is_file())
+        self.assertTrue((self.root / "clip-原文在上.srt").is_file())
+        self.assertEqual(self.worker.scheduler.active_count(), 0)
 
     def test_first_pass_merges_missing_and_stale_rows_before_scheduling_synthesis(self):
         rows = [

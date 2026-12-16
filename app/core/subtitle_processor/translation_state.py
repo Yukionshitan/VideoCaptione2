@@ -803,25 +803,39 @@ class ProjectTranslationState:
                 review_status = "frozen"
                 seg.review_status = "frozen"
 
-            basis_text = seg.basis_text or (seg.corrected_text or seg.text)
-            basis_hash = seg.basis_text_hash or compute_basis_text_hash(basis_text)
-            basis_kind = seg.translation_basis or (
-                "proposed_correction" if seg.corrected_text else "source"
+            explicit_stale_without_basis = (
+                bool((seg.translated_text or "").strip())
+                and seg.basis_status in (BASIS_STATUS_SOURCE_CHANGED, BASIS_STATUS_MISMATCH)
+                and not seg.basis_text
+                and not seg.basis_text_hash
             )
-            computed_basis_status = compute_basis_status(
-                seg.text,
-                translated_text=seg.translated_text,
-                translation_basis=basis_kind,
-                basis_text_hash=basis_hash,
-                corrected_text=seg.corrected_text,
-            )
-            if seg.basis_status == BASIS_STATUS_MISMATCH and computed_basis_status in (
-                BASIS_STATUS_SOURCE_CHANGED,
-                BASIS_STATUS_MISMATCH,
-            ):
-                basis_status = BASIS_STATUS_MISMATCH
+            if explicit_stale_without_basis:
+                basis_text = ""
+                basis_hash = ""
+                basis_kind = seg.translation_basis or (
+                    "proposed_correction" if seg.corrected_text else "source"
+                )
+                basis_status = seg.basis_status
             else:
-                basis_status = computed_basis_status
+                basis_text = seg.basis_text or (seg.corrected_text or seg.text)
+                basis_hash = seg.basis_text_hash or compute_basis_text_hash(basis_text)
+                basis_kind = seg.translation_basis or (
+                    "proposed_correction" if seg.corrected_text else "source"
+                )
+                computed_basis_status = compute_basis_status(
+                    seg.text,
+                    translated_text=seg.translated_text,
+                    translation_basis=basis_kind,
+                    basis_text_hash=basis_hash,
+                    corrected_text=seg.corrected_text,
+                )
+                if seg.basis_status == BASIS_STATUS_MISMATCH and computed_basis_status in (
+                    BASIS_STATUS_SOURCE_CHANGED,
+                    BASIS_STATUS_MISMATCH,
+                ):
+                    basis_status = BASIS_STATUS_MISMATCH
+                else:
+                    basis_status = computed_basis_status
 
             raw_variants = prev.get("other_translations") or {}
             variants = {

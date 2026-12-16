@@ -1,4 +1,5 @@
 import hashlib
+from itertools import count
 import json
 import math
 import re
@@ -164,6 +165,33 @@ def _writing_system(line):
 
 def _srt_layout_path(path):
     return Path(str(path) + ".layout.json")
+
+
+def reserve_srt_output(requested: Path, protected: Sequence[Path] = ()) -> Path:
+    """Atomically claim an unused .srt path (and matching .srt.layout.json), avoiding collisions."""
+    protected_keys = {
+        os.path.normcase(os.path.realpath(p))
+        for p in protected
+        if p is not None and str(p)
+    }
+    requested = Path(requested)
+    requested.parent.mkdir(parents=True, exist_ok=True)
+    for version in count(1):
+        path = requested if version == 1 else requested.with_stem(f"{requested.stem} ({version})")
+        sidecar = _srt_layout_path(path)
+        if (
+            path.exists()
+            or path.is_symlink()
+            or sidecar.exists()
+            or sidecar.is_symlink()
+            or os.path.normcase(os.path.realpath(path)) in protected_keys
+        ):
+            continue
+        try:
+            path.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        return path
 
 
 def _publish_subtitle_text(path: str, content: str) -> None:

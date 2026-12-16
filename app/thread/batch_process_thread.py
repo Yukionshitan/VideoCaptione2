@@ -2,14 +2,13 @@ from typing import Dict, Optional
 from PyQt5.QtCore import QThread, pyqtSignal, Qt
 import os
 from pathlib import Path
-from itertools import count
 import queue
 import time
 import threading
 from functools import partial, wraps
 
 from app.common.config import cfg
-from app.core.bk_asr.asr_data import ASRData, _srt_layout_path
+from app.core.bk_asr.asr_data import ASRData, reserve_srt_output
 from app.core.subtitle_media import remember_media
 from app.core.task_factory import TaskFactory, clean_subtitle_stem
 from app.core.task_scheduler import (
@@ -49,16 +48,7 @@ def _same_path(left: Path, right: Path) -> bool:
 
 def _reserve_srt_output(requested: Path, source: Path) -> Path:
     """Claim a new output exclusively, even for concurrent batches sharing a video stem."""
-    for version in count(1):
-        path = requested if version == 1 else requested.with_stem(f"{requested.stem} ({version})")
-        sidecar = _srt_layout_path(path)
-        if path.exists() or path.is_symlink() or sidecar.exists() or sidecar.is_symlink() or _same_path(path, source):
-            continue
-        try:
-            path.touch(exist_ok=False)
-        except FileExistsError:
-            continue
-        return path
+    return reserve_srt_output(requested, (source,))
 
 
 def stage_transition(method):
@@ -718,6 +708,7 @@ class BatchProcessThread(QThread):
         subtitle_path: str,
         *,
         subtitle_config=None,
+        include_primary: bool = True,
     ) -> str:
         """Publish a staged work-dir subtitle (.srt or .ass) as video-beside SRT with full state & layout export."""
         if not video_path or not subtitle_path:
@@ -751,11 +742,13 @@ class BatchProcessThread(QThread):
             else bool(cfg.export_all_layouts.value)
         )
 
-        outputs = {dest: layout}
+        outputs = {dest: layout} if include_primary else {}
         if need_translate and export_all:
             for extra_layout in ("原文在上", "译文在上", "仅原文", "仅译文"):
                 extra = dest.parent / f"{stem}-{extra_layout}.srt"
                 outputs[extra] = extra_layout
+        if not outputs:
+            return subtitle_path
 
         state, state_path = ProjectTranslationState.load(source_path, video_path)
         snapshots = {}
@@ -768,7 +761,7 @@ class BatchProcessThread(QThread):
                 except OSError:
                     logger.exception("恢复已发布字幕文件失败：%s", path)
 
-        with state.saving(state_path, on_rollback=rollback_outputs):
+        def write_outputs():
             asr_data = ASRData.from_subtitle_file(str(src), include_ignored=True)
             if src.suffix.lower() == ".srt" and asr_data.file_layout is None:
                 _restore_srt_orientation(asr_data, state)
@@ -785,20 +778,33 @@ class BatchProcessThread(QThread):
                         snapshots[path] = snapshot_file(path)
                 asr_data.save(save_path=str(output), ass_style=style_str, layout=output_layout)
                 published.append(output)
-            dest = published[0]
-            if source.is_file() and not _same_path(source, dest):
-                state.record_reviewed_subtitle(
-                    source, dest, [seg.segment_id for seg in asr_data.segments]
-                )
+            return asr_data
+
+        if include_primary:
+            with state.saving(state_path, on_rollback=rollback_outputs):
+                asr_data = write_outputs()
+                dest = published[0]
+                if source.is_file() and not _same_path(source, dest):
+                    state.record_reviewed_subtitle(
+                        source, dest, [seg.segment_id for seg in asr_data.segments]
+                    )
+        else:
+            try:
+                write_outputs()
+            except BaseException:
+                rollback_outputs()
+                raise
 
         for output in published:
             remember_media(str(output), video_path)
             remember_translation_project(str(output), source_path, video_path)
 
-        if not dest.is_file():
-            raise RuntimeError(f"未能生成目标字幕文件：{dest}")
-        batch_task.subtitle_output_path = str(dest)
-        return str(dest)
+        if include_primary:
+            if not dest.is_file():
+                raise RuntimeError(f"未能生成目标字幕文件：{dest}")
+            batch_task.subtitle_output_path = str(dest)
+            return str(dest)
+        return subtitle_path
 
     @staticmethod
     def _exports_translated_output(batch_task: BatchTask, subtitle_config=None) -> bool:
@@ -816,16 +822,7 @@ class BatchProcessThread(QThread):
             if sub_cfg is not None
             else bool(cfg.export_all_layouts.value)
         )
-        if not (need_translate and export_all):
-            return False
-        if batch_task.task_type == BatchTaskType.TRANS_SUB:
-            return True
-        synth_cfg = batch_task.synthesis_config
-        if synth_cfg is not None:
-            return (not synth_cfg.should_render_video) and (
-                bool(synth_cfg.soft_subtitle) or is_audio_only_media(batch_task.file_path)
-            )
-        return bool(cfg.soft_subtitle.value) or is_audio_only_media(batch_task.file_path)
+        return bool(need_translate and export_all)
 
     @staticmethod
     def _find_remaining_untranslated_rows(
@@ -979,9 +976,45 @@ class BatchProcessThread(QThread):
             batch_task,
             VideoSynthesisThread(synthesis_task),
             on_progress=self.on_full_process_synthesis_progress,
-            on_finished=self._on_finished_wrapper,
+            on_finished=self._on_full_process_synthesis_finished,
+            finished_kwargs={"subtitle_path": subtitle_path, "subtitle_config": subtitle_config},
             generation=generation,
         )
+
+    @stage_transition
+    def _on_full_process_synthesis_finished(
+        self,
+        batch_task: BatchTask,
+        synthesis_task: SynthesisTask,
+        *,
+        subtitle_path: Optional[str] = None,
+        subtitle_config=None,
+        generation: Optional[int] = None,
+    ):
+        if not self._owns_callback(batch_task, generation):
+            self._release_task_lane(batch_task, generation=generation)
+            return
+        sub_cfg = subtitle_config or batch_task.subtitle_config
+        need_translate = (
+            bool(getattr(sub_cfg, "need_translate", False))
+            if sub_cfg is not None
+            else bool(cfg.need_translate.value)
+        )
+        export_all = (
+            bool(getattr(sub_cfg, "export_all_layouts", False))
+            if sub_cfg is not None
+            else bool(cfg.export_all_layouts.value)
+        )
+        effective_sub = subtitle_path or batch_task.subtitle_output_path
+        if need_translate and export_all and effective_sub and Path(effective_sub).is_file():
+            self._publish_staged_soft_subtitle(
+                batch_task,
+                batch_task.file_path,
+                effective_sub,
+                subtitle_config=sub_cfg,
+                include_primary=False,
+            )
+        self._on_finished_wrapper(batch_task, synthesis_task, generation=generation)
 
     @stage_transition
     def on_full_process_subtitle_finished(
