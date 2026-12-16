@@ -16,6 +16,7 @@ from app.config import ASSETS_PATH, CACHE_PATH
 from app.core.storage.constants import CACHE_CONFIG
 from app.core.utils.cancellation import terminate_tracked_processes
 from app.view.batch_process_interface import BatchProcessInterface
+from app.view.glossary_interface import GlossaryInterface
 from app.view.home_interface import HomeInterface
 from app.view.setting_interface import SettingInterface
 from app.view.subtitle_style_interface import SubtitleStyleInterface
@@ -32,6 +33,11 @@ class MainWindow(FluentWindow):
         # 创建子界面
         self.homeInterface = HomeInterface(self)
         QApplication.instance().aboutToQuit.connect(self.homeInterface.flush_subtitle_draft)
+        self.glossaryInterface = GlossaryInterface(
+            workspace=self.homeInterface.subtitle_workspace, parent=self
+        )
+        self.glossaryInterface.locate_row_requested.connect(self._locate_row_from_glossary)
+        self.glossaryInterface.retranslate_rows_requested.connect(self._retranslate_rows_from_glossary)
         self.settingInterface = SettingInterface(self)
         self.subtitleStyleInterface = SubtitleStyleInterface(self)
         self.batchProcessInterface = BatchProcessInterface(self)
@@ -59,6 +65,7 @@ class MainWindow(FluentWindow):
         # 添加导航项
         self.addSubInterface(self.homeInterface, FIF.HOME, self.tr("主页"))
         self.addSubInterface(self.batchProcessInterface, FIF.VIDEO, self.tr("批量处理"))
+        self.addSubInterface(self.glossaryInterface, FIF.DICTIONARY, self.tr("术语表"))
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
 
         self.navigationInterface.addSeparator()
@@ -80,6 +87,20 @@ class MainWindow(FluentWindow):
         else:
             self.setWindowTitle("VideoCaptioner")
         self.stackedWidget.setCurrentWidget(interface, popOut=False)
+
+    def open_glossary_page(self):
+        """Switch the left sidebar directly to the Glossary & Do-Not-Translate workbench."""
+        if hasattr(self, "glossaryInterface"):
+            self.glossaryInterface.refresh()
+            self.switchTo(self.glossaryInterface)
+
+    def _locate_row_from_glossary(self, row_index: int, term_label: str):
+        self.switchTo(self.homeInterface)
+        self.homeInterface.focus_subtitle_row(row_index, term_label=term_label)
+
+    def _retranslate_rows_from_glossary(self, row_indices: list):
+        self.switchTo(self.homeInterface)
+        self.homeInterface.retranslate_subtitle_rows(row_indices)
 
     def _batch_conflict_reason(self, media_path=None):
         batch_iface = getattr(self, "batchProcessInterface", None)
@@ -189,6 +210,8 @@ class MainWindow(FluentWindow):
         if event.isAccepted():
             if hasattr(self, "homeInterface"):
                 self.homeInterface.close()
+            if hasattr(self, "glossaryInterface"):
+                self.glossaryInterface.close()
             if hasattr(self, "batchProcessInterface"):
                 self.batchProcessInterface.close()
             QApplication.quit()

@@ -9,7 +9,10 @@ from .asr_data import ASRDataSeg
 from .hallucination_phrases import has_garbled_unicode, load_phrase_catalog, looks_looping, normalize
 from .hallucination_settings import HallucinationConfig
 
-FILTER_VERSION = "whisper-evidence-v15"
+# v16: word-supported anomalous segments are kept for review instead of removed.
+# Bumping this changes the ASR cache identity; FasterWhisperASR re-derives older
+# entries from their raw evidence instead of decoding the audio again.
+FILTER_VERSION = "whisper-evidence-v16"
 REPEATED_PHRASE = re.compile(r"(.{3,60}?)\1+")
 REPETITION_REASON = "repetition_with_anomalous_alignment"
 CUE_PADDING_MS = 120
@@ -473,6 +476,19 @@ def filter_hallucinations(
         kept_override = None
         silent_decode = entry["in_scope"] and entry["no_speech"] and entry["low_logprob"]
         anomalous = candidates[index] and context
+        strong_word_support = (
+            not entry["known_phrase"]
+            and not entry["weak_word_confidence"]
+            and not entry["low_logprob"]
+            and not entry["garbled_unicode"]
+            and not entry["repeated"]
+            and not entry["high_compression"]
+            and entry["word_count"] >= 3
+            and entry["low_probability_fraction"] < 0.25
+            and entry["average_log_probability"] is not None
+            and entry["average_log_probability"] > -0.55
+            and (entry["no_speech_probability"] or 0.0) < 0.85
+        )
         moderate_risk = config.supplementary_signals and context and (
             entry["no_speech"]
             or (entry["average_log_probability"] is not None and entry["average_log_probability"] < -0.45)
@@ -527,6 +543,16 @@ def filter_hallucinations(
               and entry["low_probability_fraction"] >= 0.30):
             verification_candidate = True
             unlisted_verification = True
+        elif not silent_decode and anomalous and strong_word_support:
+            # Real dialogue with strong per-word confidence must not be silently deleted
+            # solely due to borderline no_speech + timing anomaly; verify or hold for review.
+            if verify_phrase is not None:
+                verification_candidate = True
+                unlisted_verification = True
+            else:
+                kept_override = "anomalous_with_word_support_kept_for_review"
+                entry["held_for_review"] = True
+            anomalous = False
 
         if verification_candidate:
             if unlisted_verification:
@@ -571,6 +597,12 @@ def filter_hallucinations(
                         kept_override = "unlisted_phrase_verified_real" if unlisted_verification else "known_phrase_verified_real"
                     elif verifier == "qwen":
                         kept_override = "qwen_retry_diverged" if retry_norm else "qwen_retry_empty_unconfirmed"
+                        if (
+                            entry["known_phrase"]
+                            and entry.get("in_tail")
+                            and (entry.get("no_speech_probability") or 0.0) >= 0.80
+                        ):
+                            entry["tail_outro_high_priority"] = True
                     else:
                         reason = (
                             "unlisted_hallucination_unconfirmed_on_retry"
@@ -602,7 +634,7 @@ def filter_hallucinations(
                     "reason": reason or kept_reason, "evidence": entry}
         if verification_candidate:
             decision["verification_candidate"] = True
-        if decisions is not None and (reason or verification_candidate or (config.diagnostics and (
+        if decisions is not None and (reason or verification_candidate or kept_override == "anomalous_with_word_support_kept_for_review" or (config.diagnostics and (
                 entry["known_phrase"] or entry["bad_word_timing"] or entry["weak_word_confidence"]
                 or entry["no_speech"] or entry["repeated"] or entry["high_compression"]))):
             decisions.append(decision)

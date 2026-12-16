@@ -92,6 +92,7 @@ class SubtitleWorkspace(QObject):
     processing_rows_remapped = pyqtSignal(dict)
     processing_rows_restored = pyqtSignal(object)
     project_context_loaded = pyqtSignal(object)
+    project_context_updated = pyqtSignal(object)
 
     def __init__(self, model=None, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -114,6 +115,7 @@ class SubtitleWorkspace(QObject):
         self.base_prompt_text: str = ""
         self.auto_glossary_prompt: str = ""
         self.target_language: str = ""
+        self.active_project_context: Any = None
         self.last_agent_pack_dir: Optional[str] = None
         self.agent_session_id = uuid4().hex
         self.agent_advisories: dict[str, dict] = {}

@@ -9,6 +9,7 @@ import time
 from PyQt5.QtCore import pyqtSignal
 
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, trim_subtitle_ending
+from app.core.bk_asr.asr_evidence import load_project_evidence
 from app.core.entities import SubtitleConfig, TranslatorServiceEnum
 from app.core.subtitle_processor.errors import truncate_preview
 from app.core.subtitle_processor.rate_limit import normalize_llm_credentials
@@ -18,7 +19,11 @@ from app.core.subtitle_processor.translate import (
     TranslatorType,
 )
 from app.core.subtitle_processor.translation_alignment import TranslationRow, assess_sequence_risks
-from app.core.subtitle_processor.translation_context import ProjectTranslationContext, with_auto_glossary
+from app.core.subtitle_processor.translation_context import (
+    ProjectTranslationContext,
+    normalize_glossary_language,
+    with_auto_glossary,
+)
 from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
 from app.core.task_factory import TaskFactory
 from app.core.utils.cancellation import check_cancelled
@@ -44,10 +49,13 @@ class RetranslateRowsThread(CancellableThread):
         custom_prompt_text: str | None = None,
         *,
         verified_glossary=(),
+        glossary_entries=(),
+        do_not_translate_rules=(),
         glossary_version: str = "",
         resume_keys=(),
         cast_pairs=(),
         project_hint: str = "",
+        source_language: str = "",
         project_generation: int | None = None,
         write_guards: dict[str, AsyncWriteGuard] | None = None,
     ):
@@ -68,11 +76,14 @@ class RetranslateRowsThread(CancellableThread):
             else custom_prompt_text
         )
         self.verified_glossary = tuple(verified_glossary)
+        self.glossary_entries = tuple(glossary_entries)
+        self.do_not_translate_rules = tuple(do_not_translate_rules)
         self.glossary_version = glossary_version
         self.resume_keys = frozenset(resume_keys)
         self._resumed: dict[str, TranslationRow] = {}
         self.cast_pairs = tuple(cast_pairs or ())
         self.project_hint = str(project_hint or "")
+        self.source_language = str(source_language or "")
         self.project_generation = project_generation
         self.write_guards: dict[str, AsyncWriteGuard] = dict(write_guards or {})
         self.translator = None
@@ -85,11 +96,35 @@ class RetranslateRowsThread(CancellableThread):
         if project_lang:
             subtitle_config.target_language = project_lang
         context, _ = ProjectTranslationContext.load(source, media_path)
-        base = context.compile_prompt_text() if context.exists_on_disk else workspace.base_prompt_text
-        prompt = with_auto_glossary(base, workspace.auto_glossary_prompt)
+        target_lang_key = normalize_glossary_language(subtitle_config.target_language)
+        if context.has_context:
+            dnt_rules = context.active_do_not_translate()
+            verified_entries = context.verified_glossary(target_lang_key)
+            active_entries = context.active_glossary_entries(target_lang_key, include_suggested=True)
+            # Even an empty structured bucket supersedes the old generated prompt.
+            prompt = context.compile_base_prompt_text()
+            glossary_ver = context.global_context_version(target_lang_key)
+        else:
+            dnt_rules = ()
+            verified_entries = ()
+            active_entries = ()
+            base = workspace.base_prompt_text
+            prompt = with_auto_glossary(base, workspace.auto_glossary_prompt)
+            glossary_ver = ""
         if resume_keys:
             resume_keys = workspace.model.translation_resume_keys(rows).intersection(resume_keys)
-        project_label = context.project_label if context.exists_on_disk else ""
+        project_label = context.project_label if context.has_context else ""
+        source_language = ""
+        if source:
+            try:
+                evidence_track, _ = load_project_evidence(source, media_path)
+                if evidence_track is not None:
+                    source_language = (
+                        str(getattr(evidence_track, "language", "") or "").strip()
+                        or str(getattr(evidence_track, "detected_language", "") or "").strip()
+                    )
+            except Exception:
+                source_language = ""
         write_guards = workspace.capture_write_guards(rows)
         return cls(
             rows,
@@ -97,10 +132,13 @@ class RetranslateRowsThread(CancellableThread):
             subtitle_config,
             prompt,
             resume_keys=resume_keys,
-            glossary_version=context.glossary_version() if context.exists_on_disk else "",
-            verified_glossary=[(entry.source, entry.target) for entry in context.verified_glossary()],
-            cast_pairs=context.effective_cast_pairs() if context.exists_on_disk else (),
+            glossary_version=glossary_ver,
+            verified_glossary=list(verified_entries),
+            glossary_entries=list(active_entries),
+            do_not_translate_rules=list(dnt_rules),
+            cast_pairs=context.effective_cast_pairs(target_lang_key) if context.has_context else (),
             project_hint="\n".join(filter(None, (source, media_path, project_label))),
+            source_language=source_language,
             project_generation=workspace.project_generation,
             write_guards=write_guards,
         )
@@ -139,7 +177,9 @@ class RetranslateRowsThread(CancellableThread):
             clean_corrections=self.subtitle_config.need_remove_punctuation,
             target_language=self.subtitle_config.target_language,
             verified_glossary=self.verified_glossary,
+            do_not_translate_rules=self.do_not_translate_rules,
             retain_notes=self._source_notes.get(key, ()),
+            source_language=self.source_language,
         )
         workspace.dirty = True
         return True
@@ -212,8 +252,12 @@ class RetranslateRowsThread(CancellableThread):
             return OpenAITranslator(
                 **common, model=(cfg.llm_model or "").strip() or "gpt-4o-mini",
                 custom_prompt=self.custom_prompt_text or "", is_reflect=cfg.need_reflect,
-                base_url=base_url, api_key=api_key, verified_glossary=list(self.verified_glossary),
+                base_url=base_url, api_key=api_key,
+                verified_glossary=list(self.verified_glossary),
+                glossary_entries=list(self.glossary_entries),
+                do_not_translate_rules=list(self.do_not_translate_rules),
                 glossary_version=self.glossary_version, source_is_final=not recovering,
+                source_language=self.source_language,
                 cast_pairs=list(self.cast_pairs), project_hint=self.project_hint, enable_l3_review=True,
             )
         choices = {
@@ -224,6 +268,7 @@ class RetranslateRowsThread(CancellableThread):
             raise ValueError(f"当前翻译服务不支持局部补翻：{service}")
         return TranslatorFactory.create_translator(
             **common, translator_type=choices[service], deeplx_endpoint=cfg.deeplx_endpoint,
+            do_not_translate_rules=list(self.do_not_translate_rules),
         )
 
     def _translate_group(self, keys, sources, group, service, recovering, total, published, failures):
@@ -292,7 +337,14 @@ class RetranslateRowsThread(CancellableThread):
                 continue
             if seg.translated_text:
                 if recovering:
-                    self._resumed[key] = TranslationRow(seg.corrected_text, seg.translated_text, seg.translation_note)
+                    self._resumed[key] = TranslationRow(
+                        seg.corrected_text,
+                        seg.translated_text,
+                        seg.translation_note,
+                        seg.translation_basis,
+                        seg.basis_text,
+                        seg.basis_text_hash,
+                    )
                 self._publish_translation(key, seg.translated_text)
                 published.add(key)
             else:
@@ -301,7 +353,11 @@ class RetranslateRowsThread(CancellableThread):
     def _publish_translation(self, key, text):
         self.cancel_token.check()
         if self.subtitle_config.need_remove_punctuation:
-            text = trim_subtitle_ending(text)
+            row = self.snapshot.get(key, {})
+            text = trim_subtitle_ending(
+                text, do_not_translate_rules=self.do_not_translate_rules,
+                source_text=row.get("corrected_text") or row.get("original_subtitle") or "",
+            )
         self.row_updated.emit(key, text)
 
     def stop(self):

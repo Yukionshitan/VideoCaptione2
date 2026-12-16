@@ -20,7 +20,9 @@ from typing import Any
 from .asr_data import ASRDataSeg
 from .hallucination_phrases import normalize
 
-REFINER_VERSION = "ja-refiner-v5"
+# v7: katakana mid-word chop healing (コ|ラボ). Bumping this changes the ASR cache
+# identity; FasterWhisperASR re-derives older entries from their raw evidence.
+REFINER_VERSION = "ja-refiner-v7"
 
 _TERMINAL_PUNCT = re.compile(r"(?:[。！？?!…]|\.{2,})$")
 _COMMA_PUNCT = re.compile(r"[、，,]$")
@@ -78,7 +80,7 @@ _BARE_DEGREE_ADVERB_END = re.compile(
 
 # Clause-ending verb/predicate or particle endings that make good split points
 # BEFORE a content word when paired with a pause.
-_PREDICATE_END = re.compile(r"(?:ます|ません|ました|です|でした|ください|くださいませ|しろ|せよ|込め|落とせ|ない|だろ|だろう|だ)$")
+_PREDICATE_END = re.compile(r"(?:(?:です|ます)(?:ね|よ|よね|か)?|ません|ました|でした|ください|くださいませ|しろ|せよ|込め|落とせ|ない|だろ|だろう|だ)$")
 _CONJUNCTIVE_END = re.compile(r"(?:の|が|けど|けれど|から|ので|のに|し|て|で|を|に)$")
 _KATAKANA_ONLY = re.compile(r"^[ァ-ヺー]+$")
 _ASCII_WORD = re.compile(r"^[A-Za-z0-9]+$")
@@ -94,6 +96,15 @@ _COMPLETE_CLAUSE_END = re.compile(
     r"(?:です|ます|ません|ました|でした|ください|くださいませ|わ|よ|ね|な|なぁ|なー|ねぇ|ねー|"
     r"よな|よね|わよ|わね|ぞ|ぜ|じゃん|かな|かも|でしょ|でしょう|ちゃう|ちゃった|"
     r"から|けど|けれど|のに|ので|だよ|だね|だわ|てる|てた|た|だ|ない|たい|ろう|よう)$"
+)
+_SINGLE_KANJI_RE = re.compile(r"^[一-龥々]$")
+_KANJI_OR_KATA_END_RE = re.compile(r"[一-龥々ァ-ヺー]$")
+_KANJI_ONLY_FRAGMENT_RE = re.compile(r"^[一-龥々]{2,4}$")
+_RENYOKEI_SURU_FRAGMENT_RE = re.compile(r"^[一-龥々ァ-ヺ]{2,3}し$")
+_INCOMPLETE_CASE_PARTICLE_END_RE = re.compile(r"[一-龥々ァ-ヺぁ-ゖー][をのがにへ]$")
+_RENYOKEI_SURU_END_RE = re.compile(r"[一-龥々]{2,4}し$")
+_INTERJECTION_START_RE = re.compile(
+    r"^(?:あ[、。！？?!\s]|え[、。！？?!\s]|う[、。！？?!\s]|お[、。！？?!\s]|はい[、。！？?!\s]|いや[、。！？?!\s])"
 )
 
 
@@ -189,7 +200,17 @@ def _map_cues_to_words(
     return mapped
 
 
-def _is_orphaned_fragment(prev: ASRDataSeg, cur: ASRDataSeg) -> bool:
+def _is_orphaned_fragment(
+    prev: ASRDataSeg,
+    cur: ASRDataSeg,
+    *,
+    prev_words: list[_TimedWord] | None = None,
+    cur_words: list[_TimedWord] | None = None,
+    max_chars: int = 30,
+    group_len: int = 1,
+    group_norm_len: int | None = None,
+    group_start_ms: int | None = None,
+) -> bool:
     gap_ms = cur.start_time - prev.end_time
     if gap_ms > 150:
         return False
@@ -232,7 +253,58 @@ def _is_orphaned_fragment(prev: ASRDataSeg, cur: ASRDataSeg) -> bool:
     ):
         return True
     cur_dur = cur.end_time - cur.start_time
+    # Heal mid-word Katakana/ASCII chops (e.g. `...さんとのコ` | `ラボ` -> `...コラボ`).
+    if (
+        (re.search(r"[ァ-ヺー]$", prev_text) and re.match(r"^[ァ-ヺー]", cur_text))
+        or (re.search(r"[A-Za-z0-9]$", prev_text) and re.match(r"^[A-Za-z0-9]", cur_text))
+    ) and len(cur_norm) <= 4:
+        return True
     if len(cur_norm) <= 3 and cur_dur < 500:
+        return True
+
+    # Evidence-gated P1-B fragment merges: capped consecutive merges, line length, and total duration.
+    combined_norm_len = (group_norm_len if group_norm_len is not None else len(prev_norm)) + len(cur_norm)
+    combined_dur_ms = cur.end_time - (group_start_ms if group_start_ms is not None else prev.start_time)
+    if group_len >= 3 or combined_norm_len > max_chars or combined_dur_ms > 6000:
+        return False
+    word_gap_ms = (
+        (cur_words[0].start_ms - prev_words[-1].end_ms)
+        if (prev_words and cur_words)
+        else gap_ms
+    )
+    # 1. Single-Kanji orphaned tail (e.g. 京都デベル | 京)
+    if (
+        len(cur_norm) == 1
+        and _SINGLE_KANJI_RE.fullmatch(cur_norm)
+        and word_gap_ms <= 800
+        and cur_dur <= 1200
+    ):
+        return True
+    if word_gap_ms > 150:
+        return False
+    # 2. Adjacent short robotic/announcement Kanji or ren'yōkei fragments (e.g. 処理 | 全中, 脳内麻薬 | 調整し)
+    if (
+        _KANJI_OR_KATA_END_RE.search(prev_text)
+        and 2 <= len(prev_norm) <= 5
+        and 2 <= len(cur_norm) <= 4
+        and (_KANJI_ONLY_FRAGMENT_RE.fullmatch(cur_norm) or _RENYOKEI_SURU_FRAGMENT_RE.fullmatch(cur_norm))
+    ):
+        return True
+    if _INTERJECTION_START_RE.match(cur_text):
+        return False
+    # 3. Incomplete case-particle end with contiguous continuation (e.g. 全脳を | 進行させます)
+    if (
+        _INCOMPLETE_CASE_PARTICLE_END_RE.search(prev_text)
+        and len(prev_norm) <= 12
+        and len(cur_norm) <= 12
+    ):
+        return True
+    # 4. Suspended ren'yōkei suru-verb stem (e.g. 調整し | 全脳を...)
+    if (
+        _RENYOKEI_SURU_END_RE.search(prev_norm)
+        and len(prev_norm) <= 10
+        and len(cur_norm) <= 12
+    ):
         return True
     return False
 
@@ -588,14 +660,23 @@ class JapaneseSegmentRefiner:
         mapped = _map_cues_to_words(segments, stream)
         events: list[dict[str, Any]] = []
 
-        # Pass 1: group adjacent cues where a width-cap chop created an orphaned fragment.
+        # Pass 1: group adjacent cues where a width-cap chop or tight incomplete fragment occurred.
         groups: list[list[tuple[ASRDataSeg, list[_TimedWord] | None]]] = []
         for seg, words in mapped:
             if (
                 groups
                 and groups[-1][-1][1] is not None
                 and words is not None
-                and _is_orphaned_fragment(groups[-1][-1][0], seg)
+                and _is_orphaned_fragment(
+                    groups[-1][-1][0],
+                    seg,
+                    prev_words=groups[-1][-1][1],
+                    cur_words=words,
+                    max_chars=self.max_chars,
+                    group_len=len(groups[-1]),
+                    group_norm_len=sum(len(normalize(s.text)) for s, _ in groups[-1]),
+                    group_start_ms=groups[-1][0][0].start_time,
+                )
             ):
                 groups[-1].append((seg, words))
             else:
@@ -635,7 +716,14 @@ class JapaneseSegmentRefiner:
                 continue
 
             new_cues = _render_original_parts(original_text, parts)
-            width_limit = max(self.max_chars, max(len(normalize(c.text)) for c in orig_cues))
+            has_midword_chop = len(orig_cues) > 1 and any(
+                (re.search(r"[ァ-ヺー]$", a.text.strip()) and re.match(r"^[ァ-ヺー]", b.text.strip()))
+                or (re.search(r"[A-Za-z0-9]$", a.text.strip()) and re.match(r"^[A-Za-z0-9]", b.text.strip()))
+                for a, b in zip(orig_cues, orig_cues[1:])
+            )
+            width_limit = max(self.max_chars, max(len(normalize(c.text)) for c in orig_cues)) + (
+                4 if has_midword_chop else 0
+            )
             if not new_cues or (len(group) > 1 and any(len(normalize(c.text)) > width_limit for c in new_cues)):
                 refined.extend(orig_cues)
                 continue

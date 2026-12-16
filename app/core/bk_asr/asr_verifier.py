@@ -68,7 +68,9 @@ logger = setup_logger("asr_verifier")
 
 SHADOW_VERIFIER_SCHEMA_VERSION = 1
 ASR_VERIFIER_VERSION = "asr-verifier-v1-shadow"
-DETECTOR_POLICY_VERSION = "v4"
+# v5: VAD-blind acoustic gap detection (gap_vad_blind_acoustic). Saved v4 reports
+# predate it and are rebuilt on open; dismissals carry over via preserve_unchanged_ids.
+DETECTOR_POLICY_VERSION = "v5"
 
 _SINGLE_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}")
 _PHRASE_REPEAT_RE = re.compile(r"(?:(.{1,4})\1{3,}|(.{4,24}?)\2{2,})")
@@ -155,9 +157,12 @@ def _to_hiragana(text: str) -> str:
         return ""
     if not _KAKASI_CHECKED:
         _KAKASI_CHECKED = True
-        runtime_dir = Path(APPDATA_PATH) / "gap-review-runtime"
-        if runtime_dir.is_dir() and str(runtime_dir) not in sys.path:
-            sys.path.insert(0, str(runtime_dir))
+        for runtime_dir in (
+            Path(APPDATA_PATH) / "gap-review-runtime",
+            Path(__file__).resolve().parents[3] / "AppData" / "gap-review-runtime",
+        ):
+            if runtime_dir.is_dir() and str(runtime_dir) not in sys.path:
+                sys.path.insert(0, str(runtime_dir))
         try:
             from pykakasi import kakasi
 

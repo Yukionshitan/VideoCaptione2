@@ -405,7 +405,7 @@ class FC25019430PipelineFixesTests(unittest.TestCase):
     # P0 #3: DTW intra-cue silence re-anchoring, intra_cue_word_gap, fusion
     # ------------------------------------------------------------------
     def test_refiner_reanchors_overlong_dtw_cues_and_preserves_exact_word_mapping(self):
-        self.assertEqual(REFINER_VERSION, "ja-refiner-v5")
+        self.assertEqual(REFINER_VERSION, "ja-refiner-v7")
         refiner = JapaneseSegmentRefiner(max_chars=30)
 
         # Concrete overlong DTW failure cases from 4k688.com@FC2-PPV-5019430

@@ -5,7 +5,7 @@ import math
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 import os
 import platform
 import html
@@ -62,8 +62,15 @@ def is_manual_review_flag(line: str) -> bool:
     return line == UNCERTAIN_FLAG_MARKER or line.startswith((f"{UNCERTAIN_FLAG_MARKER}：", f"{UNCERTAIN_FLAG_MARKER}:"))
 
 
-def trim_subtitle_ending(text: str) -> str:
+def trim_subtitle_ending(
+    text: str, *, do_not_translate_rules: Sequence[Any] = (), source_text: str = "",
+) -> str:
     # Remove trailing commas/periods/colons/semicolons while keeping ?!… and closing quotes/brackets.
+    # Never trims characters inside any Do-Not-Translate protected span (e.g. "U.S.A.", "Co., Ltd.").
+    if do_not_translate_rules:
+        from app.core.subtitle_processor.term_rules import trim_subtitle_ending_protected
+
+        return trim_subtitle_ending_protected(text, do_not_translate_rules, source_text=source_text)
     return re.sub(r"""[，。；：、,.;:]+(?=[”’」』）)】\]"']*\s*$)""", "", text) or text
 
 
@@ -476,7 +483,12 @@ class ASRData:
         self.timing_origin = TIMING_ORIGIN_ESTIMATED
         return self
 
-    def remove_punctuation(self, *, clean_monolingual_source=False) -> "ASRData":
+    def remove_punctuation(
+        self,
+        *,
+        clean_monolingual_source=False,
+        do_not_translate_rules: Sequence[Any] = (),
+    ) -> "ASRData":
         """Trim editable columns and optionally the only text in a Chinese monolingual file."""
         clean_source = clean_monolingual_source and not any(
             seg.translated_text or re.search(r"[ぁ-ヿ가-힣]", seg.text) for seg in self.segments
@@ -484,9 +496,13 @@ class ASRData:
         for seg in self.segments:
             if seg.review_status in ("frozen", "ignored"):
                 continue
-            seg.translated_text = trim_subtitle_ending(seg.translated_text)
+            seg.translated_text = trim_subtitle_ending(
+                seg.translated_text, do_not_translate_rules=do_not_translate_rules, source_text=seg.text
+            )
             correction = seg.corrected_text
-            seg.corrected_text = trim_subtitle_ending(correction)
+            seg.corrected_text = trim_subtitle_ending(
+                correction, do_not_translate_rules=do_not_translate_rules, source_text=seg.text
+            )
             if (
                 seg.corrected_text != correction
                 and seg.translation_basis == "proposed_correction"
@@ -496,7 +512,9 @@ class ASRData:
                 seg.basis_text_hash = compute_basis_text_hash(seg.corrected_text)
             # A monolingual Chinese subtitle has only the source column.
             if clean_source and not seg.corrected_text and _writing_system(seg.text) == "han":
-                seg.text = trim_subtitle_ending(seg.text)
+                seg.text = trim_subtitle_ending(
+                    seg.text, do_not_translate_rules=do_not_translate_rules
+                )
         return self
 
     def save(

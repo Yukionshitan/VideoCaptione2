@@ -44,6 +44,7 @@ _REASON_CODE_LABELS = {
     "quiet_vocal_gap": "轻声空档",
     "gap_inter_cue": "句间空档有声音",
     "gap_intra_cue": "句内停顿检测到声音",
+    "gap_vad_blind_acoustic": "长空档人声补检（VAD 盲区）",
     "qwen_speech_confirmed": "第二模型独立复听出人声",
     "single_kana_loop": "出现连续单假名复读",
     "phrase_repetition_loop": "出现短语循环复读",
@@ -128,6 +129,12 @@ def humanize_verifier_evidence(
                 return (
                     PRIORITY_LOW, f"轻声空档（未复听 · {dur_s:.1f}s）",
                     "分离人声轨中有较弱的声音，可能是短回应或环境声。请结合上下文试听，确认后再补录。",
+                )
+            if "gap_vad_blind_acoustic" in codes:
+                return (
+                    PRIORITY_MEDIUM,
+                    f"长空档人声补检待试听（{dur_s:.1f}s）",
+                    f"该长空档未被语音活动检测覆盖，但分离/原始音轨检测到 {dur_s:.1f} 秒明显人声能量。请试听确认是否存在漏句，勿盲目补录。",
                 )
             if dur_ms < _UNVERIFIED_GAP_MEDIUM_MS:
                 return (

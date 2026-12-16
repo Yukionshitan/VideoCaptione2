@@ -12,6 +12,9 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+_BUNDLED_RUNTIME = ROOT / "AppData" / "gap-review-runtime"
+if _BUNDLED_RUNTIME.is_dir() and str(_BUNDLED_RUNTIME) not in sys.path:
+    sys.path.insert(0, str(_BUNDLED_RUNTIME))
 
 
 def read_json(path):
@@ -68,7 +71,10 @@ def summarize(state_path, replay):
         if kind == "row":
             old = RowRetranscribeResult.from_dict(d)
             mp = old.to_multipass_result()
-            rec = mp.candidate_for(old_text)
+            # Historical scores come from the saved record. from_dict drops scores
+            # made under an older scoring version, which is what replay should see.
+            saved_fit = ((d.get("chinese_gloss_map") or {}).get(old_text) or {}).get("fit", "")
+            rec = MultiPassCandidate(text=old_text, fit=str(saved_fit or "")) if old_text else None
         else:
             mp = MultiPassRowResult.from_dict(d)
             rec = next((MultiPassCandidate.from_dict(c) for c in d.get("candidates", [])
@@ -108,7 +114,10 @@ def summarize(state_path, replay):
     if stats["old_merged"]:
         print(f"  {stats['old_merged']} 个旧合并记录缺少成员时间，单行统计仅计有时间记录的成员")
     if replay:
-        print(f"  回放 {stats['readings']} 项重听记录；原推荐评为疑幻觉 {stats['old_unlikely']}，"
+        from app.core.bk_asr import asr_verifier as _av
+        _av._to_hiragana("漢字")
+        kakasi_status = "可用" if _av._KAKASI_CONVERTER is not None else "不可用"
+        print(f"  回放 {stats['readings']} 项重听记录（读音库 pykakasi={kakasi_status}）；原推荐评为疑幻觉 {stats['old_unlikely']}，"
               f"改推 good 备选 {stats['good_alternative']}，需试听 {stats['audition']}，"
               f"高风险仍默认选中 {stats['unsafe_default']}")
         print(f"  仍可复用的疑幻觉或含假名译文 {stats['unsafe_gloss']}/{stats['suspect_gloss']}")

@@ -218,6 +218,10 @@ def verification_region_items(regions, model_data, dismissed_ids):
             reason += " 核验读数出现循环，无法确认原文。"
         elif region.reason == "repetition_retry_not_corroborated":
             reason += " 两份读数未能确认整段复读的替换文本。"
+        elif region.reason == "anomalous_with_word_support_kept_for_review":
+            reason += " 该句词置信度较高，已保守保留未自动删除，请试听确认。"
+        elif region.reason == "qwen_retry_diverged":
+            reason += " 独立重听读数与初识明显不一致，建议优先试听确认是否为幻觉或错听。"
         engine = {"qwen": "Qwen", "whisper": "Whisper"}.get(region.engine, region.engine)
         item = ReviewQueueItem(
             item_id=f"verifier:region-{region.start_ms}-{region.end_ms}", source="verification_region",

@@ -49,7 +49,10 @@ from app.core.bk_asr.row_retranscriber import (
 from app.core.subtitle_media import find_media, remember_media
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_processor.subtitle_cleaner import ignore_untranslated_vocal_loops, recheck_ignored_cues
-from app.core.subtitle_processor.translation_context import ProjectTranslationContext
+from app.core.subtitle_processor.translation_context import (
+    ProjectTranslationContext,
+    normalize_glossary_language,
+)
 from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
     StateConflictError,
@@ -609,9 +612,19 @@ class ProjectService:
 
     def _set_translation_prompt(self, context, state):
         ws = self.workspace
-        ws.base_prompt_text = context.compile_prompt_text() if context.exists_on_disk else cfg.custom_prompt_text.value
+        ws.active_project_context = context
+        target_lang = normalize_glossary_language(ws.target_language or state.target_language)
+        ws.base_prompt_text = (
+            context.compile_prompt_text(target_lang)
+            if context.has_context
+            else cfg.custom_prompt_text.value
+        )
         same_language = not state.target_language or not ws.target_language or state.target_language == ws.target_language
-        ws.auto_glossary_prompt = (state.auto_glossary_prompt or "") if same_language else ""
+        raw_auto = (state.auto_glossary_prompt or "") if same_language else ""
+        if context.has_context:
+            # Structured suggestions are handled per batch, including explicit disables.
+            raw_auto = ""
+        ws.auto_glossary_prompt = raw_auto
 
     def reuse_loaded_project(self, task: Any) -> bool:
         """Attach a task to the current project after checking the input files and disk revision."""

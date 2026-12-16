@@ -1199,6 +1199,16 @@ class FiveStepWorkflowUITests(_IsolatedCase):
         payload = dict(current_text="旧文", whisper_text=loop, qwen_text=tail, recommended_text=loop,
                        candidates=[dict(text=loop, sources=["Whisper"], is_looping=False),
                                    dict(text=tail, sources=["Qwen"], chinese_gloss="旧的长尾译文")])
+        # Records saved before scoring signatures existed keep their readings only.
+        legacy = MultiPassRowResult.from_dict(json.loads(json.dumps(payload)))
+        self.assertEqual(legacy.qwen_text, "気持ちいい。あああ…")
+        self.assertTrue(legacy.candidates[1].is_looping)
+        self.assertFalse(any(c.chinese_gloss for c in legacy.candidates))
+        self.assertTrue(legacy.stale_scoring)
+        self.assertTrue(legacy.needs_audition)
+        self.assertEqual(legacy.recommended_text, "")
+        # Records written by the current version keep scores that still match their reading.
+        payload["scoring_signature"] = ""
         mp = MultiPassRowResult.from_dict(payload)
         self.assertEqual(mp.recommended_text, "気持ちいい。あああ…")
         self.assertEqual(mp.to_row_result().qwen_text, mp.recommended_text)

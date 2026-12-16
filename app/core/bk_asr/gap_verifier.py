@@ -32,10 +32,23 @@ HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 STOCK_READING = re.compile(r"おやすみなさい|ごちそうさま|ごしちょうありがと|いちにさん|ひとつふたつみっつ")
 COUNTING = re.compile(r"(?:123|１２３|一二三|壱弐参)")
 READINGS_AGREE = "两模型读音相符"
+SHORT_READINGS_AGREE = "双模型一致短句（建议试听确认）"
+SHORT_WEAK_AUDIO_REASON = "双模型一致短句（声学偏弱，优先试听）"
 HALLUCINATION_REASON = "疑似静音幻觉（可展开复核）"
 WEAK_AGREED_REASON = "双模型一致但声学证据偏弱（可展开复核）"
 RISKY_AGREED_REASON = "双模型一致但命中高风险套话/复现特征（可展开复核）"
 MIN_DECODE_MS = 1000
+
+SHORT_BACKCHANNEL_READINGS = frozenset({
+    "はい", "うん", "ああ", "えっ", "ええ", "おお", "んん", "ふう", "ふっ", "はあ", "はっ",
+    "あっ", "うっ", "おっ", "んっ", "ねえ", "ねぇ", "まあ", "まぁ", "あの", "その", "えー",
+    "あー", "うー", "おー", "ふー", "はー", "んー", "へえ", "へぇ", "ほお", "ほぉ", "いや",
+    "そう", "よし", "よい", "ほら", "おい", "もし",
+    "はは", "ふふ", "へへ", "ほほ", "あは", "うふ", "くす", "きゃ", "ひゃ", "わあ", "わっ",
+    "やあ", "やっ", "ちっ", "ぐっ", "うわ", "ぎゃ", "ぴっ", "びっ", "ぽん", "ぴん",
+})
+_JA_SCRIPT_ONLY_RE = re.compile(r"^[ぁ-ゖァ-ヺ一-龥々ー]+$")
+_TWO_HIRA_RE = re.compile(r"^[ぁ-ゖ]{2}$")
 
 TIER_DISPUTED = "disputed"
 TIER_AGREED = "agreed"
@@ -141,7 +154,7 @@ def whisper_stock_phrase(text):
 def infer_tier(suggested: str = "", whisper: str = "", qwen: str = "", reason: str = "") -> str:
     """Classify a gap review candidate into disputed / agreed / low_confidence."""
     if suggested and suggested.strip():
-        if not reason or reason == READINGS_AGREE:
+        if not reason or reason in (READINGS_AGREE, SHORT_READINGS_AGREE):
             return TIER_AGREED
     if reason in LOW_CONFIDENCE_REASONS:
         return TIER_LOW_CONFIDENCE
@@ -245,6 +258,30 @@ def compare_readings(whisper, result):
         if (COUNTING.search(normalize(raw)) or STOCK_READING.search(reading)
                 or REPEAT_STEM_RE.search(reading)):
             return None, "疑似计数、套话或复读"
+    # Dedicated exact 2-kana short-cue branch (e.g. くそ): requires both raw texts to be pure
+    # Japanese script (never stripping unknown chars to manufacture 2 kana), exact 2-hiragana
+    # reading agreement with 2 distinct kana, and zero backchannel/filler/stock/sound-effect risk.
+    raw_w = normalize(whisper)
+    raw_q = normalize(qwen)
+    if (
+        readings[0] == readings[1]
+        and _TWO_HIRA_RE.fullmatch(readings[0])
+        and len(set(readings[0])) == 2
+        and raw_w
+        and raw_q
+        and _JA_SCRIPT_ONLY_RE.fullmatch(raw_w)
+        and _JA_SCRIPT_ONLY_RE.fullmatch(raw_q)
+        and readings[0] not in SHORT_BACKCHANNEL_READINGS
+        and not PURE_FILLER_RE.fullmatch(readings[0])
+        and not SOUND_EFFECT_RE.fullmatch(readings[0])
+        and not SOUND_EFFECT_RE.fullmatch(raw_w)
+        and not SOUND_EFFECT_RE.fullmatch(raw_q)
+        and not whisper_stock_phrase(whisper)
+        and not whisper_stock_phrase(qwen)
+        and raw_q not in QWEN_SILENCE_STEMS
+        and raw_w not in WHISPER_SILENCE_TEMPLATES
+    ):
+        return 1.0, SHORT_READINGS_AGREE
     short, long = sorted((re.sub(r"[^ぁ-ゖー]", "", s) for s in readings), key=len)
     if len(short) < 3 or len(long) > 2 * len(short):
         return None, "有效读音过短或长度悬殊"
@@ -419,6 +456,35 @@ def _assess_hallucination_risk(
 
     if measured and raw_rms == 0.0:
         return TIER_LOW_CONFIDENCE, HALLUCINATION_REASON, signals
+    if compare_reason == SHORT_READINGS_AGREE:
+        any_short_risk = (
+            whisper_stock_hint
+            or qwen_stock_hint
+            or whisper_batch_repeat
+            or qwen_batch_repeat
+            or is_sound_effect
+            or qwen_non_japanese
+            or whisper_empty
+            or qwen_empty
+        )
+        if any_short_risk:
+            signals["short_agreed_rejected"] = "risk_hint"
+            return TIER_LOW_CONFIDENCE, RISKY_AGREED_REASON, signals
+        if not measured or raw_rms <= 0.0:
+            signals["short_agreed_rejected"] = "unmeasured"
+            return TIER_LOW_CONFIDENCE, WEAK_AGREED_REASON, signals
+        if rms_db >= -38.0 and voiced_ratio >= 0.50:
+            signals["short_agreed"] = True
+            signals["short_agreed_tier"] = "prefill"
+            signals["short_agreed_reason"] = "exact_2kana_strong_audio"
+            return TIER_AGREED, SHORT_READINGS_AGREE, signals
+        if -40.0 <= rms_db < -38.0 and voiced_ratio >= 0.50:
+            signals["short_agreed"] = True
+            signals["short_agreed_tier"] = "audition_only"
+            signals["short_agreed_reason"] = "exact_2kana_borderline_audio"
+            return TIER_DISPUTED, SHORT_WEAK_AUDIO_REASON, signals
+        signals["short_agreed_rejected"] = "weak_audio"
+        return TIER_LOW_CONFIDENCE, WEAK_AGREED_REASON, signals
     if compare_reason == READINGS_AGREE:
         shared_risk = (
             (whisper_stock_hint and qwen_stock_hint)
@@ -725,7 +791,7 @@ def review_japanese_gaps(
 
             begin, finish = start, end
             suggested = ""
-            if tier == TIER_AGREED and reason == READINGS_AGREE:
+            if tier == TIER_AGREED and reason in (READINGS_AGREE, SHORT_READINGS_AGREE):
                 left, right = clip.get("bounds", (0, 0))
                 begin, finish = start + max(0, left), min(end, start + right)
                 if finish > begin:

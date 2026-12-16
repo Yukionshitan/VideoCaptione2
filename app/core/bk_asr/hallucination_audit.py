@@ -17,6 +17,7 @@ CACHE_BLOCKING_VERIFICATION_REASONS = frozenset({
 })
 REVIEW_VERIFICATION_REASONS = frozenset({
     "qwen_retry_diverged", "qwen_retry_empty_unconfirmed",
+    "anomalous_with_word_support_kept_for_review",
 })
 FAILED_VERIFICATION_REASONS = CACHE_BLOCKING_VERIFICATION_REASONS | REVIEW_VERIFICATION_REASONS
 

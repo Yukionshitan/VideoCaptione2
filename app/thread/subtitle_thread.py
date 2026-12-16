@@ -57,6 +57,7 @@ class SubtitleThread(CancellableThread):
         self.checkpoint = None
         self.custom_prompt_text = None
         self.auto_glossary_prompt = None
+        self.context_updated = False
         self.state_snapshot = None
         self.saved_state_snapshot = None
         self.untranslated_rows: list[str] = []
@@ -149,6 +150,7 @@ class SubtitleThread(CancellableThread):
             )
             self.saved_state_snapshot = result.saved_state_snapshot
             self.auto_glossary_prompt = result.auto_glossary_prompt
+            self.context_updated = bool(getattr(result, "context_updated", False))
             self.untranslated_rows = list(result.untranslated_rows)
             self.skipped_items = list(result.skipped_items or ())
             if self.skipped_items:

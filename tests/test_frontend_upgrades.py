@@ -337,6 +337,12 @@ class GapReviewDialogUpgradeTests(_CfgIsolatedTestCase):
 
 class PromptDialogTests(_CfgIsolatedTestCase):
     def test_structured_prompt_parse_format_and_dialog_round_trip(self):
+        # The global quick editor now persists a structured template as well as QConfig.
+        template_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(template_dir.cleanup)
+        patcher = patch("app.core.subtitle_processor.translation_context.APPDATA_PATH", Path(template_dir.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         formatted = format_structured_prompt("背景描述", "黒田 -> 黑田同学", "保持口语")
         self.assertEqual(
             parse_structured_prompt(formatted),

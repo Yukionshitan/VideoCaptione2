@@ -458,6 +458,13 @@ class SubtitleReviewInterface(QWidget):
         self.agent_undo_action.triggered.connect(self.undo_last_agent_review)
         bulk_menu.addAction(self.agent_undo_action)
 
+        self.glossary_btn = TransparentPushButton(FIF.DICTIONARY, self.tr("术语表"), self.command_bar)
+        self.glossary_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.glossary_btn, 12)
+        self.glossary_btn.setToolTip(self.tr("打开当前项目的术语表与禁翻表管理页"))
+        self.glossary_btn.clicked.connect(self._open_glossary_workbench)
+        bar_layout.addWidget(self.glossary_btn)
+
         self.bulk_review_btn = TransparentDropDownPushButton(self.tr("更多工具"), self.command_bar, FIF.MORE)
         self.bulk_review_btn.setMenu(bulk_menu)
         self.bulk_review_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
@@ -2889,7 +2896,7 @@ class SubtitleReviewInterface(QWidget):
         reused_gloss = ""
         cached = self._resolve_multipass_for_row(row_index)
         candidate = cached[1].candidate_for(cleaned) if cached and cached[0] == expected_key else None
-        if candidate:
+        if cached and cached[0] == expected_key:
             payload["relisten_choice"] = cached[1].choice_record(cleaned, explicit=True)
         if translated_text:
             retranslate = True
@@ -3772,16 +3779,32 @@ class SubtitleReviewInterface(QWidget):
         duplicate = self._merged_repetition_dismissals.get(item.item_id)
         self.review_service.dismiss_review_items((dismiss_key, duplicate) if duplicate else (dismiss_key,))
 
-    def adopt_corrected_rows(self, rows) -> None:
+    def adopt_corrected_rows(self, rows, *, skip_high_risk: bool = False) -> None:
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        updated = self.review_service.adopt_corrected_rows(rows)
-        if updated:
+        rows_list = list(rows)
+        skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
+        updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
+        if updated and skipped:
+            InfoBar.warning(
+                self.tr("已采用安全校正原文"),
+                self.tr(f"已更新 {updated} 行字幕原文，已跳过 {skipped} 行高风险或受保护校正，请逐行试听后确认"),
+                duration=3500,
+                parent=self,
+            )
+        elif updated:
             InfoBar.success(self.tr("已采用校正原文"), self.tr(f"已更新 {updated} 行字幕原文"), duration=1500, parent=self)
+        elif skipped:
+            InfoBar.warning(
+                self.tr("高风险校正已跳过"),
+                self.tr(f"当前 {skipped} 行校正存在高风险或受保护状态，批量采纳已自动跳过，请逐行试听后确认"),
+                duration=3500,
+                parent=self,
+            )
 
     def adopt_all_corrected_rows(self) -> None:
-        self.adopt_corrected_rows(range(self.model.rowCount()))
+        self.adopt_corrected_rows(range(self.model.rowCount()), skip_high_risk=True)
 
     def reject_corrected_rows(self, rows) -> None:
         if self.is_processing:
@@ -4347,6 +4370,16 @@ class SubtitleReviewInterface(QWidget):
         rt_act.triggered.connect(lambda: self.retranslate_selected_rows(rows))
         menu.addAction(rt_act)
 
+        add_glossary_act = Action(FIF.DICTIONARY_ADD, self.tr("添加到术语表…"))
+        add_glossary_act.setEnabled(bool(self.workspace.subtitle_path))
+        add_glossary_act.triggered.connect(lambda: self._quick_add_term_from_row(rows[0], mode="glossary"))
+        menu.addAction(add_glossary_act)
+
+        add_dnt_act = Action(FIF.TAG, self.tr("添加到禁翻表…"))
+        add_dnt_act.setEnabled(bool(self.workspace.subtitle_path))
+        add_dnt_act.triggered.connect(lambda: self._quick_add_term_from_row(rows[0], mode="dnt"))
+        menu.addAction(add_dnt_act)
+
         adopt_act = Action(FIF.ACCEPT, self.tr("采用校正原文"))
         adopt_act.setEnabled(has_corrected)
         adopt_act.triggered.connect(lambda: self.adopt_corrected_rows(rows))
@@ -4387,6 +4420,106 @@ class SubtitleReviewInterface(QWidget):
         menu.addAction(del_act)
 
         menu.exec(self.subtitle_table.viewport().mapToGlobal(pos))
+
+    def _open_glossary_workbench(self) -> None:
+        win = self.window()
+        if win is not None and hasattr(win, "open_glossary_page"):
+            win.open_glossary_page()
+            return
+        from app.components.prompt_dialog import PromptDialog
+
+        dlg = PromptDialog(
+            self,
+            subtitle_path=self.workspace.subtitle_path,
+            video_path=self.project_service.resolve_media_path(persist_to_workspace=False),
+            target_language=self.workspace.effective_target_language(),
+        )
+        if dlg.exec_() and dlg._project_ctx is not None:
+            self.workspace.active_project_context = dlg._project_ctx
+            self.workspace.base_prompt_text = dlg.get_prompt()
+            self.workspace.auto_glossary_prompt = ""
+            self.workspace.project_context_updated.emit(dlg._project_ctx)
+
+    def _quick_add_term_from_row(self, row_index: int, *, mode: str = "glossary") -> None:
+        from app.components.glossary_workbench import QuickAddTermDialog
+        from app.core.subtitle_processor.translation_context import normalize_glossary_language
+
+        sub_path = self.workspace.subtitle_path
+        if not sub_path:
+            return
+        row_data = self.model._data.get(str(row_index + 1), {})
+        initial_src = str(row_data.get("corrected_text") or row_data.get("original_subtitle") or "").strip()
+        initial_tgt = str(row_data.get("translated_subtitle") or "").strip() if mode == "glossary" else ""
+        dlg = QuickAddTermDialog(
+            mode=mode,
+            initial_source=initial_src,
+            initial_target=initial_tgt,
+            parent=self.window(),
+        )
+        if not dlg.exec_():
+            return
+        media_path = self.project_service.resolve_media_path(persist_to_workspace=False)
+        try:
+            ctx, ctx_path = ProjectTranslationContext.load(sub_path, media_path)
+            loaded_rev = ctx.context_revision
+            lang_key = normalize_glossary_language(self.workspace.effective_target_language()) or "简体中文"
+            if mode == "glossary":
+                entry = dlg.build_glossary_entry()
+                cur = [
+                    e for e in ctx.glossary_for_language(lang_key)
+                    if not (e.source == entry.source and e.normalized_match_mode() == entry.normalized_match_mode())
+                ]
+                cur.append(entry)
+                ctx.set_glossary_for_language(lang_key, cur)
+            else:
+                dnt = dlg.build_dnt_entry()
+                replaced = False
+                for i, existing in enumerate(ctx.do_not_translate):
+                    if (
+                        existing.pattern == dnt.pattern
+                        and existing.normalized_match_mode() == dnt.normalized_match_mode()
+                        and bool(existing.case_sensitive) == bool(dnt.case_sensitive)
+                    ):
+                        ctx.do_not_translate[i] = dnt
+                        replaced = True
+                        break
+                if not replaced:
+                    ctx.do_not_translate.append(dnt)
+            ctx.save(
+                ctx_path,
+                expected_revision=loaded_rev,
+                merge_background_for_language=lang_key,
+                write_kind="manual",
+            )
+            self.workspace.active_project_context = deepcopy(ctx)
+            self.workspace.base_prompt_text = ctx.compile_prompt_text(lang_key)
+            self.workspace.auto_glossary_prompt = ""
+            self.workspace.project_context_updated.emit(ctx)
+            InfoBar.success(
+                self.tr("已添加到术语表") if mode == "glossary" else self.tr("已添加到禁翻表"),
+                self.tr("可在左侧「术语表」页面统一管理，或直接右键重译该行验证效果。"),
+                duration=3500,
+                parent=self,
+            )
+        except Exception as exc:
+            InfoBar.error(self.tr("保存失败"), str(exc), duration=6000, parent=self)
+
+    def focus_subtitle_row(self, row_index: int, *, term_label: str = "") -> None:
+        if not (0 <= row_index < self.model.rowCount()):
+            return
+        if self.subtitle_table.isHidden():
+            self._set_subtitle_table_visible(True)
+        index = self.model.index(row_index, 3)
+        self.subtitle_table.setCurrentIndex(index)
+        self.subtitle_table.selectRow(row_index)
+        self.subtitle_table.scrollTo(index, QAbstractItemView.PositionAtCenter)
+        if term_label:
+            InfoBar.info(
+                self.tr(f"已定位到第 {row_index + 1} 行"),
+                self.tr(f"未遵守术语：{term_label}"),
+                duration=3500,
+                parent=self,
+            )
 
     def cancel_active_operation(self) -> None:
         if self._local_worker is not None and self.workspace.is_processing_for(self):

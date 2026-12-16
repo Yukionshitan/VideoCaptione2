@@ -274,6 +274,91 @@ def compute_word_coverage_gaps(
                     **metrics,
                 }
             )
+
+        # Supplement: scan long subtitle silences & reanchored vacuums outside VAD spans
+        # (Silero VAD can miss speech inside long gaps; surface acoustic cues for review without auto-inserting).
+        vad_blind_gap_count = 0
+        if wav_handle is not None and track.subtitle_projection.cues:
+            long_silences: List[Tuple[int, int]] = []
+            ordered_cues = sorted(
+                (
+                    (int(c.start_ms), int(c.end_ms))
+                    for c in track.subtitle_projection.cues
+                    if c.end_ms > c.start_ms
+                ),
+                key=lambda pair: (pair[0], pair[1]),
+            )
+            if ordered_cues:
+                if ordered_cues[0][0] >= 8000:
+                    long_silences.append((0, ordered_cues[0][0]))
+                prev_end = ordered_cues[0][1]
+                for cs, ce in ordered_cues[1:]:
+                    if cs - prev_end >= 6000:
+                        long_silences.append((prev_end, cs))
+                    if ce > prev_end:
+                        prev_end = ce
+                audio_dur = track.audio_duration_ms
+                if audio_dur and audio_dur - prev_end >= 8000:
+                    long_silences.append((prev_end, int(audio_dur)))
+            for ev in track.derived_verification.refinement_events or ():
+                if not isinstance(ev, dict) or ev.get("action") != "reanchor_overlong":
+                    continue
+                before_list = ev.get("before") or ()
+                after_list = ev.get("after") or ()
+                if len(before_list) == 1 and len(after_list) == 1:
+                    bs, be = int(before_list[0].get("start_ms", 0)), int(before_list[0].get("end_ms", 0))
+                    as_, ae = int(after_list[0].get("start_ms", 0)), int(after_list[0].get("end_ms", 0))
+                    if as_ - bs >= 4000:
+                        long_silences.append((bs, as_))
+                    if be - ae >= 4000:
+                        long_silences.append((ae, be))
+
+            if long_silences:
+                covered_any = _merge_intervals(list(vad_intervals) + list(padded_words))
+                blind_spans = _subtract_intervals(_merge_intervals(long_silences), covered_any)
+                rms_floor = max(config.min_gap_rms_db, -34.0)
+                min_blind_ms = max(config.min_uncovered_gap_ms, 1200)
+                for ga, gb in blind_spans:
+                    check_cancelled()
+                    if gb - ga < 3000:
+                        continue
+                    active_windows: List[Tuple[int, int]] = []
+                    pos = ga
+                    while pos < gb:
+                        win_end = min(gb, pos + 2000)
+                        if win_end - pos < 500:
+                            break
+                        wm = measure_span(wav_handle, pos, win_end)
+                        if (
+                            wm
+                            and wm.get("rms_db", -99.0) >= rms_floor
+                            and (wm.get("voiced_frame_ratio", 0.0) >= 0.25 or wm.get("peak_db", -99.0) >= -18.0)
+                        ):
+                            active_windows.append((pos, win_end))
+                        if win_end >= gb:
+                            break
+                        pos += 1000
+                    for sa, sb in _merge_intervals(active_windows, merge_gap_ms=1500):
+                        dur_s_ms = sb - sa
+                        if dur_s_ms < min_blind_ms:
+                            continue
+                        sm = measure_span(wav_handle, sa, sb)
+                        if sm and sm.get("rms_db", -99.0) < rms_floor:
+                            continue
+                        suspect_gaps.append(
+                            {
+                                "start_ms": sa,
+                                "end_ms": sb,
+                                "duration_ms": dur_s_ms,
+                                "kind": "gap_vad_blind_acoustic",
+                                "vad_blind": True,
+                                "overlapping_cue_indices": [],
+                                **sm,
+                            }
+                        )
+                        vad_blind_gap_count += 1
+                if vad_blind_gap_count:
+                    suspect_gaps.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
     finally:
         if wav_handle is not None:
             wav_handle.close()
@@ -287,6 +372,7 @@ def compute_word_coverage_gaps(
         "suspect_gap_count": len(suspect_gaps),
         "inter_cue_gap_count": inter_cue_count,
         "intra_cue_gap_count": intra_cue_count,
+        "vad_blind_gap_count": vad_blind_gap_count,
         "suspect_gap_total_ms": sum(g["duration_ms"] for g in suspect_gaps),
         "suspect_gaps": suspect_gaps,
     }

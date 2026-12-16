@@ -1065,6 +1065,8 @@ class ChineseGlossReuseTests(unittest.TestCase):
 
         raw = {
             "kind": "multipass",
+            # Current-format record (pre-signature records lose their scores on load).
+            "scoring_signature": "",
             "row_index": 414,
             "row_key": "415",
             "start_ms": 1000,

@@ -109,13 +109,18 @@ class ReviewService:
             ]
         return items
 
-    def adopt_corrected_rows(self, rows: Sequence[int]) -> int:
+    def adopt_corrected_rows(self, rows: Sequence[int], *, skip_high_risk: bool = False) -> int:
         if self.workspace.is_processing or self.model is None:
             return 0
-        updated = int(self.model.adopt_corrected_text(rows))
+        updated = int(self.model.adopt_corrected_text(rows, skip_high_risk=skip_high_risk))
         if updated:
             self.workspace.dirty = True
         return updated
+
+    def count_bulk_adopt_skipped(self, rows: Sequence[int]) -> int:
+        if self.model is None:
+            return 0
+        return int(self.model.count_bulk_adopt_skipped(rows))
 
     def reject_corrected_rows(self, rows: Sequence[int]) -> Tuple[int, int]:
         if self.workspace.is_processing or self.model is None:

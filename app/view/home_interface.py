@@ -585,6 +585,33 @@ class HomeInterface(QWidget):
                 self.subtitle_review_interface.on_activated()
                 self._remember_last_session()
 
+    def _preferred_subtitle_page(self):
+        current = self.stackedWidget.currentWidget()
+        if current in (self.subtitle_review_interface, self.subtitle_optimization_interface):
+            return current
+        model = self.subtitle_workspace.model
+        has_translations = bool(
+            model is not None
+            and any((row.get("translated_subtitle") or "").strip() for row in (model._data or {}).values())
+        )
+        return self.subtitle_review_interface if has_translations else self.subtitle_optimization_interface
+
+    def focus_subtitle_row(self, row_index: int, term_label: str = "") -> None:
+        target = self._preferred_subtitle_page()
+        self.stackedWidget.setCurrentWidget(target)
+        self.pivot.setCurrentItem(target.objectName())
+        if hasattr(target, "focus_subtitle_row"):
+            target.focus_subtitle_row(row_index, term_label=term_label)
+
+    def retranslate_subtitle_rows(self, row_indices: list) -> None:
+        if not row_indices:
+            return
+        target = self._preferred_subtitle_page()
+        self.stackedWidget.setCurrentWidget(target)
+        self.pivot.setCurrentItem(target.objectName())
+        if hasattr(target, "retranslate_selected_rows"):
+            target.retranslate_selected_rows(row_indices)
+
     def closeEvent(self, event):
         # 关闭事件，关闭所有子界面并清理共享播放器
         try:

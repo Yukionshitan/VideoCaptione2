@@ -14,7 +14,7 @@ missing-target request (built AFTER cache lookup) so:
 from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from app.core.bk_asr.asr_data import normalize_basis_text
@@ -66,6 +66,7 @@ class BatchContextSnapshot:
     prompt_version: str
     glossary_version: str
     mode: str = "batch"
+    exact_dnt_spans_by_slot: Tuple[Tuple[str, ...], ...] = ()
 
     @classmethod
     def build(
@@ -87,7 +88,8 @@ class BatchContextSnapshot:
     ) -> "BatchContextSnapshot":
         # Window fingerprint captures all texts & silence buckets visible to the LLM
         # while remaining decoupled from absolute global row numbers and absolute timestamps.
-        window_payload = {
+        dnt_slots = tuple(tuple(str(s) for s in slot) for slot in (exact_dnt_spans_by_slot or ()))
+        window_payload: Dict[str, Any] = {
             "mode": mode,
             "before": [_row_norm_text(r) for r in before],
             "batch": [
@@ -96,8 +98,10 @@ class BatchContextSnapshot:
             ],
             "after": [_row_norm_text(r) for r in after],
         }
-        if exact_dnt_spans_by_slot is not None and any(exact_dnt_spans_by_slot):
-            window_payload["exact_dnt_spans"] = [list(spans) for spans in exact_dnt_spans_by_slot]
+        if any(dnt_slots):
+            # Include exact un-normalized protected substrings so NFKC/whitespace folding
+            # never causes a false cache hit across distinct DNT literals.
+            window_payload["exact_dnt_spans"] = [list(slot) for slot in dnt_slots]
         window_hash = hashlib.sha256(
             json.dumps(window_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()
@@ -111,10 +115,11 @@ class BatchContextSnapshot:
             prompt_version=f"{SEGMENT_CACHE_PROMPT_VERSION}:{prompt_hash[:16]}",
             glossary_version=(glossary_version or "").strip(),
             mode=mode,
+            exact_dnt_spans_by_slot=dnt_slots if any(dnt_slots) else (),
         )
 
     def segment_cache_key(self, slot_index: int, source_text: str) -> str:
-        payload = {
+        payload: Dict[str, Any] = {
             "src": normalize_basis_text(source_text),
             "slot": int(slot_index),
             "window_context_hash": self.window_context_hash,
@@ -127,6 +132,10 @@ class BatchContextSnapshot:
             "glossary_version": self.glossary_version,
             "mode": self.mode,
         }
+        if 0 <= int(slot_index) < len(self.exact_dnt_spans_by_slot):
+            slot_spans = self.exact_dnt_spans_by_slot[int(slot_index)]
+            if slot_spans:
+                payload["exact_dnt_spans"] = list(slot_spans)
         return hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()

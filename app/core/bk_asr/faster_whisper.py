@@ -539,6 +539,28 @@ class FasterWhisperASR(BaseASR):
                 return sidecar
         return None
 
+    def _read_cache_entry(
+        self, cache_key: str, config_hash: str, *, require_word_evidence: bool = False,
+    ) -> Optional[ASRData]:
+        data = super()._read_cache_entry(cache_key, config_hash, require_word_evidence=require_word_evidence)
+        if data is None or data.evidence_track is None:
+            return data
+        # The cache key already carries both versions. This also rejects entries
+        # reached through a fallback key, whose filter/refiner output is outdated.
+        derived = data.evidence_track.derived_verification
+        stale = (
+            derived.hallucination_filter_version not in ("", FILTER_VERSION)
+            or derived.refiner_version not in ("", REFINER_VERSION)
+        )
+        if stale:
+            logger.info(
+                "忽略旧版识别缓存（过滤 %s、分句 %s，当前 %s、%s），将重新识别",
+                derived.hallucination_filter_version or "-", derived.refiner_version or "-",
+                FILTER_VERSION, REFINER_VERSION,
+            )
+            return None
+        return data
+
     def _restore_cached_data(self, cache_key: str) -> Optional[ASRData]:
         current = super()._restore_cached_data(cache_key)
         if not self.shared_split_input or (current is not None and current.evidence_track.is_reliable_word_timing()):

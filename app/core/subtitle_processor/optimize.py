@@ -6,7 +6,7 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Union
 
 import retry
 from openai import OpenAI
@@ -31,6 +31,11 @@ from app.core.subtitle_processor.rate_limit import (
     RateLimitRegistry,
     close_llm_client,
     normalize_llm_credentials,
+)
+from app.core.subtitle_processor.term_rules import (
+    compute_batch_rules_version,
+    mask_texts_for_dnt,
+    verify_and_unmask_text,
 )
 from app.core.utils.logger import setup_logger
 
@@ -63,7 +68,9 @@ class SubtitleOptimizer:
         use_cache: bool = True,
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
+        do_not_translate_rules: Optional[Sequence[Any]] = None,
     ):
+        self.do_not_translate_rules: List[Any] = list(do_not_translate_rules or ())
         self._base_url = base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "")
         self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
         self._init_client()
@@ -290,18 +297,27 @@ class SubtitleOptimizer:
         if not active_chunk:
             return dict(subtitle_chunk)
 
-        user_prompt = f"Correct the following subtitles. Keep the original language, do not translate:\n<input_subtitle>{str(active_chunk)}</input_subtitle>"
+        mask_res = mask_texts_for_dnt(active_chunk, self.do_not_translate_rules)
+        prompt_chunk = mask_res.masked_texts if mask_res.has_protections else active_chunk
+        user_prompt = f"Correct the following subtitles. Keep the original language, do not translate:\n<input_subtitle>{str(prompt_chunk)}</input_subtitle>"
+        prompt_parts = []
         if self.custom_prompt:
-            user_prompt += (
-                f"\nReference content:\n<prompt>{self.custom_prompt}</prompt>"
-            )
+            prompt_parts.append(self.custom_prompt)
+        if mask_res.has_protections:
+            prompt_parts.append(mask_res.prompt_instruction())
+        if prompt_parts:
+            user_prompt += f"\nReference content:\n<prompt>{chr(10).join(prompt_parts)}</prompt>"
 
         # 检查缓存
-        cache_params = {
+        cache_params: Dict[str, Any] = {
             "temperature": self.temperature,
             "model": self.model,
             "prompt_hash": hashlib.sha256(OPTIMIZER_PROMPT.encode()).hexdigest(),
         }
+        if mask_res.has_protections:
+            cache_params["dnt_version"] = compute_batch_rules_version(
+                mask_result=mask_res, row_order=list(active_chunk.keys())
+            )
         # 构建缓存key
         cache_key = f"strict-ids-v2_{user_prompt}"
         cache_result = (
@@ -346,7 +362,7 @@ class SubtitleOptimizer:
         auto_skipped = []
         try:
             aligned_active = self._repair_subtitle(
-                active_chunk,
+                prompt_chunk,
                 result,
                 allow_fallback=self.skip_failed,
                 skipped_out=auto_skipped,
@@ -363,10 +379,30 @@ class SubtitleOptimizer:
             )
             raise
 
+        # 严格校验并还原禁翻占位符；若某行破坏占位符，绝不破坏原文，安全回退原句且不写缓存
+        if mask_res.has_protections:
+            for k in list(aligned_active.keys()):
+                unmasked = verify_and_unmask_text(
+                    aligned_active[k], row_key=k, mask_result=mask_res, allow_soft_match=True
+                )
+                if unmasked.ok:
+                    aligned_active[k] = unmasked.text
+                else:
+                    logger.warning("字幕校正行 %s 禁翻占位符校验失败，保留原文：%s", k, unmasked.reason)
+                    aligned_active[k] = active_chunk[k]
+                    auto_skipped.append(
+                        RowFailure(
+                            row_key=k,
+                            stage="optimize",
+                            reason=f"校正破坏禁翻保护（已保留原文）：{unmasked.reason}",
+                            original_text=active_chunk[k],
+                        )
+                    )
+
         if auto_skipped:
             self._record_skipped(auto_skipped)
             logger.warning(
-                "字幕 %s - %s 中 %s 校正返回不完整，已自动跳过并保留原文",
+                "字幕 %s - %s 中 %s 校正返回不完整或触发禁翻保护，已保留原文",
                 start_key,
                 end_key,
                 format_row_keys([item.row_key for item in auto_skipped]),

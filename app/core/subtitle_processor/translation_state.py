@@ -312,6 +312,8 @@ class ProjectTranslationState:
     reviewed_subtitle: Dict[str, Any] = field(default_factory=dict)
     target_language: str = ""
     auto_glossary_prompt: str = ""
+    auto_glossary_fingerprint: str = ""
+    deleted_segments: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         payload = {
@@ -338,6 +340,10 @@ class ProjectTranslationState:
             payload["target_language"] = self.target_language
         if self.auto_glossary_prompt:
             payload["auto_glossary_prompt"] = self.auto_glossary_prompt
+        if self.auto_glossary_fingerprint:
+            payload["auto_glossary_fingerprint"] = self.auto_glossary_fingerprint
+        if self.deleted_segments:
+            payload["deleted_segments"] = self.deleted_segments[-200:]
         return payload
 
     @classmethod
@@ -399,6 +405,10 @@ class ProjectTranslationState:
             reviewed_subtitle=reviewed_subtitle if isinstance(reviewed_subtitle, dict) else {},
             target_language=target_language,
             auto_glossary_prompt=str(data.get("auto_glossary_prompt") or "").strip(),
+            auto_glossary_fingerprint=str(data.get("auto_glossary_fingerprint") or "").strip(),
+            deleted_segments=[
+                dict(item) for item in (data.get("deleted_segments") or ()) if isinstance(item, dict)
+            ][-200:],
         )
 
     def resolved_target_language(self, segments: Optional[Sequence[ASRDataSeg]] = None) -> str:
@@ -423,12 +433,20 @@ class ProjectTranslationState:
         return ""
 
     def record_reviewed_subtitle(self, source: Path, output: Path, segment_ids: Sequence[str]) -> None:
+        output_sha = hashlib.sha256(output.read_bytes()).hexdigest()
         self.reviewed_subtitle = {
             "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
             "output_path": str(output.resolve()),
-            "output_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+            "output_sha256": output_sha,
             "segment_ids": list(segment_ids),
         }
+        logger.info(
+            "记录成片发布 project=%s rows=%d output=%s sha256=%s",
+            self.project_id,
+            len(segment_ids),
+            output.resolve(),
+            output_sha[:16],
+        )
 
     def reviewed_output_for(self, source: Path) -> Optional[Path]:
         record = self.reviewed_subtitle
@@ -908,8 +926,29 @@ class ProjectTranslationState:
                     )
                 )
             ]
-            for sid in stale_ids:
-                self.segments.pop(sid, None)
+            if stale_ids:
+                for sid in stale_ids:
+                    removed = self.segments.pop(sid, None)
+                    if isinstance(removed, dict):
+                        self.deleted_segments.append(
+                            {
+                                "segment_id": sid,
+                                "start_ms": int(removed.get("start_ms", 0) or 0),
+                                "end_ms": int(removed.get("end_ms", 0) or 0),
+                                "original_asr_text": str(removed.get("original_asr_text") or ""),
+                                "current_source_text": str(removed.get("current_source_text") or ""),
+                                "action": action,
+                                "deleted_at": now,
+                            }
+                        )
+                self.deleted_segments = self.deleted_segments[-200:]
+                logger.info(
+                    "状态保存移除片段 project=%s action=%s count=%d sample_ids=%s",
+                    self.project_id,
+                    action,
+                    len(stale_ids),
+                    stale_ids[:10],
+                )
 
     @contextmanager
     def saving(
@@ -938,6 +977,13 @@ class ProjectTranslationState:
                     on_rollback()
                 raise
             self.state_revision = revision + 1
+            logger.info(
+                "保存项目状态 project=%s rev=%d segments=%d path=%s",
+                self.project_id,
+                self.state_revision,
+                len(self.segments),
+                path,
+            )
             if on_saved is not None:
                 on_saved()
 

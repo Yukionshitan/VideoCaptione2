@@ -27,7 +27,7 @@ from app.core.bk_asr.asr_verifier import (
 from app.core.bk_asr.segmentation_router import should_skip_llm_split_for_dp
 from app.core.entities import SubtitleConfig, SubtitleTask, TranslatorServiceEnum
 from app.core.subtitle_media import remember_media
-from app.core.subtitle_processor.auto_glossary import build_auto_glossary_prompt
+from app.core.subtitle_processor.auto_glossary import build_auto_glossary, build_auto_glossary_prompt
 from app.core.subtitle_processor.errors import (
     RowFailure,
     SubtitleProcessError,
@@ -40,9 +40,17 @@ from app.core.subtitle_processor.subtitle_cleaner import (
     classify_for_translation,
     clean_repeated_cues,
 )
+from app.core.subtitle_processor.term_rules import (
+    filter_auto_glossary_prompt_block,
+    parse_auto_glossary_prompt_block,
+)
 from app.core.subtitle_processor.translate import TranslatorFactory, TranslatorType
 from app.core.subtitle_processor.translation_alignment import apply_sequence_risk_notes
-from app.core.subtitle_processor.translation_context import ProjectTranslationContext, with_auto_glossary
+from app.core.subtitle_processor.translation_context import (
+    ProjectTranslationContext,
+    normalize_glossary_language,
+    with_auto_glossary,
+)
 from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
     StateConflictError,
@@ -51,7 +59,7 @@ from app.core.subtitle_processor.translation_state import (
 )
 from app.core.task_factory import clean_subtitle_stem
 from app.core.utils.atomic_io import restore_file, snapshot_file
-from app.core.utils.cancellation import check_cancelled
+from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 from app.core.utils.performance import measure_stage
 
@@ -127,6 +135,7 @@ class PipelineRunResult:
     skipped_items: List[dict] = field(default_factory=list)
     untranslated_rows: List[str] = field(default_factory=list)
     auto_glossary_prompt: str = ""
+    context_updated: bool = False
 
 
 class SubtitlePipelineRunner:
@@ -263,6 +272,7 @@ class SubtitlePipelineRunner:
                 target = getattr(subtitle_config.target_language, "value", subtitle_config.target_language)
                 if previous_language and target and previous_language != target:
                     project_state.auto_glossary_prompt = ""
+                    project_state.auto_glossary_fingerprint = ""
                 switching_language = any(
                     seg.translated_text
                     and seg.translation_language
@@ -273,8 +283,34 @@ class SubtitlePipelineRunner:
                     self.callbacks.on_switching_language(switching_language)
                 project_state.prepare_language(asr_data.segments, subtitle_config.target_language)
 
+            target_lang_key = normalize_glossary_language(subtitle_config.target_language) or "简体中文"
             project_ctx, _ctx_path = ProjectTranslationContext.load(subtitle_path, media_path)
-            glossary_version = project_ctx.glossary_version() if project_ctx.exists_on_disk else ""
+            context_updated = False
+            # One-time migration of legacy translation_state.auto_glossary_prompt into structured context
+            if (
+                subtitle_config.need_translate
+                and project_state.auto_glossary_prompt
+                and target_lang_key not in project_ctx.migrated_legacy_auto_glossary_langs
+            ):
+                legacy_entries = parse_auto_glossary_prompt_block(project_state.auto_glossary_prompt)
+                project_ctx, migrated_added = ProjectTranslationContext.merge_auto_glossary_on_disk(
+                    subtitle_path,
+                    media_path,
+                    target_lang_key,
+                    legacy_entries,
+                    mark_legacy_migrated=True,
+                )
+                if migrated_added:
+                    context_updated = True
+                project_state.auto_glossary_prompt = filter_auto_glossary_prompt_block(
+                    project_state.auto_glossary_prompt,
+                    rejected_sources=project_ctx.rejected_glossary_sources(target_lang_key),
+                    verified_sources={e.source for e in project_ctx.verified_glossary(target_lang_key)},
+                    dnt_rules=project_ctx.active_do_not_translate(),
+                )
+
+            dnt_rules = project_ctx.active_do_not_translate() if project_ctx.has_context else []
+            glossary_version = project_ctx.global_context_version(target_lang_key)
 
             if self.deps.hallucination_enabled is not None:
                 clean_hallucinations = bool(self.deps.hallucination_enabled)
@@ -381,8 +417,8 @@ class SubtitlePipelineRunner:
                 self._emit_update_all(asr_data.to_json())
 
             # 3. Optimize stage
-            if project_ctx.exists_on_disk:
-                custom_prompt = project_ctx.compile_prompt_text()
+            if project_ctx.has_context:
+                custom_prompt = project_ctx.compile_prompt_text(target_lang_key)
             else:
                 custom_prompt = requested_config.custom_prompt_text
             if custom_prompt_text:
@@ -409,7 +445,7 @@ class SubtitlePipelineRunner:
                     if self.callbacks.on_row_callback is not None
                     else None
                 )
-                optimizer = self.deps.optimizer_cls(
+                opt_kwargs: Dict[str, Any] = dict(
                     custom_prompt=custom_prompt,
                     model=subtitle_config.llm_model,
                     batch_num=subtitle_config.batch_size,
@@ -421,6 +457,9 @@ class SubtitlePipelineRunner:
                     base_url=subtitle_config.base_url,
                     api_key=subtitle_config.api_key,
                 )
+                if dnt_rules:
+                    opt_kwargs["do_not_translate_rules"] = dnt_rules
+                optimizer = self.deps.optimizer_cls(**opt_kwargs)
                 if self.callbacks.on_processor_created is not None:
                     self.callbacks.on_processor_created(optimizer)
                 created_processors.append(optimizer)
@@ -460,34 +499,138 @@ class SubtitlePipelineRunner:
                     for p in (
                         subtitle_path,
                         media_path or "",
-                        project_ctx.project_label if project_ctx.exists_on_disk else "",
+                        project_ctx.project_label if project_ctx.has_context else "",
                     )
                     if p
                 )
-                effective_custom_prompt = custom_prompt
-                if llm_translation:
+                glossary_enabled = bool(project_ctx.glossary_enabled) if project_ctx.has_context else True
+                auto_glossary_enabled = (
+                    bool(project_ctx.auto_glossary_enabled) if project_ctx.has_context else True
+                )
+                extraction_prompt_override = (
+                    project_ctx.auto_glossary_prompt_override if project_ctx.has_context else ""
+                )
+                rejected_sources = (
+                    project_ctx.rejected_glossary_sources(target_lang_key)
+                    if project_ctx.has_context
+                    else set()
+                )
+                verified_entries = (
+                    project_ctx.verified_glossary(target_lang_key)
+                    if project_ctx.has_context
+                    else []
+                )
+                verified_sources = {e.source for e in verified_entries}
+
+                compiled_project_prompts = (
+                    {
+                        project_ctx.compile_prompt_text(target_lang_key).strip(),
+                        project_ctx.compile_prompt_text().strip(),
+                        project_ctx.compile_base_prompt_text().strip(),
+                    }
+                    if project_ctx.has_context
+                    else set()
+                )
+                has_external_prompt_override = bool(
+                    (custom_prompt_text or "").strip()
+                    and (custom_prompt_text or "").strip() not in compiled_project_prompts
+                )
+                effective_custom_prompt = (
+                    project_ctx.compile_base_prompt_text()
+                    if project_ctx.has_context and not has_external_prompt_override else custom_prompt
+                )
+
+                if llm_translation and glossary_enabled and auto_glossary_enabled:
                     active_texts = [
                         seg.text for seg in asr_data.segments
                         if seg.review_status != "ignored" and (seg.text or "").strip()
                     ]
-                    if len(active_texts) >= 40:
-                        self._emit_progress(2, "正在预提取全片人名与术语以保持译名一致…")
-                        _entries, auto_block = build_auto_glossary_prompt(
-                            active_texts,
-                            target_language=str(
-                                getattr(subtitle_config.target_language, "value", subtitle_config.target_language)
-                                or "简体中文"
-                            ),
-                            existing_prompt=custom_prompt or "",
-                            model=subtitle_config.llm_model,
-                            base_url=subtitle_config.base_url,
-                            api_key=subtitle_config.api_key,
-                            thread_num=subtitle_config.thread_num,
-                            use_cache=subtitle_config.use_cache,
+                    self._emit_progress(2, "正在预提取全片人名与术语以保持译名一致…")
+                    existing_ref = (
+                        project_ctx.compile_prompt_text(target_lang_key)
+                        if project_ctx.has_context
+                        else (custom_prompt or "")
+                    )
+                    build_kwargs: Dict[str, Any] = dict(
+                        target_language=target_lang_key,
+                        existing_prompt=existing_ref,
+                        model=subtitle_config.llm_model,
+                        base_url=subtitle_config.base_url,
+                        api_key=subtitle_config.api_key,
+                        thread_num=subtitle_config.thread_num,
+                        use_cache=subtitle_config.use_cache,
+                        stop_event=current_cancel_event(),
+                        allow_local_only=len(active_texts) < 40,
+                    )
+                    if extraction_prompt_override:
+                        build_kwargs["extraction_prompt"] = extraction_prompt_override
+                    if rejected_sources:
+                        build_kwargs["blocked_terms"] = sorted(rejected_sources)
+                    if dnt_rules:
+                        build_kwargs["do_not_translate_rules"] = dnt_rules
+                    glossary_res = build_auto_glossary(active_texts, **build_kwargs)
+                    if glossary_res.status in ("ok", "local_only"):
+                        if glossary_res.entries:
+                            try:
+                                project_ctx, merged_added = ProjectTranslationContext.merge_auto_glossary_on_disk(
+                                    subtitle_path,
+                                    media_path,
+                                    target_lang_key,
+                                    glossary_res.entries,
+                                )
+                                if merged_added:
+                                    context_updated = True
+                                rejected_sources = project_ctx.rejected_glossary_sources(target_lang_key)
+                                verified_entries = project_ctx.verified_glossary(target_lang_key)
+                                verified_sources = {e.source for e in verified_entries}
+                                dnt_rules = project_ctx.active_do_not_translate()
+                                glossary_version = project_ctx.global_context_version(target_lang_key)
+                                if not has_external_prompt_override and project_ctx.compile_base_prompt_text():
+                                    effective_custom_prompt = project_ctx.compile_base_prompt_text()
+                            except Exception as exc:
+                                logger.warning("写入自动提取术语至项目上下文失败（不影响翻译）：%s", exc)
+                        project_state.auto_glossary_prompt = filter_auto_glossary_prompt_block(
+                            glossary_res.prompt_block,
+                            rejected_sources=rejected_sources,
+                            verified_sources=verified_sources,
+                            dnt_rules=dnt_rules,
                         )
-                        if auto_block:
-                            project_state.auto_glossary_prompt = auto_block
-                    effective_custom_prompt = with_auto_glossary(custom_prompt, project_state.auto_glossary_prompt)
+                        project_state.auto_glossary_fingerprint = glossary_res.fingerprint
+                    elif glossary_res.status in ("no_candidates", "empty_result"):
+                        project_state.auto_glossary_prompt = ""
+                        project_state.auto_glossary_fingerprint = glossary_res.fingerprint
+                    else:
+                        # status == "failed": only reuse persisted glossary if candidate fingerprint matches
+                        if (
+                            not project_state.auto_glossary_fingerprint
+                            or project_state.auto_glossary_fingerprint != glossary_res.fingerprint
+                        ):
+                            project_state.auto_glossary_prompt = ""
+                        else:
+                            project_state.auto_glossary_prompt = filter_auto_glossary_prompt_block(
+                                project_state.auto_glossary_prompt,
+                                rejected_sources=rejected_sources,
+                                verified_sources=verified_sources,
+                                dnt_rules=dnt_rules,
+                            )
+                    if not project_ctx.has_context:
+                        effective_custom_prompt = with_auto_glossary(
+                            effective_custom_prompt, project_state.auto_glossary_prompt
+                        )
+                elif llm_translation and not glossary_enabled:
+                    project_state.auto_glossary_prompt = ""
+
+                active_glossary_entries = (
+                    project_ctx.active_glossary_entries(target_lang_key, include_suggested=True)
+                    if project_ctx.has_context
+                    else []
+                )
+                detected_source_language = ""
+                if project_evidence_track is not None:
+                    detected_source_language = (
+                        str(getattr(project_evidence_track, "language", "") or "").strip()
+                        or str(getattr(project_evidence_track, "detected_language", "") or "").strip()
+                    )
                 translator = self.deps.translator_factory.create_translator(
                     translator_type=translator_map[service],
                     thread_num=subtitle_config.thread_num,
@@ -503,13 +646,12 @@ class SubtitlePipelineRunner:
                     base_url=subtitle_config.base_url,
                     api_key=subtitle_config.api_key,
                     deeplx_endpoint=subtitle_config.deeplx_endpoint,
+                    source_language=detected_source_language,
                     glossary_version=glossary_version,
-                    verified_glossary=[
-                        (e.source, e.target) for e in project_ctx.verified_glossary()
-                    ]
-                    if project_ctx.exists_on_disk
-                    else None,
-                    cast_pairs=project_ctx.effective_cast_pairs() if project_ctx.exists_on_disk else None,
+                    verified_glossary=list(verified_entries) if project_ctx.has_context else None,
+                    glossary_entries=active_glossary_entries,
+                    do_not_translate_rules=dnt_rules,
+                    cast_pairs=project_ctx.effective_cast_pairs(target_lang_key) if project_ctx.has_context else None,
                     project_hint=project_hint,
                     enable_l3_review=llm_translation,
                 )
@@ -528,7 +670,10 @@ class SubtitlePipelineRunner:
                 apply_sequence_risk_notes(asr_data.segments)
 
             if subtitle_config.need_remove_punctuation:
-                asr_data.remove_punctuation(clean_monolingual_source=not subtitle_config.need_translate)
+                asr_data.remove_punctuation(
+                    clean_monolingual_source=not subtitle_config.need_translate,
+                    do_not_translate_rules=dnt_rules,
+                )
             if not switching_language and (
                 subtitle_config.need_translate or subtitle_config.need_remove_punctuation
             ):
@@ -686,6 +831,7 @@ class SubtitlePipelineRunner:
                 skipped_items=skipped_items,
                 untranslated_rows=untranslated_rows,
                 auto_glossary_prompt=project_state.auto_glossary_prompt,
+                context_updated=context_updated,
             )
         except Exception as exc:
             exc._pipeline_stage = current_stage  # type: ignore[attr-defined]

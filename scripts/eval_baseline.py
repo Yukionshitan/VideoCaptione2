@@ -493,6 +493,7 @@ def evaluate_run(
                     "gap_ms": gap_ms,
                     "prev_text": prev_txt[-20:],
                     "text": txt,
+                    "is_identical_repeat": bool(txt_norm and txt_norm == norm_text(prev_txt)),
                 })
         ref_hits = [
             c["ref_id"]
@@ -613,6 +614,9 @@ def evaluate_run(
             "short_under_350ms": len(short_under_350ms),
             "short_under_350ms_details": short_under_350ms,
             "orphaned_fragments": len(orphaned_fragments),
+            "non_repeat_orphaned_fragments": sum(
+                1 for item in orphaned_fragments if not item.get("is_identical_repeat")
+            ),
             "orphaned_fragment_details": orphaned_fragments,
             "overlong_ge_10s": len(overlong_ge_10s),
             "overlong_ge_10s_details": overlong_ge_10s,

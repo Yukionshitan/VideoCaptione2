@@ -51,58 +51,104 @@ def close_llm_client(client, logger) -> None:
 
 
 class FatalAPIError(RuntimeError):
-    """Non-retryable API error (e.g., HTTP 401/403/404) that must abort the job immediately."""
+    """Non-retryable API error (e.g., HTTP 401/403/404 or global 400 precondition) that must abort the job immediately."""
 
     def __init__(self, message: str, *, status_code: Optional[int] = None):
         super().__init__(message)
         self.status_code = status_code
 
 
-def classify_fatal_api_error(error: Exception) -> Optional[FatalAPIError]:
-    """Identify provider-wide failures without treating a bad batch as a bad account."""
+_FORMAT_DOWNGRADE_ERR_RE = re.compile(
+    r"response[. ]?(?:format|schema)|json[. ]?(?:schema|object)|structured output|"
+    r"anyOf|nullable|\bstrict\b|additionalProperties",
+    re.I,
+)
+# Specific phrases name the actual failure. Bare gRPC status names (FAILED_PRECONDITION,
+# PERMISSION_DENIED, UNAUTHENTICATED) are generic and only decide when nothing more
+# specific is present, so "FAILED_PRECONDITION: too many tokens" stays a per-batch error.
+_SPECIFIC_REGION_ERR_RE = re.compile(
+    r"location is not supported|unsupported\s*(?:country|region|location)|"
+    r"(?:region|country)\s*not\s*supported|"
+    r"not available in your country|country,\s*region,\s*or\s*territory\s*not\s*supported",
+    re.I,
+)
+_GENERIC_PRECONDITION_ERR_RE = re.compile(r"\bFAILED\sPRECONDITION\b", re.I)
+_GLOBAL_REGION_ERR_RE = re.compile(
+    rf"{_SPECIFIC_REGION_ERR_RE.pattern}|{_GENERIC_PRECONDITION_ERR_RE.pattern}",
+    re.I,
+)
+_SPECIFIC_AUTH_ERR_RE = re.compile(
+    r"api\s*key\s*(?:not\s*valid|invalid|expired|missing|revoked)|"
+    r"invalid\s*api\s*key|incorrect api key",
+    re.I,
+)
+_GENERIC_AUTH_ERR_RE = re.compile(r"\bPERMISSION\sDENIED\b|\bUNAUTHENTICATED\b", re.I)
+_GLOBAL_BILLING_ERR_RE = re.compile(
+    r"billing\s*(?:(?:has not been |not\s*)enabled|disabled|inactive|required|account|hard limit)|"
+    r"payment required|"
+    r"account\s*(?:suspended|disabled|not\s*active|deactivated)|"
+    r"insufficient\s*(?:quota|balance)",
+    re.I,
+)
+_GLOBAL_MODEL_ERR_RE = re.compile(
+    r"model\s*(?:not\s*found|is\s*not\s*supported|does not exist|has been deprecated)|"
+    r"(?:invalid|unsupported) model\b",
+    re.I,
+)
+_SINGLE_INPUT_400_RE = re.compile(
+    r"context\s*(?:length|window)|maximum context|too many tokens|token limit|max tokens|"
+    r"content\s*filter|safety|invalid\s*(?:message|prompt|input|argument)|malformed",
+    re.I,
+)
+
+
+def classify_fatal_api_error(error: Any) -> Optional[FatalAPIError]:
+    """Return a FatalAPIError for non-retryable global API failures, preserving format/single-input 400s."""
     if isinstance(error, FatalAPIError):
         return error
     status = getattr(error, "status_code", None)
-    if status in (401, 403, 404):
-        hint = "请检查模型名称或 Base URL" if status == 404 else "请检查 API Key、账户权限或余额"
-        return FatalAPIError(f"LLM 请求失败（HTTP {status}，{hint}）", status_code=status)
-    if status != 400:
+    if isinstance(error, RateLimitError) or status is None:
         return None
-
-    # SDKs/providers may put the specific code only in the response body. Never
-    # include its contents in the user-facing exception.
-    details = f"{error} {getattr(error, 'body', '')}".lower().replace("_", " ").replace("-", " ")
-    if any(s in details for s in (
-        "api key invalid", "invalid api key", "incorrect api key",
-        "api key not valid", "api key expired",
-    )):
-        hint = "请检查 API Key"
-    elif any(s in details for s in (
-        "location is not supported", "unsupported location", "country not supported",
-        "region not supported", "unsupported country", "unsupported region",
-    )):
-        hint = "请检查服务支持的地区"
-    elif any(s in details for s in (
-        "model not found", "invalid model", "model does not exist", "unsupported model",
-    )):
-        hint = "请检查模型名称或 Base URL"
-    elif any(s in details for s in (
-        "billing not enabled", "billing has not been enabled", "billing account",
-        "billing disabled", "billing hard limit", "insufficient quota", "insufficient balance",
-        "payment required",
-    )):
-        hint = "请检查账户余额或账单设置"
-    elif any(s in details for s in (
-        "context length", "context window", "too many tokens", "token limit",
-        "max tokens", "content filter", "safety filter", "invalid input",
-        "invalid prompt", "invalid argument", "malformed request",
-    )):
-        return None
-    elif any(s in details for s in ("failed precondition", "permission denied", "unauthenticated")):
-        hint = "请检查 API Key、账户权限或余额"
-    else:
-        return None
-    return FatalAPIError(f"LLM 请求失败（HTTP {status}，{hint}）", status_code=status)
+    # The SDK may only expose the specific code in the response body.
+    # Match it internally without copying provider details to user-facing errors.
+    msg = f"{error} {getattr(error, 'body', '')}".replace("_", " ").replace("-", " ")
+    if status == 401:
+        return FatalAPIError("LLM 请求失败（HTTP 401，请检查 API Key、账户权限或余额）", status_code=401)
+    if status == 402:
+        return FatalAPIError("LLM 请求失败（HTTP 402，账户余额不足或计费未启用）", status_code=402)
+    if status == 403:
+        hint = (
+            "当前地区或网络节点不支持此 API，请检查代理地区设置"
+            if _GLOBAL_REGION_ERR_RE.search(msg)
+            else "请检查 API Key、账户权限或余额"
+        )
+        return FatalAPIError(f"LLM 请求失败（HTTP 403，{hint}）", status_code=403)
+    if status == 404:
+        return FatalAPIError("LLM 请求失败（HTTP 404，请检查模型名称或 Base URL）", status_code=404)
+    if status == 400:
+        region_fatal = FatalAPIError(
+            "LLM 请求失败（HTTP 400，当前地区不支持此 API 或前置条件未满足，请检查代理节点或计费设置）",
+            status_code=400,
+        )
+        auth_fatal = FatalAPIError("LLM 请求失败（HTTP 400，API Key 无效或无权访问）", status_code=400)
+        # 1. Specific global causes win over any per-request wording in the same message.
+        if _SPECIFIC_AUTH_ERR_RE.search(msg):
+            return auth_fatal
+        if _SPECIFIC_REGION_ERR_RE.search(msg):
+            return region_fatal
+        if _GLOBAL_BILLING_ERR_RE.search(msg):
+            return FatalAPIError("LLM 请求失败（HTTP 400，账户计费未启用或余额不足）", status_code=400)
+        if _GLOBAL_MODEL_ERR_RE.search(msg):
+            return FatalAPIError("LLM 请求失败（HTTP 400，模型不可用或名称错误）", status_code=400)
+        # 2. Specific per-request causes (context length, content filter, malformed input).
+        if _SINGLE_INPUT_400_RE.search(msg) or _FORMAT_DOWNGRADE_ERR_RE.search(msg):
+            return None
+        # 3. Bare status names carry no detail; treat them as global only when alone.
+        if _GENERIC_PRECONDITION_ERR_RE.search(msg):
+            return region_fatal
+        if _GENERIC_AUTH_ERR_RE.search(msg):
+            return auth_fatal
+    return None
 
 
 class BatchTransportError(RuntimeError):
@@ -296,6 +342,7 @@ class RateLimitBucket:
         cancel_message: str = "翻译已取消",
         check_admission=None,
         max_wait_seconds: Optional[float] = None,
+        abort_event: Optional[threading.Event] = None,
     ):
         permit = AcquirePermit()
         while True:
@@ -319,6 +366,7 @@ class RateLimitBucket:
                     self.blocked_status = None
 
                 wait_seconds = max(self.cooldown_until, self.blocked_until, self._next_request_at) - now
+                other_in_flight = self.in_flight > 0
                 if wait_seconds <= 0:
                     if self._circuit_state == "open":
                         self._circuit_state = "half_open"
@@ -345,8 +393,29 @@ class RateLimitBucket:
                         break
                     self._cond.wait(timeout=0.1)
                     continue
-            if stop_event.wait(wait_seconds):
-                raise RuntimeError(cancel_message)
+            if abort_event is not None and abort_event.is_set():
+                if check_admission is not None:
+                    check_admission()
+                continue
+            if abort_event is None or not other_in_flight:
+                if stop_event.wait(wait_seconds):
+                    if check_admission is not None:
+                        check_admission()
+                    raise RuntimeError(cancel_message)
+            else:
+                deadline = time.monotonic() + wait_seconds
+                while True:
+                    if abort_event.is_set():
+                        if check_admission is not None:
+                            check_admission()
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    if stop_event.wait(min(rem, 0.1)):
+                        if check_admission is not None:
+                            check_admission()
+                        raise RuntimeError(cancel_message)
         try:
             yield permit
         finally:
@@ -613,12 +682,32 @@ class LLMRequestRunner:
     ):
         self.bucket = bucket
         self.stop_event = stop_event
+        self._abort_event = threading.Event()
         self.logger = logger
         self.stage = stage
         self.cancel_message = cancel_message
         self.max_retry_after = float(max_retry_after)
         self.fatal_error = None
         self.start_pass()
+
+    def _wait_delay(self, seconds: float) -> bool:
+        """Wait up to `seconds`, waking early on either runner abort or caller cancellation."""
+        delay = max(0.0, float(seconds))
+        if self._abort_event.is_set() or self.stop_event.is_set():
+            return True
+        if delay <= 0:
+            return False
+        if self.bucket.in_flight <= 0:
+            return self.stop_event.wait(delay) or self._abort_event.is_set()
+        deadline = time.monotonic() + delay
+        while True:
+            if self._abort_event.is_set() or self.stop_event.is_set():
+                return True
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            if self.stop_event.wait(min(rem, 0.1)):
+                return True
 
     def start_pass(self, *, replay: bool = False) -> None:
         self._overload_status = None
@@ -643,7 +732,7 @@ class LLMRequestRunner:
                 return max(0.0, remaining - (now - started))
             if ready - started > remaining:
                 return None
-            if self.stop_event.wait(ready - now):
+            if self._wait_delay(ready - now):
                 self.check_running()
 
     def check_running(self) -> None:
@@ -684,6 +773,7 @@ class LLMRequestRunner:
                     cancel_message=self.cancel_message,
                     check_admission=self._check_admission,
                     max_wait_seconds=self.max_retry_after,
+                    abort_event=self._abort_event,
                 ) as permit:
                     self._check_admission()
                     if metrics is not None:
@@ -699,7 +789,7 @@ class LLMRequestRunner:
                         fatal = classify_fatal_api_error(error)
                         if fatal is not None:
                             self.fatal_error = fatal
-                            self.stop_event.set()
+                            self._abort_event.set()
                             if fatal is error:
                                 raise
                             raise fatal from error
@@ -785,7 +875,7 @@ class LLMRequestRunner:
                 self.stage, metric_field, status or "connection", attempts + 1, budget,
                 delay, shared_cooldown, limit, self.bucket.request_interval, self.bucket.circuit_state,
             )
-            if not shared_cooldown and self.stop_event.wait(delay):
+            if not shared_cooldown and self._wait_delay(delay):
                 self.check_running()
 
 

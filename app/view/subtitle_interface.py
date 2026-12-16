@@ -1127,6 +1127,7 @@ class SubtitleInterface(QWidget):
         self.workspace.processing_rows_remapped.connect(self._remap_processing_rows)
         self.workspace.processing_rows_restored.connect(self.restore_processing_rows)
         self.workspace.project_context_loaded.connect(self._apply_project_context)
+        self.workspace.project_context_updated.connect(self._apply_project_context)
         self.workspace.dirty_changed.connect(lambda _flag: self._refresh_confirm_banner())
         signalBus.subtitle_layout_changed.connect(self.on_subtitle_layout_changed)
         signalBus.target_language_changed.connect(self.on_target_language_changed)
@@ -1173,18 +1174,54 @@ class SubtitleInterface(QWidget):
 
     def show_prompt_dialog(self):
         try:
-            dialog = PromptDialog(self, subtitle_path=self.subtitle_path, video_path=self._resolve_audition_media())
+            dialog = PromptDialog(
+                self,
+                subtitle_path=self.subtitle_path,
+                video_path=self._resolve_audition_media(),
+                target_language=self.workspace.effective_target_language(),
+            )
         except Exception as error:
             InfoBar.error(self.tr("无法读取文稿提示"), str(error), duration=8000, parent=self)
             return
         if dialog.exec_():
             self.custom_prompt_text = dialog.get_prompt()
+            if dialog._project_ctx is not None:
+                self.workspace.active_project_context = dialog._project_ctx
+                self.workspace.auto_glossary_prompt = ""
+                self.workspace.project_context_updated.emit(dialog._project_ctx)
             self._update_prompt_button_style()
 
     def _update_prompt_button_style(self):
-        has_prompt = bool(self.custom_prompt_text.strip())
+        ctx = getattr(self.workspace, "active_project_context", None)
+        lang = self.workspace.effective_target_language()
+        g_cnt = len(ctx.active_glossary_entries(lang, include_suggested=True)) if (ctx is not None and ctx.has_context) else 0
+        d_cnt = len(ctx.active_do_not_translate()) if (ctx is not None and ctx.has_context) else 0
+        has_prompt = bool(self.custom_prompt_text.strip() or g_cnt or d_cnt)
         self.prompt_button.set_active_highlight(has_prompt)
-        self.prompt_button.setText(self.tr("文稿提示 · 已设") if has_prompt else self.tr("文稿提示"))
+        if g_cnt or d_cnt:
+            parts = []
+            if g_cnt:
+                parts.append(f"术语 {g_cnt}")
+            if d_cnt:
+                parts.append(f"禁翻 {d_cnt}")
+            self.prompt_button.setText(self.tr(f"术语与提示 · {' / '.join(parts)}"))
+        else:
+            self.prompt_button.setText(self.tr("文稿提示 · 已设") if has_prompt else self.tr("文稿提示"))
+
+    def focus_subtitle_row(self, row_index: int, *, term_label: str = "") -> None:
+        if not (0 <= row_index < self.model.rowCount()):
+            return
+        index = self.model.index(row_index, 3)
+        self.subtitle_table.setCurrentIndex(index)
+        self.subtitle_table.selectRow(row_index)
+        self.subtitle_table.scrollTo(index, QAbstractItemView.PositionAtCenter)
+        if term_label:
+            InfoBar.info(
+                self.tr(f"已定位到第 {row_index + 1} 行"),
+                self.tr(f"未遵守术语：{term_label}"),
+                duration=3500,
+                parent=self,
+            )
 
     def set_task(self, task: SubtitleTask, *, reuse_loaded_project: bool = False):
         """设置任务并更新UI"""
@@ -1261,7 +1298,9 @@ class SubtitleInterface(QWidget):
             self.subtitle_optimization_thread.skipped_summary.connect(self._on_subtitle_skipped_summary)
             self.subtitle_optimization_thread.error.connect(self.on_subtitle_optimization_error)
             self.subtitle_optimization_thread.cancelled.connect(self.on_subtitle_optimization_cancelled)
-            self.subtitle_optimization_thread.set_custom_prompt_text(self.workspace.base_prompt_text)
+            ctx = self.workspace.active_project_context
+            if not (ctx and ctx.has_context):
+                self.subtitle_optimization_thread.set_custom_prompt_text(self.workspace.base_prompt_text)
             self.subtitle_optimization_thread.start()
         except Exception as error:
             self.on_subtitle_optimization_error(str(error))
@@ -1432,8 +1471,22 @@ class SubtitleInterface(QWidget):
             self._state_snapshot = worker.saved_state_snapshot
             self.project_service.note_pipeline_output(output_path)
             if isinstance(getattr(worker, "auto_glossary_prompt", None), str):
-                self.workspace.auto_glossary_prompt = worker.auto_glossary_prompt
-                self._update_prompt_button_style()
+                active_ctx = self.workspace.active_project_context
+                self.workspace.auto_glossary_prompt = (
+                    "" if active_ctx and active_ctx.has_context else worker.auto_glossary_prompt
+                )
+            if getattr(worker, "context_updated", False) and self.subtitle_path:
+                try:
+                    refreshed_ctx, _ = ProjectTranslationContext.load(
+                        self.subtitle_path, self._resolve_audition_media()
+                    )
+                    self.workspace.active_project_context = refreshed_ctx
+                    self.workspace.base_prompt_text = refreshed_ctx.compile_prompt_text(self.workspace.effective_target_language())
+                    self.workspace.auto_glossary_prompt = ""
+                    self.workspace.project_context_updated.emit(refreshed_ctx)
+                except Exception:
+                    pass
+            self._update_prompt_button_style()
         if output_path:
             self.workspace.work_output_path = output_path
             self.workspace.publish_output_path = self.project_service.resolve_save_target(publish=True) or output_path
@@ -2285,21 +2338,37 @@ class SubtitleInterface(QWidget):
     ) -> list[int]:
         return self.edit_service.apply_retranscribed_rows(replacements, write_guards=write_guards)
 
-    def adopt_corrected_rows(self, rows):
+    def adopt_corrected_rows(self, rows, *, skip_high_risk: bool = False):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        updated = self.review_service.adopt_corrected_rows(rows)
-        if updated:
+        rows_list = list(rows)
+        skipped = self.review_service.count_bulk_adopt_skipped(rows_list) if skip_high_risk else 0
+        updated = self.review_service.adopt_corrected_rows(rows_list, skip_high_risk=skip_high_risk)
+        if updated and skipped:
+            InfoBar.warning(
+                self.tr("已采用安全校正原文"),
+                self.tr(f"已更新 {updated} 行字幕原文，已跳过 {skipped} 行高风险或受保护校正，请逐行试听后确认"),
+                duration=3500,
+                parent=self,
+            )
+        elif updated:
             InfoBar.success(
                 self.tr("已采用校正原文"),
                 self.tr(f"已更新 {updated} 行字幕原文"),
                 duration=1500,
                 parent=self,
             )
+        elif skipped:
+            InfoBar.warning(
+                self.tr("高风险校正已跳过"),
+                self.tr(f"当前 {skipped} 行校正存在高风险或受保护状态，批量采纳已自动跳过，请逐行试听后确认"),
+                duration=3500,
+                parent=self,
+            )
 
     def adopt_all_corrected_rows(self):
-        self.adopt_corrected_rows(range(self.model.rowCount()))
+        self.adopt_corrected_rows(range(self.model.rowCount()), skip_high_risk=True)
 
     def clear_review_notes_rows(self, rows):
         if self.is_processing:
