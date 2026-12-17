@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, List, Optional, Set
 
 from app.common.config import cfg
-from app.core.bk_asr.asr_data import ASRData
+from app.core.bk_asr.asr_data import ASRData, reserve_srt_output
 from app.core.bk_asr.asr_evidence import ASREvidenceTrack, project_evidence_path
 from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
 from app.core.bk_asr.hallucination_audit import unresolved_verification_regions
@@ -787,17 +787,29 @@ class ProjectService:
         protected_paths = self.project_subtitle_paths()
         if skip_path is not None:
             protected_paths.add(skip_path.resolve())
+        protected_keys = {os.path.normcase(os.path.realpath(p)) for p in protected_paths}
         media_path = self.resolve_media_path()
         style_str = get_subtitle_style(cfg.subtitle_style_name.value)
         written: List[Path] = []
-        for layout_name in ("原文在上", "译文在上", "仅原文", "仅译文"):
-            out_path = directory / f"{stem}-{layout_name}.srt"
-            if out_path.resolve() in protected_paths:
-                continue
-            asr_data.save(str(out_path), ass_style=style_str, layout=layout_name)
+        try:
+            for layout_name in ("原文在上", "译文在上", "仅原文", "仅译文"):
+                requested = directory / f"{stem}-{layout_name}.srt"
+                if os.path.normcase(os.path.realpath(requested)) in protected_keys:
+                    continue
+                out_path = reserve_srt_output(requested, tuple(protected_paths))
+                written.append(out_path)
+                asr_data.save(str(out_path), ass_style=style_str, layout=layout_name)
+        except BaseException:
+            for out_path in reversed(written):
+                for path in ASRData.output_files(out_path):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
+        for out_path in written:
             remember_media(str(out_path), media_path)
             remember_translation_project(out_path, self.workspace.subtitle_path, media_path)
-            written.append(out_path)
         return written
 
     def save_project_subtitle(

@@ -454,6 +454,49 @@ class BatchDeliveryTests(unittest.TestCase):
         self.assertTrue((self.root / "clip-原文在上.srt").is_file())
         self.assertEqual(self.worker.scheduler.active_count(), 0)
 
+    def test_manual_export_all_layouts_preserves_existing_srt_and_rolls_back_on_error(self):
+        from app.application.project_service import ProjectService
+        from app.components.subtitle_table_model import SubtitleTableModel
+        from app.core.subtitle_workspace import SubtitleWorkspace
+
+        export_dir = self.root / "manual_export"
+        export_dir.mkdir()
+        existing_zh = export_dir / "clip-仅译文.srt"
+        existing_zh.write_text("HAND EDITED MANUAL EXPORT", encoding="utf-8")
+        existing_sidecar = export_dir / "clip-原文在上.srt.layout.json"
+        existing_sidecar.write_text('{"keep": true}', encoding="utf-8")
+
+        ws = SubtitleWorkspace(model=SubtitleTableModel(""))
+        ws.subtitle_path = str(self.src)
+        service = ProjectService(ws)
+        data = ASRData([ASRDataSeg("戻ります", 0, 1000, "会回来")])
+
+        written = service.export_all_layouts_to_dir(data, export_dir, "clip")
+        self.assertEqual(existing_zh.read_text(encoding="utf-8"), "HAND EDITED MANUAL EXPORT")
+        self.assertEqual(existing_sidecar.read_text(encoding="utf-8"), '{"keep": true}')
+        written_names = sorted(p.name for p in written)
+        self.assertEqual(
+            written_names,
+            ["clip-仅原文.srt", "clip-仅译文 (2).srt", "clip-原文在上 (2).srt", "clip-译文在上.srt"],
+        )
+
+        # Mid-export failure must clean up newly reserved files and leave prior files untouched.
+        before = set(export_dir.iterdir())
+        orig_save = ASRData.save
+        calls = {"n": 0}
+
+        def fail_third(self_data, save_path, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise OSError("disk full")
+            return orig_save(self_data, save_path, *args, **kwargs)
+
+        with patch.object(ASRData, "save", fail_third), self.assertRaisesRegex(OSError, "disk full"):
+            service.export_all_layouts_to_dir(data, export_dir, "clip")
+        self.assertEqual(set(export_dir.iterdir()), before)
+        self.assertEqual(existing_zh.read_text(encoding="utf-8"), "HAND EDITED MANUAL EXPORT")
+        self.assertEqual(existing_sidecar.read_text(encoding="utf-8"), '{"keep": true}')
+
     def test_first_pass_merges_missing_and_stale_rows_before_scheduling_synthesis(self):
         rows = [
             ASRDataSeg("雨です", 0, 1000, "下雨了", segment_id="r1"),
