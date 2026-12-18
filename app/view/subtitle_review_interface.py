@@ -4514,9 +4514,10 @@ class SubtitleReviewInterface(QWidget):
         self.subtitle_table.selectRow(row_index)
         self.subtitle_table.scrollTo(index, QAbstractItemView.PositionAtCenter)
         if term_label:
+            detail = term_label if "：" in term_label else self.tr(f"未遵守术语：{term_label}")
             InfoBar.info(
                 self.tr(f"已定位到第 {row_index + 1} 行"),
-                self.tr(f"未遵守术语：{term_label}"),
+                detail,
                 duration=3500,
                 parent=self,
             )

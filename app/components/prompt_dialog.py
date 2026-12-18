@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import replace
 import re
 
-from PyQt5.QtWidgets import QHBoxLayout
+from PyQt5.QtWidgets import QHBoxLayout, QLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -14,11 +14,19 @@ from qfluentwidgets import (
     FluentIcon as FIF,
     InfoBar,
     MessageBoxBase,
+    ScrollArea,
     TextEdit,
     TransparentPushButton,
 )
 
 from app.common.config import cfg
+from app.components.page_style import (
+    DesignTokens,
+    RADIUS_MD,
+    SemanticBadge,
+    SurfaceCard,
+    rgba_css,
+)
 from app.core.subtitle_processor.translation_context import (
     ProjectTranslationContext,
     load_default_context,
@@ -83,6 +91,20 @@ def format_structured_prompt(background: str, glossary: str, style: str) -> str:
     return "\n\n".join(parts)
 
 
+class _PromptForm(QWidget):
+    def heightForWidth(self, width):
+        # Let edits shrink before scrolling, while keeping wrapped captions readable.
+        return self.layout().minimumHeightForWidth(width)
+
+
+class _PromptScrollArea(ScrollArea):
+    def sizeHint(self):
+        size = super().sizeHint()
+        if self.widget() is not None:
+            size.setHeight(self.widget().sizeHint().height())
+        return size
+
+
 class PromptDialog(MessageBoxBase):
     def __init__(self, parent=None, *, subtitle_path=None, video_path=None, target_language: str = ""):
         super().__init__(parent)
@@ -136,26 +158,69 @@ class PromptDialog(MessageBoxBase):
             background, glossary, style = parse_structured_prompt(cfg.custom_prompt_text.value)
         self._initial_glossary, self._initial_dnt = glossary, dnt_text
         scope = ctx.project_label if is_project else self.tr("全局默认模板")
-        scope_text = self.tr(f"{scope} · {self._target_language}    仅编辑已启用的普通条目，其他规则在术语表中管理")
+        hidden_g = 0
+        hidden_d = 0
+        if ctx.has_context:
+            hidden_g = sum(
+                1
+                for e in ctx.glossary_for_language(self._target_language)
+                if not self._plain_term(e) and e.normalized_status() != "rejected"
+            )
+            hidden_d = sum(1 for d in ctx.do_not_translate if not self._plain_dnt(d))
 
-        self.scope_caption = CaptionLabel(scope_text, self)
+        hidden_parts = []
+        if hidden_g:
+            hidden_parts.append(f"{hidden_g} 条自动添加/正则/停用术语")
+        if hidden_d:
+            hidden_parts.append(f"{hidden_d} 条高级/停用禁翻规则")
+        if hidden_parts:
+            scope_detail = self.tr(
+                f"{scope} · {self._target_language}\n"
+                f"另有 {'、'.join(hidden_parts)} 未在此展开（保存时会自动保留，可在「完整术语表工作台」查看管理）。"
+            )
+        else:
+            scope_detail = self.tr(
+                f"{scope} · {self._target_language} — 快速编辑已启用的普通文本条目；"
+                "自动提取、命中统计与正则测试请在「完整术语表工作台」操作。"
+            )
+
+        scope_card = SurfaceCard(self, subtle=True, radius=RADIUS_MD)
+        scope_lay = QHBoxLayout(scope_card)
+        scope_lay.setContentsMargins(10, 8, 10, 8)
+        scope_lay.setSpacing(8)
+        if not is_project:
+            badge_text, badge_tone = self.tr("全局模板"), "info"
+        elif not ctx.exists_on_disk and ctx.inherited_default:
+            badge_text, badge_tone = self.tr("继承全局"), "info"
+        else:
+            badge_text, badge_tone = self.tr("项目专属"), "success"
+        self.scope_badge = SemanticBadge(badge_text, scope_card, tone=badge_tone)
+        self.scope_caption = CaptionLabel(scope_detail, scope_card)
         self.scope_caption.setWordWrap(True)
+        self.scope_caption.setStyleSheet(f"color: {rgba_css(DesignTokens.text_secondary())};")
+        scope_lay.addWidget(self.scope_badge)
+        scope_lay.addWidget(self.scope_caption, 1)
 
         toggle_row = QHBoxLayout()
         toggle_row.setSpacing(14)
         self.glossary_enable_check = CheckBox(self.tr("启用术语表"), self)
         self.glossary_enable_check.setChecked(glossary_enabled)
+        self.glossary_enable_check.setToolTip(self.tr("关闭后，翻译当前目标语言时不会应用术语表"))
         self.auto_glossary_check = CheckBox(self.tr("翻译前自动添加术语"), self)
         self.auto_glossary_check.setChecked(auto_glossary_enabled)
+        self.auto_glossary_check.setToolTip(
+            self.tr("翻译前自动扫描字幕中的高频人名与专有名词并补充到术语表（不会覆盖人工条目）")
+        )
         self.dnt_enable_check = CheckBox(self.tr("启用禁翻表"), self)
         self.dnt_enable_check.setChecked(dnt_enabled)
+        self.dnt_enable_check.setToolTip(self.tr("开启后，禁翻表中的文本将原样锁死不被翻译或去标点，优先级高于术语表"))
         toggle_row.addWidget(self.glossary_enable_check)
         toggle_row.addWidget(self.auto_glossary_check)
         toggle_row.addWidget(self.dnt_enable_check)
         toggle_row.addStretch(1)
 
         bg_header = QHBoxLayout()
-        bg_header.addWidget(CaptionLabel(self.tr("1. 作品背景与人物关系（可选，1–3 句话）"), self))
+        bg_header.addWidget(CaptionLabel(self.tr("1. 作品背景与人物关系（可选，1–3 句话，各语言共享）"), self))
         bg_header.addStretch(1)
         self.clear_all_btn = TransparentPushButton(FIF.DELETE, self.tr("清空快录内容"), self)
         self.clear_all_btn.setFixedHeight(26)
@@ -168,10 +233,11 @@ class PromptDialog(MessageBoxBase):
         )
         self.background_edit.setPlainText(background)
         self.background_edit.setMinimumWidth(520)
-        self.background_edit.setFixedHeight(80)
+        self.background_edit.setMinimumHeight(60)
+        self.background_edit.setMaximumHeight(80)
 
         glossary_label = CaptionLabel(
-            self.tr("2. 人工术语（每行一条，支持 原词 → 译文 或 角色役 = 声优）"),
+            self.tr("2. 人工术语（按当前目标语言保存；每行一条，支持 原词 → 译文 或 角色役 = 声优）"),
             self,
         )
         self.glossary_edit = TextEdit(self)
@@ -180,10 +246,11 @@ class PromptDialog(MessageBoxBase):
         )
         self.glossary_edit.setPlainText(glossary)
         self.glossary_edit.setMinimumWidth(520)
-        self.glossary_edit.setFixedHeight(115)
+        self.glossary_edit.setMinimumHeight(90)
+        self.glossary_edit.setMaximumHeight(115)
 
         dnt_label = CaptionLabel(
-            self.tr("3. 禁翻表（每行一条普通文本）"),
+            self.tr("3. 禁翻表（各语言共享，原样保留不翻译；每行一条普通文本，优先级高于术语表）"),
             self,
         )
         self.dnt_edit = TextEdit(self)
@@ -192,31 +259,46 @@ class PromptDialog(MessageBoxBase):
         )
         self.dnt_edit.setPlainText(dnt_text)
         self.dnt_edit.setMinimumWidth(520)
-        self.dnt_edit.setFixedHeight(75)
+        self.dnt_edit.setMinimumHeight(60)
+        self.dnt_edit.setMaximumHeight(75)
 
-        style_label = CaptionLabel(self.tr("4. 翻译风格与特殊要求（可选）"), self)
+        style_label = CaptionLabel(self.tr("4. 翻译风格与特殊要求（可选，各语言共享）"), self)
         self.style_edit = TextEdit(self)
         self.style_edit.setPlaceholderText(
             self.tr("示例：保持自然口语，保留问答方向与语气，不添加译注。")
         )
         self.style_edit.setPlainText(style)
         self.style_edit.setMinimumWidth(520)
-        self.style_edit.setFixedHeight(68)
+        self.style_edit.setMinimumHeight(54)
+        self.style_edit.setMaximumHeight(68)
 
         # Compatibility alias for callers expecting text_edit
         self.text_edit = self.glossary_edit
 
         self.viewLayout.addLayout(title_row)
-        self.viewLayout.addWidget(self.scope_caption)
-        self.viewLayout.addLayout(toggle_row)
-        self.viewLayout.addLayout(bg_header)
-        self.viewLayout.addWidget(self.background_edit)
-        self.viewLayout.addWidget(glossary_label)
-        self.viewLayout.addWidget(self.glossary_edit)
-        self.viewLayout.addWidget(dnt_label)
-        self.viewLayout.addWidget(self.dnt_edit)
-        self.viewLayout.addWidget(style_label)
-        self.viewLayout.addWidget(self.style_edit)
+        self.form_scroll = _PromptScrollArea(self)
+        self.form_scroll.setWidgetResizable(True)
+        self.form_scroll.setFrameShape(ScrollArea.NoFrame)
+        self.form_scroll.setMinimumWidth(536)
+        self.form_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        form = _PromptForm()
+        form_layout = QVBoxLayout(form)
+        form_layout.setContentsMargins(0, 0, 4, 0)
+        form_layout.setSpacing(7)
+        form_layout.setSizeConstraint(QLayout.SetMinimumSize)
+        form_layout.addWidget(scope_card)
+        form_layout.addLayout(toggle_row)
+        form_layout.addLayout(bg_header)
+        form_layout.addWidget(self.background_edit)
+        form_layout.addWidget(glossary_label)
+        form_layout.addWidget(self.glossary_edit)
+        form_layout.addWidget(dnt_label)
+        form_layout.addWidget(self.dnt_edit)
+        form_layout.addWidget(style_label)
+        form_layout.addWidget(self.style_edit)
+        self.form_scroll.setWidget(form)
+        self.viewLayout.addWidget(self.form_scroll, 1)
+        self.widget.setMinimumWidth(584)
         self.viewLayout.setSpacing(7)
 
         self.yesButton.setText(self.tr("确定"))

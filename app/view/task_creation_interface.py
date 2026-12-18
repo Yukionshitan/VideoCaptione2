@@ -1250,7 +1250,11 @@ class TaskCreationInterface(QWidget):
         return False
 
     def show_log_window(self):
-        """显示日志窗口"""
+        """显示日志页面（优先切换到侧边栏日志页，独立运行时回退到独立窗口）"""
+        win = self.window()
+        if win is not None and hasattr(win, "open_log_page"):
+            win.open_log_page()
+            return
         if self.log_window is None:
             self.log_window = LogWindow(self)
         if self.log_window.isHidden():

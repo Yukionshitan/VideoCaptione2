@@ -18,6 +18,7 @@ from app.core.utils.cancellation import terminate_tracked_processes
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.glossary_interface import GlossaryInterface
 from app.view.home_interface import HomeInterface
+from app.view.log_interface import LogInterface
 from app.view.setting_interface import SettingInterface
 from app.view.subtitle_style_interface import SubtitleStyleInterface
 
@@ -40,6 +41,7 @@ class MainWindow(FluentWindow):
         self.glossaryInterface.retranslate_rows_requested.connect(self._retranslate_rows_from_glossary)
         self.settingInterface = SettingInterface(self)
         self.subtitleStyleInterface = SubtitleStyleInterface(self)
+        self.logInterface = LogInterface(self)
         self.batchProcessInterface = BatchProcessInterface(self)
         self.homeInterface.set_batch_conflict_checker(self._batch_conflict_reason)
         self.batchProcessInterface.set_home_conflict_checker(self._home_conflict_reason)
@@ -67,6 +69,8 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.batchProcessInterface, FIF.VIDEO, self.tr("批量处理"))
         self.addSubInterface(self.glossaryInterface, FIF.DICTIONARY, self.tr("术语表"))
         self.addSubInterface(self.subtitleStyleInterface, FIF.FONT, self.tr("字幕样式"))
+        if hasattr(self, "logInterface"):
+            self.addSubInterface(self.logInterface, FIF.DOCUMENT, self.tr("日志"))
 
         self.navigationInterface.addSeparator()
 
@@ -93,6 +97,12 @@ class MainWindow(FluentWindow):
         if hasattr(self, "glossaryInterface"):
             self.glossaryInterface.refresh()
             self.switchTo(self.glossaryInterface)
+
+    def open_log_page(self):
+        """Switch the left sidebar directly to the Logs viewer page."""
+        if hasattr(self, "logInterface"):
+            self.logInterface.update_log()
+            self.switchTo(self.logInterface)
 
     def _locate_row_from_glossary(self, row_index: int, term_label: str):
         self.switchTo(self.homeInterface)
@@ -212,6 +222,8 @@ class MainWindow(FluentWindow):
                 self.homeInterface.close()
             if hasattr(self, "glossaryInterface"):
                 self.glossaryInterface.close()
+            if hasattr(self, "logInterface"):
+                self.logInterface.close()
             if hasattr(self, "batchProcessInterface"):
                 self.batchProcessInterface.close()
             QApplication.quit()

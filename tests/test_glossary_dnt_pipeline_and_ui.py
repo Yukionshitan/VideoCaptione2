@@ -817,6 +817,283 @@ class SidebarGlossaryUITests(unittest.TestCase):
                 self.assertEqual(active_dnt["OpenAI"].note, "品牌")
                 self.assertEqual(ws.auto_glossary_prompt, "")
 
+    def _demo_workbench(self):
+        from PyQt5.QtCore import Qt
+        from app.view.glossary_interface import GlossaryInterface
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        sub = Path(directory.name) / "demo.srt"
+        sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nSEKAI\n", encoding="utf-8")
+        rows = {
+            str(i): dict(start_time=i*1000, end_time=i*1000+900, original_subtitle="SEKAI",
+                         translated_subtitle=target, review_status="pending", edit_origin="llm")
+            for i, target in enumerate(("错译", "世界", ""), 1)
+        }
+        ws = SubtitleWorkspace(model=SubtitleTableModel(rows))
+        ws.subtitle_path = str(sub)
+        ws.target_language = "简体中文"
+        ctx, path = ProjectTranslationContext.load(str(sub))
+        ctx.set_glossary_for_language(ws.target_language, [
+            GlossaryEntry("SEKAI", "世界", status="model_suggested")
+        ])
+        ctx.do_not_translate = [DoNotTranslateEntry("sekai", case_sensitive=True)]
+        ctx.save(path)
+        page = GlossaryInterface(workspace=ws)
+        self.addCleanup(page.close)
+        page.setAttribute(Qt.WA_DontShowOnScreen)
+        page.resize(1000, 740)
+        page.show()
+        self._app.processEvents()
+        return page
+
+    @patch("app.components.glossary_workbench.InfoBar")
+    def test_return_confirmation_scope_cancel_and_impact(self, info):
+        from PyQt5.QtWidgets import QMessageBox
+        page = self._demo_workbench()
+        wb = page.workbench
+        hits = []
+        page.locate_row_requested.connect(lambda idx, label: hits.append(idx))
+        wb.glossary_test_input.setText("SEKAI")
+        wb.confirm_all_auto_btn.click()
+        self.assertIn("人工", wb.glossary_test_result.text())
+        wb._jump_next_hit(0)
+        page.refresh()
+        wb._jump_next_hit(0)
+        self.assertEqual(hits, [0, 1])
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+            wb.scope_combo.setCurrentIndex(1)
+        self.assertEqual(wb.scope_combo.currentData(), "project")
+        self.assertTrue(wb.has_unsaved_changes())
+        with patch("app.components.glossary_workbench.AffectedRowsRetranslateDialog") as dialog:
+            dialog.return_value.exec_.return_value = False
+            wb.save_btn.click()
+            self.assertEqual([r.row_index for r in dialog.call_args.args[0]], [0])
+        self.assertFalse(wb.has_unsaved_changes())
+
+    @patch("app.components.glossary_workbench.InfoBar")
+    def test_disabled_transfer_and_live_rule_preview(self, info):
+        page = self._demo_workbench()
+        wb = page.workbench
+        wb.glossary_test_input.setText("SEKAI")
+        with patch("app.components.glossary_workbench.CompiledPromptPreviewDialog") as dialog:
+            wb.open_prompt_preview()
+            self.assertIn("SEKAI", dialog.call_args.kwargs["prompt_text"])
+        wb._set_dnt_case(0, False)
+        self.assertIn("禁翻优先", wb.glossary_test_result.text())
+        wb.dnt_enable_check.setChecked(False)
+        wb._move_glossary_to_dnt(0)
+        self.assertTrue(wb._glossary_entries[0].enabled)
+        self.assertEqual(len(wb._dnt_entries), 1)
+        wb.dnt_enable_check.setChecked(True)
+        wb._dnt_entries = [DoNotTranslateEntry("SEKAI", enabled=False)]
+        wb._move_glossary_to_dnt(0)
+        self.assertTrue(wb._glossary_entries[0].enabled)
+
+    @patch("app.components.glossary_workbench.InfoBar")
+    def test_resize_dnt_during_edit_then_save(self, info):
+        from PyQt5.QtWidgets import QLineEdit
+        page = self._demo_workbench()
+        wb = page.workbench
+        wb.pivot.setCurrentItem("dnt")
+        table = wb.dnt_table
+        table.setCurrentCell(0, 1)
+        table.editItem(table.item(0, 1))
+        editor = table.findChild(QLineEdit)
+        editor.setText("updated")
+        page.resize(700, 710)
+        self._app.processEvents()
+        self.assertTrue(editor.isVisible())
+        table.commitData(editor)
+        table.closeEditor(editor, 0)
+        self.assertTrue(wb.save_changes(prompt_retranslate=False))
+        disk, _ = ProjectTranslationContext.load(wb.workspace.subtitle_path)
+        self.assertEqual(disk.do_not_translate[0].pattern, "updated")
+
+    @patch("app.components.glossary_workbench.InfoBar")
+    def test_background_update_and_failed_extraction(self, info):
+        from app.components.glossary_workbench import AutoGlossaryExtractThread
+        page = self._demo_workbench()
+        wb = page.workbench
+        ws = wb.workspace
+        updated, _ = ProjectTranslationContext.merge_auto_glossary_on_disk(
+            ws.subtitle_path, None, ws.target_language, [("東京", "东京", "")]
+        )
+        ws.project_context_updated.emit(updated)
+        self.assertEqual(len(wb._glossary_entries), 2)
+        self.assertFalse(wb.has_unsaved_changes())
+        page.resize(651, 604)
+        with patch.object(AutoGlossaryExtractThread, "start", lambda thread: None):
+            wb.extract_terms_now()
+            self._app.processEvents()
+            self.assertGreaterEqual(wb.glossary_table.viewport().height(), wb.glossary_table.rowHeight(0))
+            wb._extract_thread.extracted.emit([], "failed", "fp")
+            wb._extract_thread.finished.emit()
+            info.error.assert_called_once()
+
+    def test_auto_notifications_keep_language_drafts_and_ignore_late_results(self):
+        wb = self._demo_workbench().workbench
+        ws = wb.workspace
+        wb.lang_combo.setCurrentText("英语")
+        wb.background_edit.setPlainText("未保存的背景")
+        updates = []
+        for source, target in (("東京", "东京"), ("大阪", "大阪")):
+            updated, _ = ProjectTranslationContext.merge_auto_glossary_on_disk(
+                ws.subtitle_path, None, ws.target_language, [(source, target, "")]
+            )
+            updates.append(updated)
+        for updated in reversed(updates):
+            ws.project_context_updated.emit(updated)
+        self.assertEqual(wb.background_edit.toPlainText(), "未保存的背景")
+        self.assertTrue(wb.has_unsaved_changes())
+        wb.background_edit.clear()
+        self.assertFalse(wb.has_unsaved_changes())
+        self.assertFalse(wb._glossary_entries)
+        wb.lang_combo.setCurrentText(ws.target_language)
+        self.assertEqual({e.source for e in wb._glossary_entries}, {"SEKAI", "東京", "大阪"})
+
+    def test_short_prompt_dialog_and_stale_sample_rows(self):
+        from PyQt5.QtCore import Qt
+        from app.components.prompt_dialog import PromptDialog
+        page = self._demo_workbench()
+        wb = page.workbench
+        page.resize(650, 604)
+        dialog = PromptDialog(page, subtitle_path=wb.workspace.subtitle_path)
+        self.addCleanup(dialog.close)
+        dialog.setAttribute(Qt.WA_DontShowOnScreen)
+        dialog.show()
+        self._app.processEvents()
+        self.assertFalse(dialog.glossary_edit.geometry().intersects(dialog.dnt_edit.geometry()))
+        self.assertGreater(dialog.form_scroll.verticalScrollBar().maximum(), 0)
+        self.assertEqual(dialog.form_scroll.horizontalScrollBar().maximum(), 0)
+        wb.workspace.model._data["1"]["original_subtitle"] = "other"
+        wb._set_dnt_case(0, False)
+        wb.refresh_stats_only()
+        wb.workspace.model.load_data(json.dumps({"1": {"original_subtitle": "other"}}))
+        wb._fill_dnt_preview_sample()
+        self.assertEqual(wb.dnt_preview_input.text(), "other")
+        wb.dnt_enable_check.setChecked(False)
+        wb.workspace.model.load_data(json.dumps({"1": {"original_subtitle": "other"}, "2": {"original_subtitle": "SEKAI"}}))
+        wb.refresh_stats_only()
+        wb.workspace.model.load_data(json.dumps({"1": {"original_subtitle": "other"}}))
+        wb._fill_glossary_test_sample()
+        self.assertEqual(wb.glossary_test_input.text(), "other")
+
+    def test_workbench_status_banner_dirty_discard_filters_dnt_hits_and_previews(self):
+        from PyQt5.QtCore import Qt
+        from app.components.glossary_workbench import AutoGlossaryExtractThread
+        from app.components.prompt_dialog import PromptDialog
+        from app.view.glossary_interface import GlossaryInterface
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            sub = Path(tmp) / "ux_demo.srt"
+            sub.write_text("1\n00:00:01,000 --> 00:00:02,000\n佐々木さんおはよう\n", encoding="utf-8")
+
+            with patch("app.core.subtitle_processor.translation_state.CACHE_PATH", cache_dir), patch(
+                "app.core.subtitle_processor.translation_context.CACHE_PATH", cache_dir
+            ), patch("app.components.glossary_workbench.InfoBar"):
+                data = {
+                    "1": {"start_time": 1000, "end_time": 2000, "original_subtitle": "佐々木さんおはよう", "translated_subtitle": "傻傻木早安", "review_status": "pending", "edit_origin": "llm"},
+                    "2": {"start_time": 3000, "end_time": 4000, "original_subtitle": "ユナちゃんとProject SEKAIへ", "translated_subtitle": "和优奈去Project SEKAI", "review_status": "pending", "edit_origin": "llm"},
+                    "3": {"start_time": 5000, "end_time": 6000, "original_subtitle": "破滅の刃を読んだ", "translated_subtitle": "", "review_status": "pending", "edit_origin": "llm"},
+                }
+                ws = SubtitleWorkspace(model=SubtitleTableModel(data))
+                ws.subtitle_path = str(sub)
+                ws.target_language = "简体中文"
+
+                ctx, ctx_path = ProjectTranslationContext.load(str(sub))
+                ctx.set_glossary_for_language("简体中文", [
+                    GlossaryEntry("佐々木", "佐佐木", note="男主", status="user_verified"),
+                    GlossaryEntry("ユナ", "优奈", note="女主", status="model_suggested"),
+                    GlossaryEntry("SEKAI", "世界", note="被禁翻遮挡", status="user_verified"),
+                    GlossaryEntry("破滅の刃", "破灭之刃", note="漫画名", status="user_verified"),
+                ])
+                ctx.do_not_translate = [DoNotTranslateEntry("Project SEKAI", note="游戏名")]
+                ctx.save(ctx_path)
+
+                page = GlossaryInterface(workspace=ws)
+                self.addCleanup(page.close)
+                page.setAttribute(Qt.WA_DontShowOnScreen)
+                page.resize(1040, 720)
+                page.show()
+                self._app.processEvents()
+                wb = page.workbench
+
+                # Clean initial state with unfollowed alert on status banner & DNT hit stats
+                self.assertFalse(wb.has_unsaved_changes())
+                self.assertEqual(wb.save_btn.text(), "保存设置")
+                self.assertIn("未遵守 1", wb.scope_status_badge.text())
+                self.assertEqual(wb._dnt_hit_rows.get(0), (1,))
+
+                # Filter pills isolate suggested & unfollowed entries cleanly
+                wb._set_glossary_filter("suggested")
+                self.assertEqual(wb.glossary_table.rowCount(), 1)
+                self.assertEqual(wb.glossary_table.item(0, 1).text(), "ユナ")
+                wb._set_glossary_filter("unfollowed")
+                self.assertEqual(wb.glossary_table.rowCount(), 1)
+                self.assertEqual(wb.glossary_table.item(0, 1).text(), "佐々木")
+                wb._set_glossary_filter("all")
+                self.assertEqual(wb.glossary_table.rowCount(), 4)
+
+                # Live test preview explains DNT precedence & shadowed glossary term
+                wb.glossary_test_input.setText("ユナちゃんとProject SEKAIへ")
+                self.assertIn("ユナ → 优奈", wb.glossary_test_result.text())
+                self.assertIn("禁翻优先锁定", wb.glossary_test_result.text())
+                self.assertIn("SEKAI", wb.glossary_test_result.text())
+
+                # Live DNT preview demystifies placeholders
+                wb.dnt_preview_input.setText("こちらはProject SEKAIです。")
+                self.assertIn("已锁定原样保留", wb.dnt_preview_output.text())
+                self.assertIn("译后自动还原", wb.dnt_preview_output.text())
+
+                # Hit jumps emit explicit labels for both glossary hits and DNT hits
+                located = []
+                page.locate_row_requested.connect(lambda idx, lbl: located.append((idx, lbl)))
+                wb._jump_next_hit(3)
+                wb._jump_next_dnt_hit(0)
+                self.assertEqual(located, [(2, "命中术语：破滅の刃 -> 破灭之刃"), (1, "命中禁翻：Project SEKAI")])
+
+                # Batch confirm upgrades auto-suggested terms, triggers dirty badge, and discard restores
+                wb._confirm_all_suggested()
+                self.assertTrue(wb.has_unsaved_changes())
+                self.assertEqual(wb.save_btn.text(), "保存设置 *")
+                self.assertEqual(wb.scope_status_badge.text(), "未保存")
+                self.assertEqual(wb._status_action_kind, "discard")
+                wb._on_status_action_clicked()
+                self.assertFalse(wb.has_unsaved_changes())
+                self.assertEqual(wb._glossary_entries[1].normalized_status(), "model_suggested")
+
+                # Language mismatch banner offers one-click switch back
+                wb.lang_combo.setCurrentText("英语")
+                self.assertEqual(wb.scope_status_badge.text(), "非当前语言")
+                self.assertEqual(wb._status_action_kind, "switch_lang")
+                wb._on_status_action_clicked()
+                self.assertEqual(wb.lang_combo.currentText(), "简体中文")
+
+                # Extraction progress card shows while running and hides on finish
+                with patch.object(AutoGlossaryExtractThread, "start", lambda self: None):
+                    wb.extract_terms_now()
+                    self.assertFalse(wb.extract_progress_card.isHidden())
+                    self.assertIn("3 条字幕", wb.extract_status_label.text())
+                    wb._extract_thread.finished.emit()
+                    self.assertTrue(wb.extract_progress_card.isHidden())
+
+                # Narrow layout fits both glossary & DNT tables without horizontal overflow
+                page.resize(650, 700)
+                self._app.processEvents()
+                self.assertLessEqual(page.width(), 650)
+                self.assertEqual(wb.glossary_table.horizontalScrollBar().maximum(), 0)
+                wb.pivot.setCurrentItem("dnt")
+                wb._on_tab_changed("dnt")
+                self._app.processEvents()
+                self.assertEqual(wb.dnt_table.horizontalScrollBar().maximum(), 0)
+
+                # PromptDialog reports hidden auto-suggested rules count clearly
+                dlg = PromptDialog(page, subtitle_path=str(sub), target_language="简体中文")
+                self.addCleanup(dlg.close)
+                self.assertIn("1 条自动添加/正则/停用术语", dlg.scope_caption.text())
+
 
 if __name__ == "__main__":
     unittest.main()

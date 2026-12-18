@@ -944,18 +944,20 @@ def find_affected_rows_for_glossary_changes(
     old_sig = _active_glossary_signature(effective_old_glossary)
     new_sig = _active_glossary_signature(effective_new_glossary)
 
-    changed_glossary_items: List[Tuple[str, Any, Optional[str]]] = []
+    changed_glossary_items: List[Tuple[str, Any, Optional[str], str]] = []
     # Added or modified rules
-    for key, (new_tgt, new_note, _new_status, new_item) in new_sig.items():
+    for key, (new_tgt, new_note, new_status, new_item) in new_sig.items():
         old_val = old_sig.get(key)
         if old_val is None:
-            changed_glossary_items.append((f"{key[0]} -> {new_tgt}（新增）", new_item, new_tgt))
+            changed_glossary_items.append((f"{key[0]} -> {new_tgt}（新增）", new_item, new_tgt, "added"))
         elif old_val[0] != new_tgt or old_val[1] != new_note:
-            changed_glossary_items.append((f"{key[0]}：{old_val[0]} -> {new_tgt}", new_item, new_tgt))
+            changed_glossary_items.append((f"{key[0]}：{old_val[0]} -> {new_tgt}", new_item, new_tgt, "modified"))
+        elif old_val[2] == "model_suggested" and new_status == "user_verified" and new_tgt:
+            changed_glossary_items.append((f"{key[0]} -> {new_tgt}（人工确认）", new_item, new_tgt, "confirmed"))
     # Removed or disabled rules
     for key, (old_tgt, _old_note, _old_status, old_item) in old_sig.items():
         if key not in new_sig:
-            changed_glossary_items.append((f"{key[0]} -> {old_tgt}（已停用/删除）", old_item, None))
+            changed_glossary_items.append((f"{key[0]} -> {old_tgt}（已停用/删除）", old_item, None, "removed"))
 
     old_dnt_set = set(_iter_enabled_dnt_rules(effective_old_dnt))
     new_dnt_set = set(_iter_enabled_dnt_rules(effective_new_dnt))
@@ -970,12 +972,13 @@ def find_affected_rows_for_glossary_changes(
         if rev_status == "ignored" or not src:
             continue
         reasons: List[str] = []
-        for label, item, expected_tgt in changed_glossary_items:
+        for label, item, expected_tgt, change in changed_glossary_items:
             matched_old = glossary_entry_matches_text(item, src, dnt_rules=effective_old_dnt)
             matched_new = glossary_entry_matches_text(item, src, dnt_rules=effective_new_dnt)
             if matched_old or matched_new:
-                # If a new/updated target is already satisfied in translation, still skip redundant retranslate unless target changed
-                if expected_tgt and tr and expected_tgt in tr and "新增" in label:
+                if change == "confirmed" and not tr:
+                    continue
+                if change in ("added", "confirmed") and expected_tgt and expected_tgt in tr:
                     continue
                 reasons.append(label)
         if dnt_changed:
