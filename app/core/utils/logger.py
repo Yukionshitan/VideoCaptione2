@@ -1,5 +1,6 @@
 import logging
 import logging.handlers
+import re
 import threading
 from pathlib import Path
 
@@ -9,6 +10,23 @@ from ...config import LOG_LEVEL, LOG_PATH
 
 _HANDLER_LOCK = threading.Lock()
 _SHARED_FILE_HANDLERS: dict[str, logging.Handler] = {}
+
+_CREDENTIAL = re.compile(
+    r"""(?ix)
+    (?P<label>
+        \b(?:authorization|proxy-authorization|x-api-key|api[_\ -]?key|access[_-]?token|refresh[_-]?token)
+        ["']? [\t ]* [:=] [\t ]* ["']? (?:(?:Bearer|Basic)[\t ]+)?
+        | [?&](?:key|token)=
+        | \bBearer[\t ]+
+    ) (?:\[REDACTED\]|[^\s"',;&<>}\]]+)
+    | \b(?:sk-[\w-]{8,}|AIza[\w-]{30,})
+    """
+)
+
+
+def redact_log_text(text: str) -> str:
+    """Apply the same masking to formatted exceptions and previously saved log files."""
+    return _CREDENTIAL.sub(lambda m: (m.group("label") or "") + "[REDACTED]", text)
 
 
 class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
@@ -90,7 +108,7 @@ def setup_logger(
                     self._style._fmt = info_fmt
                 else:
                     self._style._fmt = default_fmt
-                return super().format(record)
+                return redact_log_text(super().format(record))
 
         level_formatter = LevelSpecificFormatter(default_fmt, datefmt=datefmt)
 

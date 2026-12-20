@@ -10,12 +10,13 @@ import time
 
 from app.config import APPDATA_PATH, BIN_PATH, CACHE_PATH, ROOT_PATH
 from app.core.utils.cancellation import check_cancelled, run_process
+from .qwen_session import gpu_session
 
 _GPU_SLOT = RLock()
 
 
 @contextmanager
-def gpu_worker_slot(enabled: bool = True):
+def gpu_worker_slot(enabled: bool = True, *, keep_qwen: bool = False):
     """Serialize local GPU work, including nested verification on the same task thread."""
     if not enabled:
         yield
@@ -24,6 +25,9 @@ def gpu_worker_slot(enabled: bool = True):
         check_cancelled()
     try:
         check_cancelled()
+        if not keep_qwen:
+            # Hand VRAM back before Whisper or the vocal separator allocates a model.
+            gpu_session.close()
         yield
     finally:
         _GPU_SLOT.release()

@@ -574,6 +574,41 @@ def glossary_entry_matches_text(
     )
 
 
+_CHINESE_LANGUAGE = re.compile(r"中文|汉语|漢語|Chinese|^zh(?:$|[-_])", re.I)
+_KANA_IN_TRANSLATION = re.compile(r"[ぁ-ゖァ-ヺーｦ-ﾝゝゞヽヾ]")
+
+
+def has_unprotected_kana(
+    source: str,
+    translation: str,
+    language: str,
+    context=None,
+    *,
+    dnt_rules=None,
+    verified_glossary=None,
+) -> bool:
+    """Check a final or proposed Chinese translation against active project exceptions."""
+    if not _CHINESE_LANGUAGE.search(language or "") or not _KANA_IN_TRANSLATION.search(translation):
+        return False
+    dnt = list(dnt_rules) if dnt_rules is not None else (context.active_do_not_translate() if context else [])
+    if dnt:
+        for span in find_dnt_spans(source, dnt):
+            translation = translation.replace(span.text, "")
+    terms = (
+        list(verified_glossary)
+        if verified_glossary is not None
+        else (context.active_glossary_entries(language, include_suggested=False) if context else [])
+    )
+    for term in terms:
+        if isinstance(term, (tuple, list)) and len(term) >= 2:
+            tgt = str(term[1] or "").strip()
+        else:
+            tgt = str(_attr(term, "target", "") or "").strip()
+        if tgt and tgt in translation and glossary_entry_matches_text(term, source, dnt_rules=dnt):
+            translation = translation.replace(tgt, "")
+    return bool(_KANA_IN_TRANSLATION.search(translation))
+
+
 def glossary_target_satisfied(entry: Any, translated_text: str) -> bool:
     unpacked = _unpack_glossary_entry(entry)
     if unpacked is None:
@@ -856,6 +891,11 @@ def compute_glossary_stats(
         (strip_dnt_spans(src, dnt_rules) if dnt_rules and status != "ignored" else src, tr, status)
         for src, tr, status, _, _ in map(_extract_row_fields, rows or ())
     ]
+    # Reject whole blocks only when no literal or alias occurs anywhere in them.
+    # Actual matching stays row-local, including kana boundaries and regex anchors.
+    block_size = 64
+    blocks = [(start, "\n".join(r[0] for r in parsed_rows[start:start + block_size]))
+              for start in range(0, len(parsed_rows), block_size)]
     stats: List[GlossaryTermStats] = []
     for idx, item in enumerate(entries or ()):
         unpacked = _unpack_glossary_entry(item)
@@ -867,19 +907,23 @@ def compute_glossary_stats(
         if enabled and status != "rejected":
             regex = compile_rule_pattern(src, mode) if mode == "regex" else None
             literals = (src, *_attr(item, "aliases", ()))
-            for row_idx, (row_src, row_tr, rev_status) in enumerate(parsed_rows):
-                if rev_status == "ignored" or not row_src:
+            for start, block in blocks:
+                if mode != "regex" and not any(s and s in block for s in literals):
                     continue
-                if mode == "regex":
-                    matched = regex is not None and regex.search(row_src) is not None
-                else:
-                    matched = _literal_term_matches_in_text(src, row_src) or (
-                        len(literals) > 1 and any(_literal_term_matches_in_text(s, row_src) for s in literals[1:])
-                    )
-                if matched:
-                    hits.append(row_idx)
-                    if row_tr and tgt and tgt not in row_tr:
-                        unfollowed.append(row_idx)
+                for row_idx in range(start, min(start + block_size, len(parsed_rows))):
+                    row_src, row_tr, rev_status = parsed_rows[row_idx]
+                    if rev_status == "ignored" or not row_src:
+                        continue
+                    if mode == "regex":
+                        matched = regex is not None and regex.search(row_src) is not None
+                    else:
+                        matched = _literal_term_matches_in_text(src, row_src) or (
+                            len(literals) > 1 and any(_literal_term_matches_in_text(s, row_src) for s in literals[1:])
+                        )
+                    if matched:
+                        hits.append(row_idx)
+                        if row_tr and tgt and tgt not in row_tr:
+                            unfollowed.append(row_idx)
         stats.append(
             GlossaryTermStats(
                 index=idx,

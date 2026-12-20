@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isolated_app_data  # noqa: F401
 from qt_test_support import application
 
 from PyQt5.QtCore import Qt
@@ -37,6 +38,55 @@ SAMPLE_LOG = (
 
 
 class LogParserTests(unittest.TestCase):
+    def test_provider_401_echo_never_reaches_log_or_copy_errors(self):
+        from app.config import LOG_PATH
+        from app.core.entities import SubtitleConfig, SubtitleTask, TranslatorServiceEnum
+        from app.core.subtitle_processor.translate import OpenAITranslator
+        from app.thread.subtitle_thread import SubtitleThread
+
+        class ProviderError(Exception):
+            status_code = 401
+
+        marker = "OFFLINE_PROVIDER_PRIVATE_TEXT"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "demo.raw.srt"
+            source.write_text("1\n00:00:00,000 --> 00:00:01,000\n明日はどこへ行こうか\n", encoding="utf-8")
+            task = SubtitleTask(
+                subtitle_path=str(source), output_path=str(Path(tmp) / "demo.srt"), need_next_task=False,
+                subtitle_config=SubtitleConfig(
+                    need_translate=True, need_split=False, thread_num=1, subtitle_layout="译文在上",
+                    base_url="https://offline.invalid/v1", api_key="dummy", llm_model="offline",
+                    translator_service=TranslatorServiceEnum.OPENAI, target_language="简体中文", use_cache=False,
+                ),
+            )
+            thread = SubtitleThread(task)
+            errors = []
+            thread.error.connect(errors.append)
+            log = LOG_PATH / "app.log"
+            offset = log.stat().st_size
+            with patch.object(OpenAITranslator, "_call_api", side_effect=ProviderError(marker)), \
+                    patch("httpx.Client.send", side_effect=AssertionError("unexpected network request")):
+                thread.run()
+            self.assertIn("HTTP 401", errors[0])
+            records = log.read_bytes()[offset:].decode("utf-8")
+            self.assertIn("HTTP 401", records)
+            self.assertNotIn(marker, records)
+            view = SimpleNamespace(_entries=parse_log_entries(records), tr=lambda text: text)
+            with patch("app.view.log_interface.QApplication.clipboard") as clipboard, patch("app.view.log_interface.InfoBar"):
+                LogInterface.copy_errors(view)
+            copied = clipboard.return_value.setText.call_args.args[0]
+            self.assertNotIn(marker, copied)
+            self.assertIn("HTTP 401", copied)
+
+    def test_old_log_credentials_masked_on_display(self):
+        entries = parse_log_entries(
+            '2026-12-18 14:30:00 - api - ERROR - {"api_key": "private-one"}\n'
+            "Authorization: Bearer private-two\nhttps://example.invalid/v1?key=private-three&lang=ja\n"
+        )
+        text = "\n".join(entry.text for entry in entries)
+        self.assertNotIn("private-", text)
+        self.assertIn("lang=ja", text)
+
     def test_inline_traceback_with_custom_exception_keeps_next_info_separate(self):
         records = parse_log_entries(
             "2026-12-18 14:30:01 - app-demo - ERROR - Traceback (most recent call last):\n"

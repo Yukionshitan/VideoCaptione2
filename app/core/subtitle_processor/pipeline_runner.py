@@ -747,6 +747,13 @@ class SubtitlePipelineRunner:
                 except OSError as exc:
                     logger.debug("同步 Shadow Verifier segment_id 失败：%s", exc)
 
+            untranslated_rows = [
+                str(i) for i, seg in enumerate(asr_data.segments, 1)
+                if subtitle_config.need_translate and exports_translations
+                and seg.review_status != "ignored" and (seg.text or "").strip()
+                and not (seg.translated_text or "").strip()
+            ]
+            draft = staged or bool(untranslated_rows)
             Path(task.output_path).parent.mkdir(parents=True, exist_ok=True)
             output_snapshots: Dict[Path, Any] = {}
 
@@ -767,6 +774,8 @@ class SubtitlePipelineRunner:
                 on_saved=save_bound_evidence,
                 on_rollback=rollback_output,
             ):
+                if output_path != Path(subtitle_path).resolve():
+                    project_state.check_output_unchanged(output_path)
                 output_snapshots = {
                     path: snapshot_file(path) for path in ASRData.output_files(output_path)
                 }
@@ -778,7 +787,9 @@ class SubtitlePipelineRunner:
                 raw_source = Path(resolve_project_source(subtitle_path, media_path)).resolve()
                 output = output_path
                 if raw_source != output and raw_source.is_file():
-                    project_state.record_reviewed_subtitle(raw_source, output, [seg.segment_id for seg in asr_data.segments])
+                    project_state.record_reviewed_subtitle(
+                        raw_source, output, [seg.segment_id for seg in asr_data.segments], draft=draft,
+                    )
                 try:
                     evidence_track, ev_path = load_project_evidence(subtitle_path, media_path)
                     if (
@@ -836,18 +847,9 @@ class SubtitlePipelineRunner:
                     self.deps.remember_media_fn(str(extra_path), media_path)
                     remember_translation_project(extra_path, subtitle_path, media_path)
 
-            untranslated_rows: List[str] = []
-            if subtitle_config.need_translate and subtitle_config.subtitle_layout != "仅原文":
-                untranslated_rows = [
-                    str(i)
-                    for i, seg in enumerate(asr_data.segments, 1)
-                    if seg.review_status != "ignored"
-                    and (seg.text or "").strip()
-                    and not (seg.translated_text or "").strip()
-                ]
-
-            self._emit_progress(100, "优化完成")
-            logger.info("优化完成")
+            message = "审校草稿已保存" if draft else "优化完成"
+            self._emit_progress(100, message)
+            logger.info(message)
             return PipelineRunResult(
                 video_path=task.video_path,
                 output_path=task.output_path,

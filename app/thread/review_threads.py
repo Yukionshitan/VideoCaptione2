@@ -14,6 +14,7 @@ from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from app.core.entities import SubtitleConfig
 from app.core.subtitle_processor import agent_reviewer, review_assistant
+from app.core.subtitle_processor.semantic_review import scan_subtitles
 from app.core.subtitle_processor.agent_review.packer import (
     finalize_managed_cli_pack,
     managed_cli_pack_root,
@@ -24,6 +25,38 @@ from app.core.utils.logger import setup_logger
 from app.thread.cancellable_thread import CancellableThread, cancellable_run
 
 logger = setup_logger("review_threads")
+
+
+class SemanticScanThread(CancellableThread):
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+    def __init__(self, rows, *, language, context, readings, config, previous=None,
+                 cache_scope=None, stretched_words=None):
+        super().__init__()
+        self.rows = rows
+        self.language = language
+        self.context = context
+        self.readings = readings
+        self.previous = previous
+        self.cache_scope = cache_scope
+        self.stretched_words = stretched_words
+        self.config = config
+
+    @cancellable_run
+    def run(self):
+        try:
+            report = scan_subtitles(
+                self.rows, language=self.language, context=self.context, readings=self.readings,
+                previous=self.previous, cache_scope=self.cache_scope, stretched_words=self.stretched_words,
+                config=self.config, stop_event=self.cancel_token.event, progress=self.progress.emit,
+            )
+            check_cancelled()
+            self.finished.emit(report)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))
 
 
 class AgentPackExportThread(CancellableThread):
@@ -512,7 +545,8 @@ class ShadowVerifierJobs(QObject):
             key = ws.project_service.shadow_input_key()
             if self.worker is not None and self._requested == key:
                 return
-            if not force and key == self._loaded:
+            pending = getattr(ws.shadow_report, "telemetry", {}).get("secondary_pending")
+            if not force and key == self._loaded and not pending:
                 return
             if self._loaded and self._loaded != key and ws.shadow_report is not None:
                 ws.set_shadow_report(None)

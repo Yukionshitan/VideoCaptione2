@@ -395,7 +395,7 @@ class Jur961AccuracyAndFusionTests(unittest.TestCase):
             dismissed_review_ids=set(),
         )
         view = SimpleNamespace(model=model, workspace=ws)
-        self.assertEqual(_unresolved_high_risk_rows(view), [1, 3])
+        self.assertEqual(_unresolved_high_risk_rows(view), [1, 2, 3])
 
     def test_auto_glossary_extraction_and_state_orphan_pruning(self):
         sample_lines = [

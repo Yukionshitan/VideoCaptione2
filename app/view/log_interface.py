@@ -30,6 +30,7 @@ from qfluentwidgets import (
 )
 
 from app.config import LOG_PATH
+from app.core.utils.logger import redact_log_text
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     DesignTokens,
@@ -80,7 +81,7 @@ def parse_log_entries(raw_text: str) -> List[LogEntry]:
     entries: List[Tuple[str, List[str]]] = []
     in_traceback = False
 
-    lines = raw_text.splitlines()
+    lines = redact_log_text(raw_text).splitlines()
     for index, line in enumerate(lines):
         header_match = _LOG_HEADER_RE.match(line)
         if header_match:

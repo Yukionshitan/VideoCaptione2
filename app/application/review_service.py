@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from app.application.subtitle_edit_service import SubtitleEditService
@@ -31,8 +32,10 @@ from app.core.subtitle_processor.review_policy import (
     CATEGORY_RECOGNITION,
     CATEGORY_TRANSLATION,
     ReviewQueueItem,
+    review_sort_key,
 )
 from app.core.subtitle_processor.review_queue import build_review_queue
+from app.core.subtitle_processor.semantic_review import semantic_items
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_workspace import SubtitleWorkspace
 
@@ -100,6 +103,13 @@ class ReviewService:
                 for it in items
                 if it.category in SOURCE_REVIEW_CATEGORIES or it.source in ("gap", "verifier")
             ]
+        if self.workspace.semantic_report is not None:
+            items.extend(semantic_items(
+                self.workspace.semantic_report, self.model._data,
+                self.workspace.effective_target_language() or "简体中文", self.workspace.dismissed_review_ids,
+                context=self.workspace.active_project_context,
+            ))
+            items.sort(key=review_sort_key)
         if scope == "translation":
             return [
                 it
@@ -227,8 +237,10 @@ class ReviewService:
         project_id: str,
         target_language: str,
         current_alert_keys: Dict[str, str],
+        pack_dir: Optional[Path] = None,
         auto_apply_confidences: Sequence[str] = ("high",),
         allow_destructive_on_user_edited: bool = False,
+        allow_protected_semantic: bool = False,
     ) -> AgentApplyOutcome:
         """Apply an `AgentDecisionBundle` through `SubtitleWorkspace` with full undo snapshot."""
         new_data, remaining_gaps, updated_gap_records, summary = apply_agent_decisions_to_model_data(
@@ -240,12 +252,16 @@ class ReviewService:
             dismissed_ids=self.workspace.dismissed_review_ids,
             current_alert_keys=current_alert_keys,
             target_language=target_language,
+            project_context=self.workspace.active_project_context,
             auto_apply_confidences=auto_apply_confidences,
             allow_destructive_on_user_edited=allow_destructive_on_user_edited,
+            allow_protected_semantic=allow_protected_semantic,
         )
 
         for advice in summary.advisories.values():
             advice["project_id"] = project_id
+            if pack_dir is not None:
+                advice["pack_dir"] = pack_dir
 
         advisories_changed = any(
             self.workspace.agent_advisories.get(iid) != adv for iid, adv in summary.advisories.items()

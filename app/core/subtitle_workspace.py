@@ -110,6 +110,7 @@ class SubtitleWorkspace(QObject):
         self.dismissed_review_ids: Set[str] = set()
         self.pending_synthesis: Optional[Tuple[str, str]] = None
         self.work_output_path: Optional[str] = None
+        self.output_status = ""
         self.publish_output_path: Optional[str] = None
         self.batch_review_file_path: Optional[str] = None
         self.base_prompt_text: str = ""
@@ -119,6 +120,7 @@ class SubtitleWorkspace(QObject):
         self.last_agent_pack_dir: Optional[str] = None
         self.agent_session_id = uuid4().hex
         self.agent_advisories: dict[str, dict] = {}
+        self.semantic_report = None
         self.agent_undo_snapshot: Optional[dict] = None
         self.project_generation = 0
         self.replacing_project_rows = False
@@ -513,6 +515,7 @@ class SubtitleWorkspace(QObject):
         self.last_agent_pack_dir = None
         self.agent_session_id = uuid4().hex
         self.agent_advisories.clear()
+        self.semantic_report = None
         self.agent_undo_snapshot = None
         self._segment_index.clear()
         self._source_revisions.clear()

@@ -224,11 +224,17 @@ def agent_live_row_key(model_data: dict, by_id: dict, item: dict) -> Optional[st
     return key
 
 
+def requires_review_audio(item: dict) -> bool:
+    return bool(item.get("review_with_audio") or item.get("source") == "semantic"
+                or any(iid.startswith("semantic:") for iid in item.get("alert_ids") or [item["item_id"]]))
+
+
 def agent_alerts_match(item: dict, current_keys: Dict[str, str]) -> bool:
     expected = item.get("alert_keys", {})
+    require_live = requires_review_audio(item)
     for iid in item.get("alert_ids") or [item["item_id"]]:
-        if iid.startswith("tr-fail:"):
-            if iid not in expected or expected[iid] != current_keys.get(iid):
+        if require_live or iid.startswith("tr-fail:"):
+            if iid not in expected or iid not in current_keys or expected[iid] != current_keys[iid]:
                 return False
         elif iid in expected and iid in current_keys and expected[iid] != current_keys[iid]:
             return False
@@ -267,6 +273,9 @@ class AgentPackItem:
     audio_metrics: Dict[str, Any] = field(default_factory=dict)
     audio_error: str = ""
     explicitly_selected: bool = False
+    review_with_audio: bool = False
+    review_context_hash: Optional[str] = None
+    audio_sha256: str = ""
 
     @property
     def audio_span(self) -> Tuple[int, int]:
@@ -310,6 +319,9 @@ class AgentPackItem:
             "audio_metrics": self.audio_metrics,
             **({"audio_error": self.audio_error} if self.audio_error else {}),
             "explicitly_selected": self.explicitly_selected,
+            "review_with_audio": self.review_with_audio,
+            "review_context_hash": self.review_context_hash,
+            "audio_sha256": self.audio_sha256,
         }
 
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
+from functools import lru_cache
+from itertools import accumulate
 import hashlib
 import json
 import re
@@ -19,12 +21,14 @@ from app.core.bk_asr.asr_verifier import (
 from app.core.bk_asr.hallucination_audit import VerificationRegion, shares_verification_span
 from app.core.bk_asr.hallucination_phrases import has_garbled_unicode, looks_looping, normalize
 from app.core.bk_asr.gap_verifier import (
+    SHORT_BACKCHANNEL_READINGS,
     TIER_AGREED,
     TIER_DISPUTED,
     WHISPER_OUTRO_RE,
     infer_tier,
 )
 from app.core.subtitle_processor.errors import stage_display_name
+from app.core.subtitle_processor.subtitle_cleaner import is_nonverbal
 from app.core.subtitle_processor.review_policy import (
     CATEGORY_ALIGNMENT, CATEGORY_MISSING, CATEGORY_RECOGNITION, CATEGORY_TRANSLATION,
     PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_MEDIUM, PRIORITY_ORDER,
@@ -36,6 +40,7 @@ from app.core.subtitle_processor.translation_alignment import is_failed_translat
 
 # Overlong single cues (>= 7s) are noticeable even without understanding Japanese.
 LONG_REVIEW_GAP_MS = 30_000
+_EVIDENCE_TOLERANCE_MS = 300
 OVERLONG_DISPLAY_MS = 10_000
 EXTREME_OVERLONG_DISPLAY_MS = 20_000
 # Heuristic acoustic-vs-text mismatch bounds (zero-cost cues where a listener hears an instant mismatch)
@@ -50,6 +55,43 @@ _OVERLONG_GREETING_RE = re.compile(
     r"おはようございます|さようなら|ありがとうございました)[。！？?!…\s]*$"
 )
 _REPETITION_NOTE_HINT_RE = re.compile(r"连续重复|单句内出现连续重复|符号/长音循环")
+_CONSECUTIVE_REP_ONLY_RE = re.compile(r"^连续重复\s+\d+\s+次，疑似语音识别幻觉/循环")
+_SHORT_PANTING_RE = re.compile(r"^[あぁいぃうぅえぇおぉはふっんー]+$")
+
+
+# Only immutable text checks are shared between refreshes. Timing, dismissals,
+# confidence, translation, and row ownership are always evaluated on the live data.
+@lru_cache(maxsize=4096)
+def _has_language_anomaly(text: str) -> bool:
+    return bool(
+        has_garbled_unicode(text)
+        or _STRICT_FOREIGN_SCRIPT_RE.search(text)
+        or (_JA_SCRIPT_CHECK_RE.search(text) and _MIXED_LATIN_GIBBERISH_RE.search(text))
+        or re.fullmatch(r"\d+[a-z]{2,}", text)
+    )
+
+
+@lru_cache(maxsize=4096)
+def _has_inline_loop(text: str) -> bool:
+    return bool(_INLINE_REPEAT_RE.search(text)) or looks_looping(text)
+
+
+def _is_low_value_backchannel_repetition(orig: str, note: str, corr: str, dur_ms: int) -> bool:
+    """True when a short (<5s) backchannel/panting cue is flagged solely for consecutive repetition."""
+    if corr or dur_ms >= 5000:
+        return False
+    note_lines = [line.strip() for line in (note or "").splitlines() if line.strip()]
+    if not note_lines or not all(_CONSECUTIVE_REP_ONLY_RE.search(line) for line in note_lines):
+        return False
+    norm = normalize(orig or "")
+    if not norm or len(norm) > 4:
+        return False
+    return (
+        norm in SHORT_BACKCHANNEL_READINGS
+        or norm in _COMMON_BACKCHANNEL_NORMS
+        or is_nonverbal(orig)
+        or bool(_SHORT_PANTING_RE.fullmatch(norm))
+    )
 _AXIS_LABELS = {
     "acoustic": "声学",
     "timing": "时序",
@@ -124,6 +166,8 @@ def _review_timing_signals(model_data, evidence):
         row = model_data[str(row_idx + 1)]
         if ev.segment_id and row.get("segment_id") != ev.segment_id:
             continue
+        if not _matches_evidence_row(ev, row, bound=bool(ev.segment_id)):
+            continue
         word = normalize(ev.primary_text or "")
         if not word or word not in normalize(row.get("original_subtitle") or ""):
             continue
@@ -152,7 +196,8 @@ def _repetition_regions(model_data, collapsed, stretched, run_id):
             label, reading = "句首重复", prefix
             reason, issue = "repeated_prefix_with_timing_collapse", "collapsed_word_timing"
             why = f"多种不同句子都以「{prefix}」开头，其中 {hits} 行的词时间戳挤在一起。"
-        elif count >= 4 and len(indices & stretched) >= 2 and end - start >= 12000:
+        elif (count >= 4 and len(indices & stretched) >= 2 and end - start >= 12000
+              and repeated not in _COMMON_BACKCHANNEL_NORMS):
             # Include a variant only when the whole run shares the same translation.
             if count != len(group):
                 translations = {normalize(model_data[str(i + 1)].get("translated_subtitle") or "") for i in indices}
@@ -199,20 +244,49 @@ def _repetition_regions(model_data, collapsed, stretched, run_id):
     yield from make_region(group)
 
 
-def verification_region_items(regions, model_data, dismissed_ids):
+class _RowTimeIndex:
+    """Narrow a time query to possible matches, including nested and unsorted cues."""
+
+    def __init__(self, data):
+        self.rows = [(key, row) for key, row in data.items() if key.isdigit()
+                     and row.get("start_time") is not None and row.get("end_time") is not None]
+        self.order = sorted(range(len(self.rows)), key=lambda i: int(self.rows[i][1]["start_time"]))
+        self.starts = [int(self.rows[i][1]["start_time"]) for i in self.order]
+        self.max_ends = list(accumulate((int(self.rows[i][1]["end_time"]) for i in self.order), max))
+
+    def candidates(self, start, end):
+        # A long earlier cue may end after a later one. Prefix maxima keep it in range.
+        left = bisect_left(self.max_ends, start)
+        right = bisect_right(self.starts, end)
+        for pos in sorted(self.order[left:right]):  # Preserve table order in region fingerprints.
+            if int(self.rows[pos][1]["end_time"]) >= start:
+                yield self.rows[pos]
+
+
+def verification_region_items(regions, model_data, dismissed_ids, *, index=None, matched_rows=None):
     if not regions or not model_data:
         return
-    rows = [(int(key) - 1, row.get("segment_id") or "", int(row["start_time"]), int(row["end_time"]),
-             (row.get("original_subtitle") or "").strip())
-            for key, row in model_data.items() if key.isdigit() and row.get("review_status") != "ignored"
-            and row.get("start_time") is not None and row.get("end_time") is not None]
+    index = index or _RowTimeIndex(model_data)
     for region in regions:
-        members = tuple(m for m in rows if shares_verification_span(m[2], m[3], region.start_ms, region.end_ms))
+        members = tuple(
+            (int(key) - 1, row.get("segment_id") or "", int(row["start_time"]), int(row["end_time"]),
+             (row.get("original_subtitle") or "").strip())
+            for key, row in index.candidates(region.start_ms, region.end_ms)
+            if row.get("review_status") != "ignored"
+            and shares_verification_span(int(row["start_time"]), int(row["end_time"]), region.start_ms, region.end_ms)
+        )
+        if matched_rows is not None:
+            # Fusion uses the acoustic evidence even if the region card itself is suppressed.
+            matched_rows.update(m[0] for m in members)
         reason = ("请连听整段，再逐行核对下列字幕。" if members else
                   "当前没有对应的有效字幕行，可试听原声并标记已核查。")
         if region.shared:
             reason = "两份识别读数有相同字句：" + "、".join(region.shared) + "。 " + reason
-        if region.reason == "cue_mapping_mismatch":
+        if region.reason == "weak_repeated_short":
+            if len(members) < 3 or any(normalize(m[4]) != normalize(region.original.split(" / ")[0]) for m in members):
+                continue
+            reason += " 短句连续重复，词置信度与声学信号偏弱，且独立复听为空或与原文不符。"
+        elif region.reason == "cue_mapping_mismatch":
             reason += " 本段复读与字幕边界未能对齐。"
         elif region.issue == "looping_reading":
             reason += " 核验读数出现循环，无法确认原文。"
@@ -235,14 +309,14 @@ def verification_region_items(regions, model_data, dismissed_ids):
             candidate_b_label=f"{engine} 核验".strip(), candidate_b_text=region.verification,
         )
         item.dismissal_key = _review_dismissal_key(item, {}, "", "")
-        item.is_dismissed = item.dismissal_key in dismissed_ids
+        item.is_dismissed = item.dismissal_key in dismissed_ids or item.item_id in dismissed_ids
         yield item
 
 
 def _fuse_row_review_items(
     items: List[ReviewQueueItem],
     model_data: Dict[str, dict],
-    verification_regions: Sequence[VerificationRegion] = (),
+    region_rows: set[int],
 ) -> List[ReviewQueueItem]:
     """Apply 4-axis orthogonal signal fusion and per-row ASR deduplication.
 
@@ -265,12 +339,6 @@ def _fuse_row_review_items(
         else:
             by_row.setdefault(item.row_index, []).append(item)
 
-    vr_spans = [
-        (int(r.start_ms), int(r.end_ms))
-        for r in (verification_regions or ())
-        if getattr(r, "end_ms", 0) > getattr(r, "start_ms", 0)
-    ]
-
     fused: List[ReviewQueueItem] = list(rowless)
     for row_idx, row_items in by_row.items():
         tr_items = [it for it in row_items if it.category == CATEGORY_TRANSLATION]
@@ -292,7 +360,7 @@ def _fuse_row_review_items(
         )
 
         axes = {"acoustic": 0, "timing": 0, "semantic": 0, "repetition": 0}
-        if any(shares_verification_span(row_start, row_end, vs, ve) for vs, ve in vr_spans):
+        if row_idx in region_rows:
             axes["acoustic"] = 3
 
         for it in row_items:
@@ -443,6 +511,32 @@ def _fuse_row_review_items(
     return fused
 
 
+def _matches_evidence_row(ev, row, *, bound):
+    """Resolve a point or slightly retimed cue without transferring evidence to a neighbour."""
+    start, end = int(row["start_time"]), int(row["end_time"])
+    if ev.end_ms < ev.start_ms or end <= start:
+        return False
+    if ev.end_ms < start - _EVIDENCE_TOLERANCE_MS or ev.start_ms > end + _EVIDENCE_TOLERANCE_MS:
+        return False
+    ids = set(getattr(ev, "source_word_ids", ()) or ())
+    words = set(row.get("source_word_ids") or ())
+    if ids and words and not ids.issubset(words):
+        return False
+    if bound and ev.start_ms < ev.end_ms and start < ev.end_ms and ev.start_ms < end:
+        return True
+    if ev.start_ms < start - _EVIDENCE_TOLERANCE_MS or ev.end_ms > end + _EVIDENCE_TOLERANCE_MS:
+        return False
+    text = normalize(ev.primary_text or "")
+    current = normalize(row.get("original_subtitle") or "")
+    if text and text not in current:
+        return False
+    if ids and words:
+        return True
+    if not text:
+        return bound and start <= ev.start_ms <= ev.end_ms <= end
+    return bound or text == current or ev.error_category == CATEGORY_ALIGNMENT
+
+
 def build_review_queue(
     model_data: Dict[str, dict],
     *,
@@ -538,14 +632,23 @@ def build_review_queue(
             iid = f"tr-note:{sid or key}"
             cand_a_label = "原始 ASR 原文" if corr else ""
             cand_b_label = "AI 校正建议原文" if corr else ""
+            low_value_rep = _is_low_value_backchannel_repetition(orig, note, corr, max(0, end_ms - start_ms))
             items.append(
                 ReviewQueueItem(
                     item_id=iid,
                     source="translation",
                     category=CATEGORY_TRANSLATION,
-                    priority=PRIORITY_HIGH,
-                    title=f"第 {row_idx + 1} 行 · 需复核译文",
-                    plain_reason=f"复核提示：{note}。对照前后中文语境读一遍，顺畅可点「标记已复核」，别扭可点「重听」或「重新翻译」。",
+                    priority=PRIORITY_LOW if low_value_rep else PRIORITY_HIGH,
+                    title=(
+                        f"第 {row_idx + 1} 行 · 短应答/语气词重复（低风险）"
+                        if low_value_rep
+                        else f"第 {row_idx + 1} 行 · 需复核译文"
+                    ),
+                    plain_reason=(
+                        f"复核提示：{note}。短促应答或喘息声通常无需优先重听，如需精修可展开低优先项处理。"
+                        if low_value_rep
+                        else f"复核提示：{note}。对照前后中文语境读一遍，顺畅可点「标记已复核」，别扭可点「重听」或「重新翻译」。"
+                    ),
                     start_ms=start_ms,
                     end_ms=end_ms,
                     row_index=row_idx,
@@ -557,7 +660,7 @@ def build_review_queue(
                     candidate_b_label=cand_b_label,
                     candidate_b_text=corr,
                     is_dismissed=iid in dismissed,
-                    meta_badges=["需复核"] + (["有校正原文"] if corr else []),
+                    meta_badges=(["语气词重复"] if low_value_rep else (["需复核"] + (["有校正原文"] if corr else []))),
                 )
             )
         elif corr:
@@ -677,6 +780,7 @@ def build_review_queue(
         )
 
     # 3. Shadow ASRVerifier evidence (strictly read-only diagnostic records)
+    time_index = None
     if shadow_report is not None:
         evidence = getattr(shadow_report, "evidence", ()) or ()
         long_gaps, stretched_rows = _review_timing_signals(model_data or {}, evidence)
@@ -706,15 +810,31 @@ def build_review_queue(
                 row_idx = rows_by_id.get(ev.segment_id, -1)
                 if row_idx >= 0:
                     row = model_data[str(row_idx + 1)]
-                    if int(row["start_time"]) < ev.end_ms and ev.start_ms < int(row["end_time"]):
+                    if _matches_evidence_row(ev, row, bound=True):
                         row_dict = row
                     else:
                         row_idx = -1
             else:
                 basis = (ev.start_ms, ev.end_ms, (ev.primary_text or "").strip())
                 row_idx = rows_by_span_text.get(basis, -1)
+                if row_idx >= 0 and not _matches_evidence_row(ev, model_data[str(row_idx + 1)], bound=False):
+                    row_idx = -1
+                if basis not in rows_by_span_text:
+                    # Count ignored rows too, so adjacent identical cues remain ambiguous.
+                    if time_index is None:
+                        time_index = _RowTimeIndex(model_data)
+                    for key, candidate in time_index.candidates(
+                        ev.start_ms - _EVIDENCE_TOLERANCE_MS, ev.end_ms + _EVIDENCE_TOLERANCE_MS,
+                    ):
+                        if _matches_evidence_row(ev, candidate, bound=False):
+                            if row_idx >= 0:
+                                row_idx = -1  # Two matches already prove ambiguity.
+                                break
+                            row_idx = int(key) - 1
                 if row_idx >= 0:
                     row_dict = model_data[str(row_idx + 1)]
+                    if row_dict.get("review_status") == "ignored":
+                        continue
             if (
                 row_dict is not None
                 and ev.error_category == CATEGORY_RECOGNITION
@@ -749,7 +869,9 @@ def build_review_queue(
             if row_idx < 0 and ev.error_category == CATEGORY_ALIGNMENT and priority == PRIORITY_LOW:
                 continue
             start_ms, end_ms = int(ev.start_ms), int(ev.end_ms)
-            if idx in stretched_rows:
+            if row_dict and end_ms <= start_ms:
+                start_ms, end_ms = int(row_dict["start_time"]), int(row_dict["end_time"])
+            if idx in stretched_rows and "stretched_span_contains_additional_speech" not in ev.reason_codes:
                 start_ms, end_ms = int(row_dict["start_time"]), int(row_dict["end_time"])
                 priority, title = PRIORITY_HIGH, "字幕停留过长，短词时间戳异常"
                 plain = (f"整行停留 {(end_ms - start_ms) / 1000:.1f} 秒，其中「{ev.primary_text}」"
@@ -835,18 +957,13 @@ def build_review_queue(
         end_ms = int(seg.get("end_time", start_ms))
         dur_ms = max(0, end_ms - start_ms)
         dur_s = dur_ms / 1000.0
-        n_chars = effective_char_count(orig)
-        translated_chars = effective_char_count(trans)
+        n_chars = effective_char_count(orig) if dur_ms <= SHORT_CUE_MAX_MS or dur_ms >= LONG_CUE_MIN_MS else 0
+        translated_chars = effective_char_count(trans) if 0 < dur_ms < 300 else 0
         unreadable_flash = (0 < dur_ms < 300 and translated_chars >= 5 and translated_chars > 20 * dur_s)
         sid = str(seg.get("segment_id") or "")
 
         # Hard red-line: any non-Japanese foreign script, garbled Unicode, or mixed Latin gibberish
-        if row_idx not in flagged_lang_rows and (
-            has_garbled_unicode(orig)
-            or _STRICT_FOREIGN_SCRIPT_RE.search(orig)
-            or (_JA_SCRIPT_CHECK_RE.search(orig) and _MIXED_LATIN_GIBBERISH_RE.search(orig))
-            or re.fullmatch(r"\d+[a-z]{2,}", orig)
-        ):
+        if row_idx not in flagged_lang_rows and _has_language_anomaly(orig):
             iid = f"heur-lang:{sid or key}"
             items.append(
                 ReviewQueueItem(
@@ -873,9 +990,7 @@ def build_review_queue(
         is_known_outro = bool(WHISPER_OUTRO_RE.search(orig)) or (
             dur_ms >= 7000 and bool(_OVERLONG_GREETING_RE.match(orig))
         )
-        is_inline_loop = row_idx not in rep_noted_rows and (
-            bool(_INLINE_REPEAT_RE.search(orig)) or looks_looping(orig)
-        )
+        is_inline_loop = row_idx not in rep_noted_rows and _has_inline_loop(orig)
         if row_idx not in flagged_recog_rows and (is_known_outro or is_inline_loop):
             iid = f"heur-halluc:{sid or key}"
             items.append(
@@ -950,7 +1065,11 @@ def build_review_queue(
                 )
             )
 
-    items = _fuse_row_review_items(items, model_data or {}, verification_regions)
+    region_rows = set()
+    region_items = list(verification_region_items(
+        verification_regions, model_data, dismissed, index=time_index, matched_rows=region_rows,
+    ))
+    items = _fuse_row_review_items(items, model_data or {}, region_rows)
 
     if shadow_report is not None:
         items.extend(_repetition_regions(
@@ -962,6 +1081,6 @@ def build_review_queue(
         item.dismissal_key = _review_dismissal_key(item, row, error_revision, audio_hash)
         item.is_dismissed |= item.dismissal_key in dismissed
 
-    items.extend(verification_region_items(verification_regions, model_data, dismissed))
+    items.extend(region_items)
     items.sort(key=review_sort_key)
     return items

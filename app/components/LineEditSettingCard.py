@@ -1,6 +1,27 @@
 from PyQt5.QtCore import Qt, pyqtSignal
-from qfluentwidgets import SettingCard, LineEdit, PasswordLineEdit
+from qfluentwidgets import FluentIcon as FIF, SettingCard, LineEdit, PasswordLineEdit
 from qfluentwidgets.common.config import ConfigItem, qconfig
+
+
+class _ApiKeyEdit(PasswordLineEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # Replace PasswordLineEdit's press-and-hold filter with a click toggle.
+        self.viewButton.removeEventFilter(self)
+        self.viewButton.setCheckable(True)
+        self.viewButton.toggled.connect(self._set_visible)
+        self._set_visible(False)
+
+    def _set_visible(self, visible: bool):
+        self.setPasswordVisible(visible)
+        self.viewButton.setIcon(FIF.HIDE if visible else FIF.VIEW)
+        label = self.tr("隐藏 API Key") if visible else self.tr("显示 API Key")
+        self.viewButton.setToolTip(label)
+        self.viewButton.setAccessibleName(label)
+
+    def hideEvent(self, event):
+        self.viewButton.setChecked(False)
+        super().hideEvent(event)
 
 
 class LineEditSettingCard(SettingCard):
@@ -22,7 +43,7 @@ class LineEditSettingCard(SettingCard):
 
         self.configItem = configItem
 
-        self.lineEdit = (PasswordLineEdit if password else LineEdit)(self)
+        self.lineEdit = (_ApiKeyEdit if password else LineEdit)(self)
         self.lineEdit.setPlaceholderText(placeholder)
         self.hBoxLayout.addWidget(self.lineEdit, 1, Qt.AlignRight)
         self.hBoxLayout.addSpacing(16)

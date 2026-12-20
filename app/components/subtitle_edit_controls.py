@@ -1,6 +1,7 @@
 """Shared find, timeline and export controls for the subtitle editors."""
 
 import re
+from dataclasses import dataclass
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence
@@ -8,6 +9,9 @@ from PyQt5.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QInputDialog, QMe
 from qfluentwidgets import CaptionLabel, ComboBox, LineEdit, InfoBar, PushButton
 
 from app.common.config import cfg
+from app.core.bk_asr.asr_data import ASRDataSeg
+from app.core.subtitle_processor.semantic_review import semantic_coverage
+from app.core.subtitle_processor.translation_alignment import is_high_risk_correction_note
 from app.core.bk_asr.gap_verifier import WHISPER_OUTRO_RE
 from app.core.subtitle_processor.review_assistant import _OVERLONG_GREETING_RE, verification_region_items
 
@@ -168,7 +172,7 @@ def confirm_batch_subtitle_delete(view, rows):
 
 
 def _unresolved_high_risk_rows(view) -> list[int]:
-    """Return active non-frozen row indices with unresolved verification divergence or residual hallucination."""
+    """Return active row indices with unresolved verification divergence or residual hallucination."""
     data = getattr(getattr(view, "model", None), "_data", None) or {}
     if not data:
         return []
@@ -185,7 +189,7 @@ def _unresolved_high_risk_rows(view) -> list[int]:
     for item in verification_region_items(regions, data, dismissed):
         if item.is_dismissed:
             continue
-        for row_idx in item.live_region_rows(data):
+        for row_idx in item.live_region_rows(data, include_frozen=True):
             if data[str(row_idx + 1)].get("edit_origin") != "user_edited":
                 risky.add(row_idx)
 
@@ -193,7 +197,7 @@ def _unresolved_high_risk_rows(view) -> list[int]:
         if not key.isdigit():
             continue
         status = seg.get("review_status")
-        if status in ("ignored", "frozen") or seg.get("edit_origin") == "user_edited":
+        if status == "ignored" or seg.get("edit_origin") == "user_edited":
             continue
         orig = (seg.get("original_subtitle") or "").strip()
         if not orig:
@@ -207,70 +211,143 @@ def _unresolved_high_risk_rows(view) -> list[int]:
     return sorted(risky)
 
 
-def confirm_subtitle_output(view, *, all_layouts=False):
+@dataclass(frozen=True)
+class OutputReviewSummary:
+    missing: tuple
+    stale: tuple
+    unverified: tuple
+    risks: tuple
+    covered: int
+    total: int
+
+    def describe(self):
+        status = "翻译完成" if not (self.missing or self.stale) else "翻译未完成"
+        suffix = "（未完成，可继续体检）" if self.covered < self.total else ""
+        return (
+            f"{status} · 缺译 {len(self.missing)} 行，过期 {len(self.stale)} 行\n"
+            f"原文未核实 · {len(self.unverified)} 行\n"
+            f"高风险证据未处理 · {len(self.risks)} 项\n"
+            f"语义体检覆盖 · {self.covered}/{self.total} 行{suffix}"
+        )
+
+
+def output_review_summary(view):
+    data, ws = view.model._data, view.workspace
+    missing, stale, unverified = [], [], []
+    for key, row in data.items():
+        if row.get("review_status") == "ignored":
+            continue
+        i = int(key) - 1
+        src, tr = row.get("original_subtitle") or "", row.get("translated_subtitle") or ""
+        if src.strip() and not tr.strip():
+            missing.append(i)
+        seg = ASRDataSeg(src, row["start_time"], row["end_time"], tr,
+                         **{k: row.get(k) or "" for k in (
+                             "translation_basis", "basis_text", "basis_text_hash", "basis_status", "corrected_text")})
+        if seg.has_stale_translation:
+            stale.append(i)
+        if ((seg.translation_basis == "proposed_correction" and row.get("correction_decision") != "accepted")
+                or is_high_risk_correction_note(row.get("translation_note"))):
+            unverified.append(i)
+
+    service = getattr(ws, "review_service", None)
+    # Include both review tabs, not just the current visible/filter-selected rows.
+    risks = []
+    if service is not None:
+        for item in service.build_queue(scope="all"):
+            if item.is_dismissed or item.priority != "high":
+                continue
+            if item.is_verification_region:
+                members = item.live_region_rows(data, include_frozen=True)
+                if not members:
+                    continue
+                index = members[0]
+            else:
+                index = item.row_index
+            if index < 0:
+                # The source queue may be hidden in the translation-only editor.
+                index = min((int(k) - 1 for k, r in data.items() if r.get("review_status") != "ignored"),
+                            default=-1, key=lambda n: abs(data[str(n + 1)]["start_time"] - item.start_ms))
+            risks.append((index, item.item_id))
+    else:
+        risks = [(i, "") for i in _unresolved_high_risk_rows(view)]
+    lang = ws.effective_target_language() if hasattr(ws, "effective_target_language") else ""
+    covered, total = semantic_coverage(getattr(ws, "semantic_report", None), data.values(),
+                                       lang or "简体中文", getattr(ws, "active_project_context", None))
+    return OutputReviewSummary(tuple(missing), tuple(stale), tuple(unverified), tuple(risks), covered, total)
+
+
+def _jump_to_risk(view, summary):
+    rows = summary.stale or summary.missing or summary.unverified
+    if not rows and summary.risks:
+        row, item_id = summary.risks[0]
+        if hasattr(view, "_set_queue_filter"):
+            view._set_queue_filter("all")
+            for i, it in enumerate(view._visible_items):
+                if it.item_id == item_id:
+                    view.queue_table.selectRow(i)
+                    return
+        rows = [row] if row >= 0 else []
+    if not rows:
+        return
+    table = getattr(view, "subtitle_table", None)
+    if table is not None:
+        if table.isHidden() and hasattr(view, "_toggle_subtitle_table_visible"):
+            view._toggle_subtitle_table_visible()
+        index = view.model.index(rows[0], 2)
+        table.setCurrentIndex(index)
+        table.scrollTo(index)
+
+
+def confirm_subtitle_output(view, *, all_layouts=False, main_output=False):
     layout = cfg.subtitle_layout.value
+    task_config = getattr(view.workspace.task, "subtitle_config", None)
+    if main_output and cfg.export_all_layouts.value and getattr(task_config, "need_translate", False):
+        all_layouts = True
     if not all_layouts and layout == "仅原文":
         return True
-    data = view.model._data
-    task_config = getattr(view.workspace.task, "subtitle_config", None)
-    has_translation = any((seg.get("translated_subtitle") or "").strip() for seg in data.values())
-    needs_translation = (layout == "仅译文" or has_translation
-                         or bool(getattr(task_config, "need_translate", False)))
-    if not needs_translation and not all_layouts:
+    has_translation = any((seg.get("translated_subtitle") or "").strip() for seg in view.model._data.values())
+    if not (all_layouts or layout == "仅译文" or has_translation or getattr(task_config, "need_translate", False)):
         return True
-    rows = [int(key) - 1 for key, seg in data.items()
-            if seg.get("review_status") != "ignored" and (seg.get("original_subtitle") or "").strip()
-            and not (seg.get("translated_subtitle") or "").strip()]
-    if rows:
-        prompt = QMessageBox(view)
-        prompt.setWindowTitle(view.tr("仍有字幕待翻译"))
-        prompt.setText(view.tr("还有 {0} 行原文没有译文。").format(len(rows)))
-        if all_layouts:
-            prompt.setInformativeText(view.tr("仅译文文件会跳过这些行，双语文件会保留这些行的原文。"))
+    summary = output_review_summary(view)
+    if not (summary.missing or summary.stale or summary.unverified or summary.risks):
+        if summary.covered < summary.total:
+            InfoBar.warning(view.tr("导出核查"), view.tr(summary.describe()), duration=6000, parent=view)
+        return True
+
+    prompt = QMessageBox(view)
+    prompt.setWindowTitle(view.tr("导出前核查"))
+    prompt.setText(view.tr(summary.describe()))
+    notes = []
+    translate = ignore = proceed = None
+    vocal_rows = []
+    if summary.missing:
         translate = prompt.addButton(view.tr("补翻待译行"), QMessageBox.ActionRole)
         vocal_rows = view._vocal_loop_rows() if hasattr(view, "_vocal_loop_rows") else []
-        ignore = (prompt.addButton(view.tr("将 {0} 行重复拟声标为免译").format(len(vocal_rows)), QMessageBox.ActionRole)
-                  if vocal_rows else None)
-        text = view.tr("跳过缺译行并继续") if all_layouts or layout == "仅译文" else view.tr("保留原文并继续")
-        proceed = prompt.addButton(text, QMessageBox.AcceptRole)
-        cancel = prompt.addButton(view.tr("取消"), QMessageBox.RejectRole)
-        prompt.setDefaultButton(cancel)
-        prompt.setEscapeButton(cancel)
-        prompt.exec_()
-        choice = prompt.clickedButton()
-        if choice is translate:
-            view.retranslate_selected_rows(rows)
-        elif ignore is not None and choice is ignore:
-            view.mark_rows_ignored(vocal_rows)
-        if choice is not proceed:
-            return False
-
-    risky_rows = _unresolved_high_risk_rows(view)
-    if not risky_rows:
-        return True
-
-    warn = QMessageBox(view)
-    warn.setWindowTitle(view.tr("仍有未核查的高风险疑似幻觉"))
-    warn.setText(
-        view.tr("检测到 {0} 行尚未核查的核验分歧或疑似片尾/静音幻觉字幕。").format(len(risky_rows))
-    )
-    warn.setInformativeText(
-        view.tr("继续确认将冻结并导出这些字幕（如长时间停留的套话/未复听分歧行），建议先跳转核查或重听。")
-    )
-    jump_btn = warn.addButton(view.tr("跳转到首条核查"), QMessageBox.ActionRole)
-    ignore_and_export = warn.addButton(view.tr("忽略并继续导出"), QMessageBox.AcceptRole)
-    cancel_btn = warn.addButton(view.tr("取消"), QMessageBox.RejectRole)
-    warn.setDefaultButton(cancel_btn)
-    warn.setEscapeButton(cancel_btn)
-    warn.exec_()
-    decision = warn.clickedButton()
-    if decision is jump_btn:
-        table = getattr(view, "subtitle_table", None)
-        if table is not None:
-            if table.isHidden() and hasattr(view, "_toggle_subtitle_table_visible"):
-                view._toggle_subtitle_table_visible()
-            index = view.model.index(risky_rows[0], 2)
-            table.setCurrentIndex(index)
-            table.scrollTo(index)
+        if vocal_rows:
+            ignore = prompt.addButton(view.tr("将 {0} 行重复拟声标为免译").format(len(vocal_rows)), QMessageBox.ActionRole)
+        notes.append("仅译文文件将跳过缺译行，双语文件将保留原文。")
+    if summary.stale:
+        notes.append("请先更新过期译文，再导出。")
+    else:
+        proceed = prompt.addButton(view.tr("继续导出"), QMessageBox.AcceptRole)
+    if summary.unverified or summary.risks:
+        notes.append("冻结只锁定编辑状态，仍需核实原文和高风险提示。")
+    prompt.setInformativeText(view.tr("\n".join(notes)))
+    jump = prompt.addButton(view.tr("跳转核查"), QMessageBox.ActionRole)
+    cancel = prompt.addButton(view.tr("取消"), QMessageBox.RejectRole)
+    prompt.setDefaultButton(jump)
+    prompt.setEscapeButton(cancel)
+    prompt.exec_()
+    choice = prompt.clickedButton()
+    if choice is None:
         return False
-    return decision is ignore_and_export
+    if choice is translate:
+        rows = list(summary.missing)
+        resume = view.model.translation_resume_keys(rows)
+        view.retranslate_selected_rows(rows, resume_keys=resume)
+    elif choice is ignore:
+        view.mark_rows_ignored(vocal_rows)
+    elif choice is jump:
+        _jump_to_risk(view, summary)
+    return choice is proceed

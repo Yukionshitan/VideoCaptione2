@@ -131,12 +131,25 @@ WHISPER_SILENCE_TEMPLATES = {
 PURE_FILLER_RE = re.compile(r"^[はいうんあおおえっふうーぁぃぅぇぉ]+$")
 REPEAT_STEM_RE = re.compile(r"(.{1,4})\1{5,}")
 SOUND_EFFECT_RE = re.compile(r"^(?:ピ+|ビ+|ぴ+|び+|は+|ふ+|へ+|ほ+|あ+|う+|笑い声|笑声)+$")
+NON_DIALOGUE_STAGE_TAGS = frozenset(
+    normalize(item)
+    for item in (
+        "笑い声", "笑声", "笑", "拍手", "音楽", "ため息", "咳払い", "息遣い",
+        "喘ぎ声", "歓声", "効果音", "bgm", "laughter", "applause", "music",
+    )
+)
 WHISPER_OUTRO_RE = re.compile(
     r"次の動画でお会いしましょう|どうもありがとう(?:ございました|ございます)?|"
     r"ご視聴(?:いただき|頂き|くださり)?ありがとう|チャンネル登録(?:を)?(?:よろしく)?お願い|"
     r"(?:この動画|ビデオ)を?(?:見て(?:くれて|くださって|いただいて)?|ご覧(?:いただき|くださり|くださって)?)"
     r"(?:どうも|本当に|誠に)?ありがとう"
 )
+
+
+def is_non_dialogue_stage_tag(text: str) -> bool:
+    """Detect ASR non-dialogue stage-direction labels (e.g. 笑い声, 拍手, 音楽, [笑])."""
+    norm = normalize(text or "")
+    return bool(norm and norm in NON_DIALOGUE_STAGE_TAGS)
 
 
 @lru_cache(maxsize=1)
@@ -147,6 +160,7 @@ def japanese_relisten_catalog():
 def whisper_stock_phrase(text):
     normalized = normalize(text)
     return (normalized in WHISPER_SILENCE_TEMPLATES
+            or normalized in NON_DIALOGUE_STAGE_TAGS
             or bool(WHISPER_OUTRO_RE.search(normalized))
             or any(japanese_relisten_catalog().classify(text)))
 

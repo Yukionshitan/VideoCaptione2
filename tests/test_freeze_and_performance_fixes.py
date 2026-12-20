@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -505,9 +506,12 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
             "media_path": str(media), "slice_audio": True,
         }
 
-        def cut(_media, _start, _end, output, **_opts):
-            Path(output).write_bytes(b"RIFF....WAVE")
-            return {"rms_db": -23.0}
+        def cut(_media, start, end, output, *, pad_ms, **_opts):
+            duration = end + pad_ms - max(0, start - pad_ms)
+            with wave.open(str(output), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(bytes(duration * 32))
+            return {"rms_db": -23.0, "clip_duration_ms": duration}
 
         with (
             patch.object(agent_reviewer, "probe_agent_cli", return_value=(False, "CLI missing")) as probe,
@@ -536,6 +540,12 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
             execute()
             self.assertEqual(extract.call_count, 4)
             self.assertEqual(len(list(pack_root.glob("batch-*"))), 3)
+            # A modified cached clip must be sliced again. The other clip stays reusable.
+            latest = max(pack_root.glob("batch-*"))
+            damaged = next((latest / "clips").glob("*.wav"))
+            damaged.write_bytes(damaged.read_bytes()[:-2] + b"\x01\x00")
+            execute()
+            self.assertEqual(extract.call_count, 5)
 
     def test_agent_pack_skips_redundant_audio_slice_for_untranslated_and_failed_rows(self):
         model_data = {

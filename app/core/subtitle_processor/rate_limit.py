@@ -21,6 +21,15 @@ OVERLOAD_STATUSES = (429, 503)
 MAX_RETRY_AFTER_SECONDS = 120.0
 
 
+def retry_time_hint(seconds: float) -> str:
+    """Show the earliest local resume time without shortening the shared cooldown."""
+    try:
+        earliest = datetime.fromtimestamp(math.ceil(time.time() + seconds))
+    except (ValueError, OSError, OverflowError):
+        return ""
+    return f"。最早可于本机时间 {earliest:%Y-%m-%d %H:%M:%S} 重试"
+
+
 def normalize_llm_credentials(base_url: Optional[str], api_key: Optional[str]) -> tuple[str, str]:
     base_url = (base_url or "").strip()
     api_key = (api_key or "").strip()
@@ -318,6 +327,11 @@ class RateLimitBucket:
                 "circuit_generation": self._circuit_generation,
             }
 
+    def dispatch_limit(self) -> int:
+        """Bound queued translation work. Actual API calls still require a permit."""
+        with self._cond:
+            return self.effective_limit if self._circuit_state == "closed" else 1
+
     def update_ceiling(self, max_concurrency: int) -> None:
         ceiling = max(1, int(max_concurrency))
         with self._cond:
@@ -357,7 +371,7 @@ class RateLimitBucket:
                     if max_wait_seconds is not None and blocked_remaining > max_wait_seconds:
                         status = self.blocked_status or 429
                         raise BatchTransportError(
-                            f"LLM 服务限流等待时间过长（HTTP {status}，共享桶禁发剩余 {int(round(blocked_remaining))} 秒，超过上限 {int(round(max_wait_seconds))} 秒）",
+                            f"LLM 服务限流等待时间过长（HTTP {status}，共享桶禁发剩余 {int(round(blocked_remaining))} 秒，超过上限 {int(round(max_wait_seconds))} 秒）" + retry_time_hint(blocked_remaining),
                             status_code=status,
                             retryable=False,
                         )
@@ -662,6 +676,14 @@ class RateLimitRegistry:
             return bucket
 
     @classmethod
+    def blocked_remaining(cls, base_url: str, api_key: str) -> tuple[float, Optional[int]]:
+        """Inspect an existing server deadline without creating a bucket or changing concurrency."""
+        key = make_rate_limit_key(base_url, api_key)
+        with cls._lock:
+            bucket = cls._buckets.get(key)
+        return bucket.blocked_remaining() if bucket else (0.0, None)
+
+    @classmethod
     def reset(cls) -> None:
         with cls._lock:
             cls._buckets.clear()
@@ -719,6 +741,10 @@ class LLMRequestRunner:
     def overload_status(self):
         return self._overload_status
 
+    @property
+    def can_defer_overload(self) -> bool:
+        return self._overload_status in OVERLOAD_STATUSES and self._overload_retryable
+
     def wait_for_replay(self, remaining: float):
         """Wait for a single recovery probe. Never shorten another caller's shared cooldown."""
         self.check_running()
@@ -744,8 +770,10 @@ class LLMRequestRunner:
     def _check_admission(self) -> None:
         self.check_running()
         if self._overload_status is not None:
+            wait, _ = self.bucket.blocked_remaining()
             raise BatchTransportError(
-                f"LLM 服务持续受限，暂停发出剩余请求（HTTP {self._overload_status}）",
+                f"LLM 服务持续受限，暂停发出剩余请求（HTTP {self._overload_status}）"
+                + (retry_time_hint(wait) if wait else ""),
                 status_code=self._overload_status,
                 retryable=self._overload_retryable,
             )
@@ -755,7 +783,7 @@ class LLMRequestRunner:
             self._overload_status = status
             self._overload_retryable = False
             raise BatchTransportError(
-                f"LLM 服务限流等待时间过长（HTTP {status}，共享桶禁发剩余 {int(round(blocked_remaining))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）",
+                f"LLM 服务限流等待时间过长（HTTP {status}，共享桶禁发剩余 {int(round(blocked_remaining))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）" + retry_time_hint(blocked_remaining),
                 status_code=status,
                 retryable=False,
             )
@@ -792,7 +820,9 @@ class LLMRequestRunner:
                             self._abort_event.set()
                             if fatal is error:
                                 raise
-                            raise fatal from error
+                            # Provider exceptions can echo credentials or the submitted text.
+                            # Do not let logger.exception reattach them to the safe message.
+                            raise fatal from None
                         if status not in (408, 409, 429, 500, 502, 503, 504) and not isinstance(error, APIConnectionError):
                             raise
                         rate_limited = status == 429
@@ -814,10 +844,10 @@ class LLMRequestRunner:
                             )
                             reason = f"HTTP {status}" if status else type(error).__name__
                             raise BatchTransportError(
-                                f"LLM 服务限流等待时间过长（{reason}，服务端要求等待 {int(round(raw_retry_after))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）",
+                                f"LLM 服务限流等待时间过长（{reason}，服务端要求等待 {int(round(raw_retry_after))} 秒，超过上限 {int(round(self.max_retry_after))} 秒）" + retry_time_hint(raw_retry_after),
                                 status_code=status,
                                 retryable=False,
-                            ) from error
+                            ) from None
                         delay = raw_retry_after
                         if delay is None:
                             if status == 429:
@@ -853,7 +883,7 @@ class LLMRequestRunner:
                             reason = f"HTTP {status}" if status else type(error).__name__
                             raise BatchTransportError(
                                 f"LLM 服务暂不可用（{reason}，已重试 {attempts} 次）", status_code=status,
-                            ) from error
+                            ) from None
                     else:
                         self.check_running()
                         self.bucket.on_success(permit=permit)

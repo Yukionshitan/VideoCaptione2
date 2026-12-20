@@ -46,6 +46,15 @@ VALID_GLOSSARY_STATUSES = ("user_verified", "model_suggested", "rejected")
 _GLOSSARY_SPLIT_RE = re.compile(r"\s*(?:->|=>|→|＝|=)\s*")
 
 
+def review_context_hash(context) -> str:
+    """Bind an offline review to the same context as the semantic scan."""
+    if context is None:
+        return ""
+    payload = context.to_dict()
+    payload.pop("updated_at", None)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 def normalize_glossary_language(language: Any) -> str:
     """Normalize a target language identifier into a stable bucket key."""
     return str(getattr(language, "value", language) or "").strip()

@@ -765,7 +765,7 @@ def gloss_candidates_batch_in_chinese(
             except Exception as chunk_exc:
                 fatal = classify_fatal_api_error(chunk_exc)
                 if fatal is not None:
-                    raise fatal from chunk_exc
+                    raise fatal from None
                 check_cancelled()
                 logger.warning(
                     "批量生成重听候选中文参考分批失败 (%d–%d/%d)：%s",

@@ -134,6 +134,17 @@ class AccuracyWorkflowTests(unittest.TestCase):
         self.assertEqual(translator.cache_manager.set_llm_result.call_count, 1)
         self.assertEqual(translator.cache_manager.set_llm_result.call_args.args[1], value)
 
+    def test_kana_retry_rejects_context_acknowledgement_before_cache_write(self):
+        translator = self.translator()
+        replies = [("一起去图书馆吧ね", "stop"), ("已了解语境。", "stop"), ("一起去图书馆吧", "stop")]
+        with patch.object(translator, "_invoke_api", side_effect=replies) as api:
+            text = translator._translate_single("一緒に図書館に行こうね。", ["明日は？"], [])
+        self.assertEqual(text, "一起去图书馆吧")
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(api.call_args.kwargs["reference"], {"before": [], "after": []})
+        self.assertEqual(translator.cache_manager.set_llm_result.call_count, 1)
+        self.assertEqual(translator.cache_manager.set_llm_result.call_args.args[1], text)
+
     def test_second_invalid_answer_is_never_published_or_cached(self):
         translator = self.translator()
         bad = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="甲\n乙"))])

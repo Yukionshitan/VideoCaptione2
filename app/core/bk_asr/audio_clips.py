@@ -1,6 +1,7 @@
 """Project audio selection and sample-aligned PCM16 clips for local review."""
 
 from array import array
+from bisect import bisect_left
 from dataclasses import dataclass
 import math
 from operator import mul
@@ -89,7 +90,22 @@ def normalize_pcm16_bounded(
     return pcm
 
 
-def pcm16_metrics(pcm: array, sample_rate: int = 16000) -> dict:
+def voiced_frame_ratio(sorted_energies, sample_rate=16000, *, floor_db=None):
+    if not sorted_energies:
+        return 0.0
+    # Keep the historical integer cutoff for ordinary ASR measurements.
+    power = 33956 if floor_db is None else 32768 ** 2 * 10 ** (floor_db / 10)
+    cutoff = power * max(1, int(sample_rate * .03))
+    n = len(sorted_energies)
+    return round((n - bisect_left(sorted_energies, cutoff)) / n, 3)
+
+
+def pcm16_metrics(pcm: array, sample_rate: int = 16000, *, voiced_floor_db: float | None = None) -> dict:
+    return pcm16_metrics_with_frames(pcm, sample_rate, voiced_floor_db=voiced_floor_db)[0]
+
+
+def pcm16_metrics_with_frames(pcm: array, sample_rate: int = 16000, *, voiced_floor_db=None):
+    """Return the ordinary metrics and sorted integer energies for threshold rechecks."""
     def db(value):
         return 20 * math.log10(value / 32768) if value > 0 else -99.0
 
@@ -98,9 +114,14 @@ def pcm16_metrics(pcm: array, sample_rate: int = 16000) -> dict:
     boundary = frames * frame
     # Sum with integer precision. Only the global RMS includes the partial frame.
     frame_sums = []
+    # Separated dialogue frequently has entire zero frames. Only skip exact digital silence.
+    zero = bytes(frame * pcm.itemsize) if frames and isinstance(pcm, array) else None
     for i in range(0, boundary, frame):
         chunk = pcm[i:i + frame]
-        frame_sums.append(sum(map(mul, chunk, chunk)))
+        if zero is not None and chunk.tobytes() == zero:
+            frame_sums.append(0)
+        else:
+            frame_sums.append(sum(map(mul, chunk, chunk)))
     tail = pcm[boundary:]
     energy = sum(frame_sums) + sum(map(mul, tail, tail))
     rms = math.sqrt(energy / len(pcm)) if pcm else 0.0
@@ -113,25 +134,33 @@ def pcm16_metrics(pcm: array, sample_rate: int = 16000) -> dict:
     return {
         "raw_rms": round(rms, 2),
         "rms_db": round(db(rms), 1),
-        "peak_db": round(db(max(map(abs, pcm), default=0)), 1),
-        "voiced_frame_ratio": round(sum(x >= 33956 * frame for x in frame_sums) / frames, 3) if frames else 0.0,
+        "peak_db": round(db(max(map(abs, pcm)) if energy else 0), 1),
+        "voiced_frame_ratio": voiced_frame_ratio(frame_sums, sample_rate, floor_db=voiced_floor_db),
         "dynamic_range_db": round(dynamic_range, 1),
-    }
+    }, frame_sums
+
+
+def _clip_batch_args(media, clips, *, boost_audio, fine_seek):
+    # Each output has its own input seek and filter state, just like single extraction.
+    inputs, outputs = ["-v", "error", "-nostdin", "-y"], []
+    for i, (start_ms, end_ms, destination) in enumerate(clips):
+        seek = max(0, start_ms - 2000) if fine_seek else start_ms
+        inputs.extend(["-ss", f"{seek / 1000:.3f}", "-i", str(media)])
+        if fine_seek:
+            outputs.extend(["-ss", f"{(start_ms - seek) / 1000:.3f}"])
+        outputs.extend(["-t", f"{(end_ms - start_ms) / 1000:.3f}", "-map", f"{i}:a:0"])
+        if boost_audio:
+            outputs.extend(["-af", SPEECHNORM_FILTER])
+        outputs.extend(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination)])
+    return inputs + outputs
 
 
 def build_clip_args(media, start_ms, end_ms, destination, *, boost_audio=False, fine_seek=False) -> list[str]:
-    seek = max(0, start_ms - 2000) if fine_seek else start_ms
-    args = ["-v", "error", "-nostdin", "-y", "-ss", f"{seek / 1000:.3f}", "-i", str(media)]
-    if fine_seek:
-        args += ["-ss", f"{(start_ms - seek) / 1000:.3f}"]
-    args += ["-t", f"{(end_ms - start_ms) / 1000:.3f}", "-map", "0:a:0"]
-    if boost_audio:
-        args += ["-af", SPEECHNORM_FILTER]
-    return args + ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(destination)]
+    return _clip_batch_args(media, [(start_ms, end_ms, destination)], boost_audio=boost_audio, fine_seek=fine_seek)
 
 
-def extract_pcm16_clip(media, start_ms, end_ms, destination, *, boost_audio=False, fine_seek=False, runner=None):
-    """Cut PCM16 directly, using FFmpeg for media decoding or the legacy enhancement mode."""
+def extract_pcm16_batch(media, clips, *, boost_audio=False, fine_seek=False, runner=None):
+    """Decode several independent ranges in one FFmpeg process."""
     import os
     import subprocess
 
@@ -140,13 +169,24 @@ def extract_pcm16_clip(media, start_ms, end_ms, destination, *, boost_audio=Fals
     from .gpu_runtime import worker_env
 
     check_cancelled()
+    if not clips:
+        return
+    args = _clip_batch_args(media, clips, boost_audio=boost_audio, fine_seek=fine_seek)
+    (runner or run_process)(
+        [str(BIN_PATH / "ffmpeg.exe"), *args], check=True, capture_output=True,
+        timeout=30 * len(clips), env=worker_env(), creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+
+
+def extract_pcm16_clip(media, start_ms, end_ms, destination, *, boost_audio=False, fine_seek=False, runner=None):
+    """Cut PCM16 directly, using FFmpeg for media decoding or the legacy enhancement mode."""
+    from app.core.utils.cancellation import check_cancelled
+
+    check_cancelled()
     if not boost_audio:
         pcm = read_mono16_clip(media, start_ms, end_ms)
         if pcm is not None:
             write_pcm16(destination, pcm)
             return
-    args = build_clip_args(media, start_ms, end_ms, destination, boost_audio=boost_audio, fine_seek=fine_seek)
-    (runner or run_process)(
-        [str(BIN_PATH / "ffmpeg.exe"), *args], check=True, capture_output=True,
-        timeout=30, env=worker_env(), creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    extract_pcm16_batch(media, [(start_ms, end_ms, destination)], boost_audio=boost_audio,
+                        fine_seek=fine_seek, runner=runner)

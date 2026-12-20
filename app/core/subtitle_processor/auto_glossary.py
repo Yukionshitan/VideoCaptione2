@@ -39,7 +39,7 @@ from app.core.utils.logger import setup_logger
 
 logger = setup_logger("auto_glossary")
 
-AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v4"
+AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v5"
 _CONFIRMED_GLOSSARY_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)(?:（([^）]+)）)?(?:\s*(?:->|→)\s*\S+)?$")
 _PERSON_NOTE_RE = re.compile(r"人名|角色|人物|姓名|称呼")
 _SUGGESTED_SECTION_RE = re.compile(r"全片高频|统一参考")
@@ -57,6 +57,15 @@ _ZH_CN_NAME_MAP = str.maketrans({
     "華": "华", "麗": "丽", "綾": "绫", "紗": "纱", "織": "织", "遙": "遥", "誠": "诚",
     "豊": "丰", "輝": "辉", "駿": "骏", "蓮": "莲", "楓": "枫", "蘭": "兰", "脳": "脑",
 })
+
+_SINGLE_NAME_RE = re.compile(
+    r"(?:名前は[「『]?([一-龥])(?=です|だよ|と申し|[」』。、！？?!\s]|$)"
+    r"|(?:^|[「『、。！？!?\s]|私を|僕を|俺を|あの子を)([一-龥])(?=って呼んで|ちゃん|くん))"
+)
+_CALL_QUESTION = re.compile(r"呼び合|何て呼|なんて呼|どう呼|お名前は")
+_CALL_ANSWER = re.compile(r"^(?:私は|僕は|俺は)?[「『]?([一-龥])[」』]?(?:です)?[。？！?!]*$")
+_NAME_HINT = "单字人名候选，仅在称呼语境参考，保留普通词义"
+
 
 _HONORIFIC_NAME_RE = re.compile(
     r"(?<![ぁ-ゖァ-ヺー一-龥々])([ぁ-ゖァ-ヺー一-龥々]{2,8})(?:ちゃん|くん|君|さん|様|さま|先生|先輩|店長|社長|部長)"
@@ -305,13 +314,17 @@ def _parse_confirmed_person_anchors(
         if not match:
             continue
         raw_left = match.group(1).strip()
-        meta_text = (match.group(2) or "").strip()
+        # Manual and imported glossaries can put the category on either side of the arrow.
+        meta_text = " ".join(re.findall(r"（([^）]+)）", line))
         is_person_entry = bool(_PERSON_NOTE_RE.search(meta_text))
         if not has_arrow and not is_person_entry:
             continue
         for raw_form in re.split(r"[/／、,，|]+", raw_left):
             form = raw_form.strip(" 「」『』()（）\"'")
-            if len(form) < 2 or len(form) > 8:
+            if not form or len(form) > 8:
+                continue
+            if len(form) == 1 and not (_KANJI_ONLY_RE.fullmatch(form)
+                                       and (is_person_entry or name_counts.get(form))):
                 continue
             rkey = _reading_key(form)
             if not rkey or rkey in seen_keys:
@@ -372,8 +385,22 @@ def extract_recurring_terms(
         if cleaned and len(bucket) < 2 and cleaned not in bucket:
             bucket.append(cleaned[:48])
 
+    single_names = set()
+    previous = ""
     for line in cleaned_lines:
         scan_line = strip_dnt_spans(line, dnt_list) if dnt_list else line
+        names = [match.group(1) or match.group(2) for match in _SINGLE_NAME_RE.finditer(scan_line)]
+        answer = _CALL_ANSWER.fullmatch(scan_line) if _CALL_QUESTION.search(previous) else None
+        if answer:
+            names.append(answer.group(1))
+        previous = scan_line
+        for name in names:
+            if name in "私僕俺彼君父母姉兄妹弟娘子爺婆皆何誰様神犬猫":
+                continue
+            single_names.add(name)
+            name_counts[name] += 1
+            forms_by_key[name][name] += 1
+            _record_example(name, line)
         # 1. Honorific-attached names (e.g. ユナちゃん / ゆなちゃん / 佐々木様 / 天神さん)
         # Track matched spans so step 2 does not double-count katakana names like タンナちゃん.
         name_spans_in_line: List[Tuple[int, int, str]] = []
@@ -505,7 +532,7 @@ def extract_recurring_terms(
     for other in merged_kata:
         kata_counts.pop(other, None)
 
-    name_keys = {k for k, cnt in name_counts.items() if cnt >= min_name_count}
+    name_keys = {k for k, cnt in name_counts.items() if cnt >= min_name_count} | single_names
     name_forms_all = {f for k in name_keys for f in forms_by_key[k]}
 
     selected: List[Tuple[float, RecurringTerm]] = []
@@ -539,7 +566,7 @@ def extract_recurring_terms(
         e_cnt = en_proper_counts.get(rkey, 0)
         related_variants: Tuple[Dict[str, Any], ...] = ()
 
-        if n_cnt >= min_name_count:
+        if rkey in name_keys:
             cat = "person_name"
             total_cnt = n_cnt + k_cnt
             score = total_cnt * 2.5 + 10.0
@@ -731,6 +758,8 @@ def format_auto_glossary_prompt(entries: Sequence[Tuple[str, str, str]]) -> str:
         note_s = str(note or "").strip()
         if not src_s or not tgt_s:
             continue
+        if len(src_s) == 1 and _KANJI_ONLY_RE.fullmatch(src_s):
+            note_s = _NAME_HINT
         suffix = f"（{note_s}）" if note_s else ""
         lines.append(f"{src_s} -> {tgt_s}{suffix}")
     if not lines:
@@ -827,6 +856,11 @@ def _filter_and_validate_entries(
         if not _is_grounded(src):
             filtered["ungrounded"] += 1
             continue
+        if len(src) == 1 and _KANJI_ONLY_RE.fullmatch(src):
+            if not any(t.category == "person_name" and src in t.forms for t in terms):
+                filtered["unanchored_single_name"] += 1
+                continue
+            note = _NAME_HINT
         if target_is_zh and "々" in tgt:
             tgt = _expand_odoriji(tgt)
         if src == tgt:
@@ -912,7 +946,7 @@ def build_auto_glossary(
         and _can_use_local_only_glossary(terms, target_language)
     ):
         local_entries = [
-            (t.forms[0], _to_zh_name(t.forms[0], target_language), "人名")
+            (t.forms[0], _to_zh_name(t.forms[0], target_language), _NAME_HINT if len(t.forms[0]) == 1 else "人名")
             for t in terms
         ]
         block = format_auto_glossary_prompt(local_entries)
@@ -1087,7 +1121,7 @@ def build_auto_glossary(
     except Exception as exc:
         fatal = classify_fatal_api_error(exc)
         if fatal is not None:
-            raise fatal from exc
+            raise fatal from None
         check_cancelled()
         logger.warning("自动预提取全片统一术语失败（已跳过，不影响翻译）：%s", exc)
         return AutoGlossaryResult(status="failed", fingerprint=fingerprint, candidate_count=len(terms))

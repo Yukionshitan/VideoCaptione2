@@ -432,21 +432,72 @@ class ProjectTranslationState:
             return max(counts.items(), key=lambda item: item[1])[0]
         return ""
 
-    def record_reviewed_subtitle(self, source: Path, output: Path, segment_ids: Sequence[str]) -> None:
+    def record_reviewed_subtitle(self, source: Path, output: Path, segment_ids: Sequence[str],
+                                 *, draft: bool = False) -> None:
+        source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
         output_sha = hashlib.sha256(output.read_bytes()).hexdigest()
-        self.reviewed_subtitle = {
-            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-            "output_path": str(output.resolve()),
+        target = str(output.resolve())
+        previous = self.reviewed_subtitle
+        # Keep the latest edited snapshot for reopening, and independent, hash-bound
+        # paths for the working copy and delivery. Never relabel a legacy file by guess.
+        record = {
+            "source_sha256": source_sha,
+            "output_path": target,
             "output_sha256": output_sha,
             "segment_ids": list(segment_ids),
+            "status": "draft" if draft else "published",
         }
-        logger.info(
-            "记录成片发布 project=%s rows=%d output=%s sha256=%s",
-            self.project_id,
-            len(segment_ids),
-            output.resolve(),
-            output_sha[:16],
-        )
+        if previous.get("source_sha256") == source_sha:
+            other = "published" if draft else "draft"
+            saved = previous.get(other)
+            if isinstance(saved, dict) and saved.get("path") != target:
+                record[other] = saved
+        record[record["status"]] = {"path": target, "sha256": output_sha}
+        self.reviewed_subtitle = record
+        logger.info("记录%s project=%s rows=%d output=%s sha256=%s",
+                    "审校草稿" if draft else "成片发布", self.project_id, len(segment_ids), target, output_sha[:16])
+
+    def recorded_outputs(self) -> Dict[str, Tuple[Path, str]]:
+        """Keep destinations separate from the most recently saved row snapshot."""
+        outputs = {}
+        for role in ("draft", "published"):
+            saved = self.reviewed_subtitle.get(role)
+            if not isinstance(saved, dict):
+                continue
+            path, digest = saved.get("path"), saved.get("sha256")
+            if (isinstance(path, str) and Path(path).is_absolute()
+                    and isinstance(digest, str) and len(digest) == 64):
+                outputs[role] = (Path(path), digest)
+        return outputs
+
+    def review_destinations_for(self, source: Path) -> Optional[Tuple[Path, Path]]:
+        """Restore a distinct pair only for the input that created it."""
+        outputs = self.recorded_outputs()
+        if "draft" not in outputs or "published" not in outputs or not source.is_file():
+            return None
+        if self.reviewed_subtitle.get("source_sha256") != hashlib.sha256(source.read_bytes()).hexdigest():
+            return None
+        draft, published = outputs["draft"][0], outputs["published"][0]
+        if draft == published or source.resolve() in (draft, published):
+            return None
+        return draft, published
+
+    def check_output_unchanged(self, path: Path) -> None:
+        """Called under the project lock, before taking rollback snapshots or writing files."""
+        target = path.resolve()
+        for saved, digest in self.recorded_outputs().values():
+            if saved == target and target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+                raise StateConflictError(f"字幕已被外部修改，请打开该文件核对，或另存到其他位置：{target}")
+
+    def output_status(self, path) -> str:
+        if not path:
+            return ""
+        target = Path(path).resolve()
+        for role, (saved, digest) in self.recorded_outputs().items():
+            if saved == target:
+                if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+                    return role
+        return ""
 
     def reviewed_output_for(self, source: Path) -> Optional[Path]:
         record = self.reviewed_subtitle
@@ -1091,7 +1142,8 @@ def _legacy_reviewed_output(source: Path, video_path, state: ProjectTranslationS
         }
         if set(active) == saved.keys() and len(active) == len(frozen) == len(saved):
             ignored = [seg.segment_id for seg in raw.segments if seg.review_status == "ignored"]
-            state.record_reviewed_subtitle(source, output, [saved[key] for key in active] + ignored)
+            work_copy = bool(video_path and output.parent.resolve() != Path(video_path).resolve().parent)
+            state.record_reviewed_subtitle(source, output, [saved[key] for key in active] + ignored, draft=work_copy)
             return
 
 

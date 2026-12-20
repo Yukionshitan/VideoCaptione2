@@ -88,6 +88,41 @@ def unresolved_verification_regions(decisions, run_id=""):
     return tuple(by_span[k] for k in sorted(by_span))
 
 
+def weak_repetition_regions(report):
+    """Join consecutive weak, low-confidence readings only after independent decoding."""
+    group = []
+
+    def make_region():
+        if len(group) < 3:
+            return None
+        first, last = group[0], group[-1]
+        return VerificationRegion(
+            first.start_ms, last.end_ms, " / ".join(ev.primary_text for ev in group), None,
+            " / ".join(ev.secondary_text or "（空读数）" for ev in group),
+            "qwen", "weak_repeated_short", "looping_reading", (), first.asr_run_id,
+        )
+
+    for ev in sorted(getattr(report, "evidence", ()), key=lambda e: e.start_ms):
+        codes = set(ev.reason_codes or ())
+        if "weak_repeated_short" not in codes:
+            continue
+        disagree = ("qwen_empty" in codes or any(k.startswith("dual_model_disagreement_") for k in codes)
+                    or "qwen_pure_filler" in codes)
+        eligible = (disagree and "secondary_not_run" not in codes
+                    and ev.decision == "shadow_candidate_recognition_error"
+                    and normalize(ev.primary_text) != normalize(ev.secondary_text))
+        if group and (not eligible or normalize(group[-1].primary_text) != normalize(ev.primary_text)
+                      or group[-1].asr_run_id != ev.asr_run_id
+                      or not 0 <= ev.start_ms - group[-1].end_ms <= 2500):
+            if region := make_region():
+                yield region
+            group.clear()
+        if eligible:
+            group.append(ev)
+    if region := make_region():
+        yield region
+
+
 def unresolved_verification_spans(decisions):
     return tuple((r.start_ms, r.end_ms) for r in unresolved_verification_regions(decisions))
 

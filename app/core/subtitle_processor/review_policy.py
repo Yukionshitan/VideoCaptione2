@@ -205,6 +205,8 @@ def humanize_verifier_evidence(
         )
 
     if cat == CATEGORY_ALIGNMENT:
+        if "stretched_span_contains_additional_speech" in codes:
+            return (PRIORITY_HIGH, "行内疑似漏句", "单词时间戳异常拉长，复听出现额外对白。请逐句核对并重新切分。")
         if "intra_cue_word_gap" in codes:
             return (
                 PRIORITY_HIGH,
@@ -259,6 +261,8 @@ class ReviewQueueItem:
     dismissal_key: str = ""
     # Region evidence belongs to the whole interval, never to a single editable row.
     region_members: tuple = ()
+    review_with_audio: bool = False
+    review_context_hash: str | None = None
 
     @property
     def acoustic_gap(self) -> bool:
@@ -355,6 +359,8 @@ def filter_review_items(
     }.get(mode)
     result = []
     for item in items:
+        if mode == "semantic" and not item.item_id.startswith("semantic:"):
+            continue
         if hide_dismissed and item.is_dismissed:
             continue
         if (high_only or mode == "high") and item.priority != PRIORITY_HIGH:

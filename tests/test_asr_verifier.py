@@ -112,10 +112,18 @@ class TestASRVerifierShadowMode(unittest.TestCase):
             mix = verifier.run_shadow(track, wav_path=audio, vad_speech_spans=spans, run_secondary=False)
             vocals = verifier.run_shadow(track, vocal_wav_path=audio, vad_speech_spans=spans, run_secondary=False)
         self.assertFalse([ev for ev in mix.evidence if ev.error_category == "missing_speech"])
-        quiet, = [ev for ev in vocals.evidence if ev.error_category == "missing_speech"]
+        quiet, relative = [ev for ev in vocals.evidence if ev.error_category == "missing_speech"]
         self.assertTrue(-45 <= quiet.energy_db < -42)
         self.assertIn("quiet_vocal_gap", quiet.reason_codes)
+        self.assertNotIn("relative_activity", quiet.reason_codes)
         self.assertIn("secondary_not_run", quiet.reason_codes)
+        # The second modulated burst is below the absolute floor but stands out
+        # against local silence. It is a candidate until independently decoded.
+        self.assertEqual((relative.start_ms, relative.end_ms), (4000, 5200))
+        self.assertTrue(-53 <= relative.energy_db < -52)
+        self.assertIn("relative_activity", relative.reason_codes)
+        self.assertIn("secondary_not_run", relative.reason_codes)
+        self.assertEqual(relative.decision, "shadow_logged")
         self.assertEqual(vocals.secondary_decode_count, 0)
 
     def test_rebinding_requires_unchanged_projection_and_unambiguous_word_owners(self):

@@ -31,7 +31,7 @@ from app.core.bk_asr.asr_evidence import (
     cue_for_words,
     unique_word_owners,
 )
-from app.core.bk_asr.audio_clips import pcm16_metrics, read_pcm16
+from app.core.bk_asr.audio_clips import pcm16_metrics, pcm16_metrics_with_frames, read_pcm16, voiced_frame_ratio
 from app.core.bk_asr.hallucination_phrases import normalize as normalize_asr_text
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.logger import setup_logger
@@ -56,6 +56,9 @@ class DiagnosticsConfig:
     min_uncovered_gap_ms: int = 400
     merge_uncovered_gap_ms: int = 250
     min_gap_rms_db: float = -42.0
+    relative_vad: bool = True
+    relative_margin_db: float = 9.0
+    max_relative_gaps: int = 32
 
     # Shadow Mode alignment_anomaly thresholds (uncalibrated initial defaults)
     collapsed_word_max_ms: int = 40
@@ -88,7 +91,7 @@ def _ensure_webrtcvad():
 def _measure_wav_span_metrics(audio: wave.Wave_read, start_ms: int, end_ms: int) -> Dict[str, float]:
     """Both callers validate 16 kHz mono PCM16 before reading any spans."""
     metrics = pcm16_metrics(read_pcm16(audio, start_ms, end_ms))
-    return {key: metrics[key] for key in ("rms_db", "peak_db", "voiced_frame_ratio")}
+    return {key: metrics[key] for key in ("rms_db", "peak_db", "voiced_frame_ratio", "dynamic_range_db")}
 
 
 def extract_vad_speech_spans(
@@ -237,6 +240,49 @@ def compute_word_coverage_gaps(
             overlaps[pos].append(cue.cue_index)
             pos += 1
 
+    # Estimate the quiet background from sparse samples within +/-30s. Cache by
+    # second to avoid rereading a minute of audio for every overlapping window.
+    samples = {}
+
+    def measure_window(start, end):
+        if measure_span is not _measure_wav_span_metrics:
+            return measure_span(wav_handle, start, end), None
+        metrics, energies = pcm16_metrics_with_frames(read_pcm16(wav_handle, start, end))
+        metrics.pop("raw_rms")
+        return metrics, energies
+
+    def activity_score(start, end, metrics, energies):
+        rms = metrics.get("rms_db", -99.0)
+        ratio = metrics.get("voiced_frame_ratio", 0.0)
+        if (not config.relative_vad or not wav_handle or rms < -62
+                or (metrics.get("peak_db", -99.0) - rms < 7 and metrics.get("dynamic_range_db", 0) < 6)):
+            return None
+        center = (start + end) // 2000
+        levels = []
+        for second in range(max(0, center - 30), center + 31, 2):
+            ms = second * 1000
+            if ms + 250 > wav_handle.getnframes() // 16 or start < ms + 250 and ms < end:
+                continue
+            if second not in samples:
+                samples[second] = measure_span(wav_handle, ms, ms + 250).get("rms_db", -99.0)
+            levels.append(samples[second])
+        if not levels:
+            return None
+        noise = max(-75., sorted(levels)[len(levels) // 5])
+        floor = noise + config.relative_margin_db
+        if rms < floor:
+            return None
+        # The ordinary frame gate is fixed at -45 dB. Quiet speech can remain
+        # entirely below that level even with a clear local signal-to-noise ratio.
+        if ratio < .03 and floor < -45:
+            if energies is None:  # A custom measurement may not supply per-frame energies.
+                ratio = pcm16_metrics(read_pcm16(wav_handle, start, end), voiced_floor_db=floor)["voiced_frame_ratio"]
+            else:
+                ratio = voiced_frame_ratio(energies, floor_db=floor)
+        if ratio < .03:
+            return None
+        return round(min(35., rms - noise) + 12 * ratio, 2)
+
     wav_handle: Optional[wave.Wave_read] = None
     try:
         if wav_path is not None:
@@ -246,23 +292,22 @@ def compute_word_coverage_gaps(
                 wav_handle = None
 
         suspect_gaps: List[Dict[str, Any]] = []
-        inter_cue_count = 0
-        intra_cue_count = 0
         for (a, b), overlapping_cues in zip(merged_candidates, overlaps):
             check_cancelled()
             dur_ms = b - a
             if dur_ms < config.min_uncovered_gap_ms:
                 continue
-            metrics = measure_span(wav_handle, a, b) if wav_handle is not None else {}
+            metrics, energies = measure_window(a, b) if wav_handle is not None else ({}, None)
             if metrics and metrics.get("rms_db", -99.0) < config.min_gap_rms_db:
-                continue
+                score = activity_score(a, b, metrics, energies)
+                if score is None:
+                    continue
+                metrics = dict(metrics, relative_score=score)
 
             if overlapping_cues:
                 kind = "gap_intra_cue"
-                intra_cue_count += 1
             else:
                 kind = "gap_inter_cue"
-                inter_cue_count += 1
 
             suspect_gaps.append(
                 {
@@ -316,7 +361,7 @@ def compute_word_coverage_gaps(
             if long_silences:
                 covered_any = _merge_intervals(list(vad_intervals) + list(padded_words))
                 blind_spans = _subtract_intervals(_merge_intervals(long_silences), covered_any)
-                rms_floor = max(config.min_gap_rms_db, -34.0)
+                strong_floor = max(config.min_gap_rms_db, -34.0)
                 min_blind_ms = max(config.min_uncovered_gap_ms, 1200)
                 for ga, gb in blind_spans:
                     check_cancelled()
@@ -328,12 +373,11 @@ def compute_word_coverage_gaps(
                         win_end = min(gb, pos + 2000)
                         if win_end - pos < 500:
                             break
-                        wm = measure_span(wav_handle, pos, win_end)
-                        if (
-                            wm
-                            and wm.get("rms_db", -99.0) >= rms_floor
-                            and (wm.get("voiced_frame_ratio", 0.0) >= 0.25 or wm.get("peak_db", -99.0) >= -18.0)
-                        ):
+                        wm, energies = measure_window(pos, win_end)
+                        strong = (wm.get("rms_db", -99.0) >= strong_floor
+                                  and (wm.get("voiced_frame_ratio", 0.0) >= .25
+                                       or wm.get("peak_db", -99.0) >= -18.0))
+                        if strong or activity_score(pos, win_end, wm, energies) is not None:
                             active_windows.append((pos, win_end))
                         if win_end >= gb:
                             break
@@ -342,9 +386,12 @@ def compute_word_coverage_gaps(
                         dur_s_ms = sb - sa
                         if dur_s_ms < min_blind_ms:
                             continue
-                        sm = measure_span(wav_handle, sa, sb)
-                        if sm and sm.get("rms_db", -99.0) < rms_floor:
-                            continue
+                        sm, energies = measure_window(sa, sb)
+                        if sm.get("rms_db", -99.0) < strong_floor:
+                            score = activity_score(sa, sb, sm, energies)
+                            if score is None:
+                                continue
+                            sm = dict(sm, relative_score=score)
                         suspect_gaps.append(
                             {
                                 "start_ms": sa,
@@ -363,6 +410,11 @@ def compute_word_coverage_gaps(
         if wav_handle is not None:
             wav_handle.close()
 
+    relative = sorted((g for g in suspect_gaps if "relative_score" in g),
+                      key=lambda g: -g["relative_score"])
+    selected = {id(g) for g in relative[:max(0, config.max_relative_gaps)]}
+    suspect_gaps = [g for g in suspect_gaps if "relative_score" not in g or id(g) in selected]
+    counts = Counter(g["kind"] for g in suspect_gaps)
     return {
         "vad_span_count": len(vad_intervals),
         "active_word_count": len(active_words),
@@ -370,9 +422,9 @@ def compute_word_coverage_gaps(
         "covered_vad_speech_ms": covered_vad_ms,
         "word_coverage_ratio": coverage_ratio,
         "suspect_gap_count": len(suspect_gaps),
-        "inter_cue_gap_count": inter_cue_count,
-        "intra_cue_gap_count": intra_cue_count,
-        "vad_blind_gap_count": vad_blind_gap_count,
+        "inter_cue_gap_count": counts["gap_inter_cue"],
+        "intra_cue_gap_count": counts["gap_intra_cue"],
+        "vad_blind_gap_count": counts["gap_vad_blind_acoustic"],
         "suspect_gap_total_ms": sum(g["duration_ms"] for g in suspect_gaps),
         "suspect_gaps": suspect_gaps,
     }

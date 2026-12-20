@@ -188,7 +188,7 @@ def run_agent_cli_chunked(
     merged_decisions: List[AgentDecision] = []
     seen_ids: set[str] = set()
     agent_name = ""
-    any_audio_listened = False
+    all_audio_listened = True
     completed_chunks = 0
     partial_error = ""
 
@@ -234,8 +234,8 @@ def run_agent_cli_chunked(
         completed_chunks += 1
         if not agent_name and bundle.agent_name:
             agent_name = bundle.agent_name
-        if bundle.audio_listened:
-            any_audio_listened = True
+        # The merged decisions.json has a single listening flag for the entire pack.
+        all_audio_listened = all_audio_listened and bundle.audio_listened
         for dec in bundle.decisions:
             if dec.item_id not in seen_ids:
                 seen_ids.add(dec.item_id)
@@ -251,7 +251,7 @@ def run_agent_cli_chunked(
     return AgentDecisionBundle(
         decisions=merged_decisions,
         agent_name=agent_name or backend,
-        audio_listened=any_audio_listened,
+        audio_listened=all_audio_listened and completed_chunks > 0,
         batch_id=pack_info.batch_id,
         raw_source=partial_error or f"chunked:{completed_chunks}/{total_chunks}",
     )

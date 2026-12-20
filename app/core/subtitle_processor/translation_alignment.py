@@ -346,6 +346,7 @@ def is_high_risk_correction_note(note: str) -> bool:
         marker in text
         for marker in (
             "高风险改写",
+            "已拦截高风险校正",
             "校正原文与原 ASR 文本读音/字面差异较大",
             "校正原文疑似仅为局部词组",
             "无法验证校正原文与原 ASR 读音一致性",

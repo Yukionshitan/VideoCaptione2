@@ -20,9 +20,8 @@ from typing import Any
 from .asr_data import ASRDataSeg
 from .hallucination_phrases import normalize
 
-# v7: katakana mid-word chop healing (コ|ラボ). Bumping this changes the ASR cache
-# identity; FasterWhisperASR re-derives older entries from their raw evidence.
-REFINER_VERSION = "ja-refiner-v7"
+# v8: rebalance attached kana tails and extend short cues into free time.
+REFINER_VERSION = "ja-refiner-v8"
 
 _TERMINAL_PUNCT = re.compile(r"(?:[。！？?!…]|\.{2,})$")
 _COMMA_PUNCT = re.compile(r"[、，,]$")
@@ -200,6 +199,10 @@ def _map_cues_to_words(
     return mapped
 
 
+def _attached_tail(text: str) -> bool:
+    return bool(re.fullmatch(r"(?:る(?:ので|の|から)?|か|ので|ね)[。！？?!…]?", text.strip()))
+
+
 def _is_orphaned_fragment(
     prev: ASRDataSeg,
     cur: ASRDataSeg,
@@ -218,6 +221,10 @@ def _is_orphaned_fragment(
     cur_text = cur.text.strip()
     if not prev_text or not cur_text:
         return False
+    same_segment = bool(prev_words and cur_words and prev_words[-1].seg_index == cur_words[0].seg_index)
+    if (same_segment and cur.end_time - cur.start_time < 300 and prev_text == cur_text
+            and len(normalize(cur_text)) >= 2 and prev_text.endswith(("?", "？"))):
+        return True
     if _TERMINAL_PUNCT.search(prev_text):
         return False
     prev_norm = normalize(prev_text)
@@ -231,6 +238,8 @@ def _is_orphaned_fragment(
         return False
     if len(set(cur_norm)) == 1 and set(prev_norm) == set(cur_norm):
         return False
+    if same_segment and _attached_tail(cur_text) and cur.end_time - cur.start_time < 700:
+        return True
     if _SHORT_TAIL_FRAGMENT.match(cur_text) and not cur_text.endswith(("?", "？")):
         return True
     if _BOUND_FRAGMENT_START.match(cur_text):
@@ -715,6 +724,24 @@ class JapaneseSegmentRefiner:
                         events.append({"action": flags[0], "before": [row], "after": [row.copy()]})
                 continue
 
+            attached = (len(group) > 1 and _attached_tail(orig_cues[-1].text)
+                        and orig_cues[-1].end_time - orig_cues[-1].start_time < 700
+                        and group[-2][1][-1].seg_index == group[-1][1][0].seg_index)
+            if attached and len(parts) == 1 and len(normalize(original_text)) > self.max_chars:
+                # Rebalance at an earlier safe boundary rather than restoring an orphan.
+                cuts = []
+                for k in range(1, len(combined_words)):
+                    scored = _score_split(combined_words, k)
+                    if not scored or scored[0] < .5:
+                        continue
+                    halves = (combined_words[:k], combined_words[k:])
+                    if all(len("".join(w.norm for w in part)) <= self.max_chars
+                           and part[-1].end_ms - part[0].start_ms >= 700 for part in halves):
+                        cuts.append((scored[0], k))
+                if cuts:
+                    k = max(cuts)[1]
+                    parts = [(combined_words[:k], False), (combined_words[k:], False)]
+                    flags.append("rebalance_attached_tail")
             new_cues = _render_original_parts(original_text, parts)
             has_midword_chop = len(orig_cues) > 1 and any(
                 (re.search(r"[ァ-ヺー]$", a.text.strip()) and re.match(r"^[ァ-ヺー]", b.text.strip()))
@@ -722,7 +749,7 @@ class JapaneseSegmentRefiner:
                 for a, b in zip(orig_cues, orig_cues[1:])
             )
             width_limit = max(self.max_chars, max(len(normalize(c.text)) for c in orig_cues)) + (
-                4 if has_midword_chop else 0
+                4 if has_midword_chop or attached else 0
             )
             if not new_cues or (len(group) > 1 and any(len(normalize(c.text)) > width_limit for c in new_cues)):
                 refined.extend(orig_cues)
@@ -760,6 +787,18 @@ class JapaneseSegmentRefiner:
                     after.insert(0, before[0])
                 events.append({"action": "resolve_overlap", "before": before, "after": after})
             aligned.append(cue)
+
+        # Use only unoccupied time. Never cross a following speaker or guess the media end.
+        for i in range(len(aligned) - 1):
+            cue = aligned[i]
+            new_end = min(cue.start_time + 700, aligned[i + 1].start_time)
+            if cue.start_time < cue.end_time < new_end:
+                aligned[i] = ASRDataSeg(cue.text, cue.start_time, new_end)
+                events.append({
+                    "action": "extend_short_display",
+                    "before": [{"text": cue.text, "start_ms": cue.start_time, "end_ms": cue.end_time}],
+                    "after": [{"text": cue.text, "start_ms": cue.start_time, "end_ms": new_end}],
+                })
 
         # Final global text-preservation assertion (fail-safe fallback if ever violated).
         if "".join(c.text for c in aligned) != "".join(c.text for c in segments):

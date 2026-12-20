@@ -22,6 +22,7 @@ from app.core.bk_asr.gap_verifier import (
     READINGS_AGREE,
     QWEN_SILENCE_STEMS,
     WHISPER_SILENCE_TEMPLATES,
+    is_non_dialogue_stage_tag,
     whisper_stock_phrase,
     japanese_relisten_catalog,
     _qwen_clips,
@@ -40,7 +41,7 @@ logger = setup_logger("row_retranscriber")
 # Cached relisten entries keep two layers. Model readings are acoustic evidence and
 # stay valid. Context scores (fit / Chinese gloss) depend on the scoring prompt and
 # on what context was sent, so they are reused only under the same signature.
-RELISTEN_SCORING_VERSION = "relisten-scoring-v3"
+RELISTEN_SCORING_VERSION = "relisten-scoring-v4"
 
 
 def relisten_scoring_signature(
@@ -419,6 +420,11 @@ def _extract_row_clip(
     clip_start, clip_end = _row_clip_bounds(start_ms, end_ms, pad_ms)
     extract_pcm16_clip(media_path, clip_start, clip_end, output_wav, boost_audio=boost_audio,
                        fine_seek=True, runner=run_process)
+    return _finish_row_clip(output_wav, boost_audio=boost_audio)
+
+
+def _finish_row_clip(output_wav: Path, *, boost_audio: bool) -> dict:
+    """Measure before applying the existing preview gain, including batched FFmpeg outputs."""
     if not output_wav.is_file():
         return {}
     with wave.open(str(output_wav), "rb") as clip:
@@ -653,13 +659,18 @@ class MultiPassCandidate:
 
     @property
     def risky(self):
-        return self.context_fit == "unlikely" or self.is_looping or _single_model_stock(self)
+        return (
+            self.context_fit == "unlikely"
+            or self.is_looping
+            or is_non_dialogue_stage_tag(self.text)
+            or _single_model_stock(self)
+        )
 
     @property
     def reusable_gloss(self):
         if self.risky:
             return ""
-        if re.search(r"[ぁ-ゖァ-ヺヽヾゝゞｦ-ﾝ]", self.chinese_gloss):
+        if re.search(r"[ぁ-ゖァ-ヺーヽヾゝゞｦ-ﾝ]", self.chinese_gloss):
             return ""
         return self.chinese_gloss.strip()
 
@@ -1071,6 +1082,20 @@ def _unresolved_audition_reason(result, best, ranked):
     return ""
 
 
+def long_span_dialogue(result):
+    """Find substantive readings that a short interjection could obscure."""
+    from app.core.subtitle_processor.subtitle_cleaner import is_nonverbal
+
+    if not result.decode_succeeded or result.end_ms - result.start_ms < 7000:
+        return []
+    return [
+        c for c in result.candidates
+        if not c.risky and not c.matches_rejected and len(normalize(c.text)) >= 8
+        and not is_nonverbal(c.text)
+        and not (c.sources and all("扩窗" in s for s in c.sources))
+    ]
+
+
 def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = ()):
     """Apply the same recommendation policy to live results and restored evidence."""
     normalized_cands = []
@@ -1079,6 +1104,12 @@ def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = 
             c = replace(c, matches_rejected=True)
         normalized_cands.append(c)
     ranked = sorted(normalized_cands, key=_candidate_priority)
+    # Repeated passes of the same model are not evidence that a one-syllable
+    # response accounts for an entire long interval. Never auto-adopt the expansion.
+    dialogue = (long_span_dialogue(replace(result, candidates=ranked))
+                if any(len(normalize(c.text)) <= 2 and not c.is_looping for c in ranked) else [])
+    if dialogue:
+        ranked.sort(key=lambda c: c not in dialogue)
     baseline = result.baseline_text or result.recommended_text
     original = next((c for c in ranked if normalize(c.text) == normalize(baseline)), None)
     withdrawn = original is not None and original.context_fit == "unlikely"
@@ -1096,6 +1127,11 @@ def apply_multipass_context_ranking(result, *, protected_terms: Sequence[str] = 
         best = None
         audition = True
         note = "需试听：保存的语境评分已过期（评分规则或上下文已变），读数仍可用，请重新评分或试听确认"
+    elif dialogue:
+        audition = True
+        note = "需试听：长时段内短音与完整对白候选冲突，请听完整片段"
+        if best not in dialogue:
+            best = None
     elif (best and not dual_support
             and any(c.matches_rejected and not c.is_looping and c.context_fit == "good" and c.both_models
                     for c in ranked)

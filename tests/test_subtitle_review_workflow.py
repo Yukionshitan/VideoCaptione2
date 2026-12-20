@@ -683,7 +683,7 @@ class FiveStepWorkflowUITests(_IsolatedCase):
         with patch("app.components.subtitle_edit_controls.QMessageBox") as prompt_type:
             prompt = prompt_type.return_value
             translate, ignore, proceed, cancel = [object() for _ in range(4)]
-            prompt.addButton.side_effect = [translate, ignore, proceed, cancel]
+            prompt.addButton.side_effect = [translate, ignore, proceed, object(), cancel]
             prompt.clickedButton.return_value = ignore
             self.assertFalse(review._confirm_untranslated_rows())
 

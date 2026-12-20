@@ -23,7 +23,7 @@ from app.common.config import cfg
 from app.core.bk_asr.asr_data import ASRData, reserve_srt_output
 from app.core.bk_asr.asr_evidence import ASREvidenceTrack, project_evidence_path
 from app.core.bk_asr.audio_clips import audio_source_signature, resolve_project_audio
-from app.core.bk_asr.hallucination_audit import unresolved_verification_regions
+from app.core.bk_asr.hallucination_audit import unresolved_verification_regions, weak_repetition_regions
 from app.core.bk_asr.asr_verifier import (
     ASRVerifier,
     DETECTOR_POLICY_VERSION,
@@ -284,6 +284,9 @@ class ProjectService:
             )
             # Retry transient read failures on the next lookup.
             self._relisten_evidence_stamp = stamp if track or not any(stamp[1:]) else None
+        report = getattr(self.workspace, "shadow_report", None)
+        if report and self._verification_regions is not None:
+            return (*self._verification_regions, *weak_repetition_regions(report))
         return self._verification_regions
 
     def relisten_verification_spans(self, media_path=None):
@@ -526,6 +529,11 @@ class ProjectService:
         work_out = self.workspace.work_output_path
         pub_out = self.workspace.publish_output_path
 
+        # Confirming a delivery may have changed both task.output_path and pending[1].
+        # A later ordinary save still belongs to the designated working copy.
+        if (not publish and work_out and pub_out and not _is_raw_subtitle(work_out)
+                and Path(work_out).resolve() != Path(pub_out).resolve()):
+            return work_out
         if publish:
             if pub_out and not _is_raw_subtitle(pub_out):
                 if soft_delivery and video_path and str(pub_out).lower().endswith(".ass"):
@@ -721,6 +729,19 @@ class ProjectService:
             if publish_output_path
             else None
         )
+        # The last output may be the delivered file even if a draft exists.
+        # Restore roles only for the original input that produced this snapshot.
+        opened_role = state.output_status(file_path)
+        if restore_reviewed and task is None and opened_role != "published":
+            source = Path(resolve_project_source(file_path, resolved_video)) if opened_role == "draft" else Path(file_path)
+            destinations = state.review_destinations_for(source)
+            if destinations:
+                saved_work, saved_publish = destinations
+                if not work_output_path or Path(work_output_path).resolve() == saved_publish:
+                    resolved_work = str(saved_work)
+                if not publish_output_path or Path(publish_output_path).resolve() == saved_work:
+                    resolved_publish = str(saved_publish)
+        self.workspace.output_status = opened_role or state.output_status(reviewed_output or resolved_work)
         self.workspace.work_output_path = resolved_work
         self.workspace.publish_output_path = resolved_publish
         self.workspace.structural_edit_occurred.emit()
@@ -862,6 +883,8 @@ class ProjectService:
             resolved_layout = layout or cfg.subtitle_layout.value
             task = self.workspace.task
             sub_cfg = getattr(task, "subtitle_config", None)
+            publish_target = self.resolve_save_target(publish=True) if not require_unchanged_source else None
+            publishing = bool(publish_target and Path(publish_target).resolve() == output_path)
             export_all = is_main_output and cfg.export_all_layouts.value and getattr(sub_cfg, "need_translate", False)
             if freeze_all or export_all or (
                 not require_unchanged_source and resolved_layout != "仅原文" and output_path.suffix.lower() != ".json"
@@ -896,9 +919,11 @@ class ProjectService:
                     self.workspace.target_language = resolved_lang
             proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
             with proj_state.saving(state_path, on_rollback=rollback_output):
-                if require_unchanged_source or is_main_output:
+                if require_unchanged_source or is_main_output or publishing:
                     self._check_loaded_subtitle_inputs(state_source)
                 self._check_reviewed_output_inputs(resolved_target)
+                if not saving_source:
+                    proj_state.check_output_unchanged(output_path)
                 gap_file = gap_store_path(resolved_target)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 snapshots = {path: snapshot_file(path) for path in (*ASRData.output_files(output_path), gap_file)}
@@ -909,9 +934,23 @@ class ProjectService:
                     asr_data.save(resolved_target, ass_style=style_str, layout=resolved_layout)
                 if not asr_data.segments or self.workspace.gap_records or gap_file.exists():
                     save_gap_store(resolved_target, self.workspace.gap_records, subtitles=asr_data.segments)
-                if is_main_output and output_path != canonical_source and canonical_source.is_file():
-                    proj_state.record_reviewed_subtitle(canonical_source, output_path,
-                                                       [seg.segment_id for seg in asr_data.segments])
+                if (is_main_output or publishing) and output_path != canonical_source and canonical_source.is_file():
+                    is_working_copy = bool(
+                        self.workspace.batch_review_file_path
+                        or (publish_target and not publishing)
+                        or (not self.workspace.publish_output_path and not freeze_all
+                            and is_main_output and getattr(task, "stage_for_review", False))
+                    )
+                    incomplete = (
+                        (getattr(sub_cfg, "need_translate", False) or any(s.translated_text for s in asr_data.segments))
+                        and (resolved_layout != "仅原文" or export_all)
+                        and any(s.review_status != "ignored" and not (s.translated_text or "").strip()
+                                for s in asr_data.segments)
+                    )
+                    proj_state.record_reviewed_subtitle(
+                        canonical_source, output_path, [seg.segment_id for seg in asr_data.segments],
+                        draft=is_working_copy or incomplete,
+                    )
                 if saving_source:
                     saved_source_inputs = _subtitle_inputs(state_source)
 
@@ -920,6 +959,16 @@ class ProjectService:
                 self._loaded_subtitle_inputs = saved_source_inputs
             elif is_main_output and output_path != canonical_source:
                 self._reviewed_output_inputs = _subtitle_inputs(resolved_target)
+            if is_main_output and output_path != canonical_source:
+                self.workspace.output_status = proj_state.reviewed_subtitle.get("status", "")
+            if publishing and not saving_source:
+                # An automatically resolved video-side path may not have been
+                # supplied on load. Keep it distinct when task.output_path changes.
+                outputs = proj_state.recorded_outputs()
+                if "draft" in outputs and "published" in outputs and outputs["published"][0] == output_path:
+                    self.workspace.publish_output_path = resolved_target
+                    if not self.workspace.work_output_path or Path(self.workspace.work_output_path).resolve() == output_path:
+                        self.workspace.work_output_path = str(outputs["draft"][0])
             remember_media(resolved_target, media_path)
             remember_translation_project(resolved_target, state_source, media_path)
             for seg in asr_data.segments:
@@ -1132,10 +1181,19 @@ class ProjectService:
         audio_signature = dialogue.signature() if dialogue else None
         same_audio = report is not None and report.telemetry.get("audio_source") == audio_signature
         same_policy = report is not None and report.telemetry.get("detector_policy_version") == DETECTOR_POLICY_VERSION
+        # A report created before Qwen was installed has no independent readings.
+        # Rebuild it once the local verifier becomes available.
+        verifier = None
+        if same_audio and same_policy and dialogue and not report.telemetry.get("secondary_available"):
+            verifier = ASRVerifier()
+            if verifier.dual_verifier.available:
+                same_policy = False
         reuse = same_audio and same_policy and report.matches_track(track)
         if not reuse and same_audio and same_policy and any(cue.segment_id for cue in track.subtitle_projection.cues):
             report.rebind_segment_ids_from_track(track)
-        if reuse or (same_audio and same_policy and report.matches_track(track)):
+        matched = reuse or (same_audio and same_policy and report.matches_track(track))
+        retry = bool(matched and dialogue and report.telemetry.get("secondary_pending"))
+        if matched and not retry:
             report.gap_dedup_summary = deduplicate_against_gap_review(
                 report.evidence,
                 records,
@@ -1143,10 +1201,12 @@ class ProjectService:
             )
         else:
             previous = report
-            report = ASRVerifier().run_shadow(
+            reuse = False
+            report = (verifier or ASRVerifier()).run_shadow(
                 track,
                 gap_records=records,
-                run_secondary=False,
+                run_secondary=bool(dialogue), targeted_only=True,
+                retry_report=previous if retry else None,
                 vocal_wav_path=dialogue.path if dialogue else None,
             )
             report.telemetry["audio_source"] = audio_signature

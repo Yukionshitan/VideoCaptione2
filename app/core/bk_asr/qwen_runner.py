@@ -17,6 +17,7 @@ from app.config import APPDATA_PATH, MODEL_PATH, ROOT_PATH
 from app.core.utils.cancellation import check_cancelled, run_process
 from app.core.utils.logger import setup_logger
 from .gpu_runtime import gpu_worker_slot, resolve_cuda_python, resolve_gpu_python, worker_env
+from .qwen_session import gpu_session
 
 logger = setup_logger("qwen_runner")
 
@@ -162,7 +163,7 @@ class QwenLocalRunner:
         work_dir = Path(work_dir)
         results = {}
         if self.gpu_model_dir is not None:
-            with gpu_worker_slot():
+            with gpu_worker_slot(keep_qwen=True):
                 python = resolve_cuda_python()
                 if python is not None:
                     results = self._run_worker(
@@ -186,16 +187,15 @@ class QwenLocalRunner:
         output_path.unlink(missing_ok=True)
         manifest_path.write_text(json.dumps(clips, ensure_ascii=False), encoding="utf-8")
         try:
-            run_process(
-                [*command, str(manifest_path), str(output_path)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=timeout,
-                creationflags=_HIDDEN,
-                env=worker_env(cpu_threads=2 if backend == "gpu" else None),
-                heartbeat=heartbeat,
-            )
+            env = worker_env(cpu_threads=2 if backend == "gpu" else None)
+            if backend != "gpu" or not gpu_session.run(
+                command, manifest_path, output_path, timeout=timeout, heartbeat=heartbeat, env=env,
+            ):
+                run_process(
+                    [*command, str(manifest_path), str(output_path)], check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
+                    creationflags=_HIDDEN, env=env, heartbeat=heartbeat,
+                )
         except (OSError, subprocess.SubprocessError) as exc:
             err_tail = (getattr(exc, "stderr", b"") or b"")[-350:]
             if isinstance(err_tail, bytes):

@@ -25,6 +25,7 @@ Whenever derived logic changes in any of these pipelines, bump the corresponding
 | Japanese boundary refiner | `REFINER_VERSION` | `app/core/bk_asr/japanese_segment_refiner.py` |
 | Relisten context scoring | `RELISTEN_SCORING_VERSION` | `app/core/bk_asr/row_retranscriber.py` |
 | Auto-glossary LLM cache | `AUTO_GLOSSARY_CACHE_VERSION` | `app/core/subtitle_processor/auto_glossary.py` |
+| Semantic review checkpoints | `SEMANTIC_REVIEW_VERSION` | `app/core/subtitle_processor/semantic_review.py` |
 
 - `FasterWhisperASR._read_cache_entry` explicitly validates `derived_verification.hallucination_filter_version` and `refiner_version` (in addition to cache keys) so fallback key reads reject outdated entries.
 - `ASRVerifierReport.preserve_unchanged_ids(previous)` preserves user dismissal IDs across `DETECTOR_POLICY_VERSION` upgrades for byte-equivalent evidence records.

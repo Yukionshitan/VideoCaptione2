@@ -77,7 +77,7 @@ def transcribe_batch(model, entries: list[dict]):
         yield response
 
 
-def decode(model_dir: Path, manifest: Path, output: Path) -> None:
+def load_model(model_dir: Path):
     enable_cuda_blocking_sync()
     import torch
     configure_worker_torch_threads(torch)
@@ -92,6 +92,10 @@ def decode(model_dir: Path, manifest: Path, output: Path) -> None:
         str(model_dir), dtype=dtype, device_map="cuda:0",
         max_inference_batch_size=4, max_new_tokens=512, local_files_only=True,
     )
+    return model, converter
+
+
+def decode_loaded(model, converter, manifest: Path, output: Path) -> None:
     entries = json.loads(manifest.read_text(encoding="utf-8"))
     with output.open("w", encoding="utf-8") as results:
         for offset in range(0, len(entries), 4):
@@ -104,5 +108,20 @@ def decode(model_dir: Path, manifest: Path, output: Path) -> None:
                 results.flush()
 
 
+def decode(model_dir: Path, manifest: Path, output: Path) -> None:
+    decode_loaded(*load_model(model_dir), manifest, output)
+
+
+def serve(model_dir: Path) -> None:
+    loaded = load_model(model_dir)
+    for line in sys.stdin.buffer:
+        manifest, output, marker = map(Path, json.loads(line))
+        decode_loaded(*loaded, manifest, output)
+        marker.touch(exist_ok=False)
+
+
 if __name__ == "__main__":
-    decode(*(Path(arg) for arg in sys.argv[1:]))
+    if sys.argv[2:] == ["--serve"]:
+        serve(Path(sys.argv[1]))
+    else:
+        decode(*(Path(arg) for arg in sys.argv[1:]))

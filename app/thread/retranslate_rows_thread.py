@@ -12,7 +12,9 @@ from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, trim_subtitle_ending
 from app.core.bk_asr.asr_evidence import load_project_evidence
 from app.core.entities import SubtitleConfig, TranslatorServiceEnum
 from app.core.subtitle_processor.errors import truncate_preview
-from app.core.subtitle_processor.rate_limit import normalize_llm_credentials
+from app.core.subtitle_processor.rate_limit import (
+    MAX_RETRY_AFTER_SECONDS, RateLimitRegistry, normalize_llm_credentials, retry_time_hint,
+)
 from app.core.subtitle_processor.translate import (
     OpenAITranslator,
     TranslatorFactory,
@@ -249,6 +251,12 @@ class RetranslateRowsThread(CancellableThread):
         )
         if service == TranslatorServiceEnum.OPENAI:
             base_url, api_key = normalize_llm_credentials(cfg.base_url, cfg.api_key)
+            # Cached resumes still need to run local validation and can recover clean hits.
+            if not common["use_cache"]:
+                wait, status = RateLimitRegistry.blocked_remaining(base_url, api_key)
+                if wait > MAX_RETRY_AFTER_SECONDS:
+                    raise ValueError(f"翻译服务限流（HTTP {status or 429}），已暂停未发送的补翻请求"
+                                     + retry_time_hint(wait))
             return OpenAITranslator(
                 **common, model=(cfg.llm_model or "").strip() or "gpt-4o-mini",
                 custom_prompt=self.custom_prompt_text or "", is_reflect=cfg.need_reflect,

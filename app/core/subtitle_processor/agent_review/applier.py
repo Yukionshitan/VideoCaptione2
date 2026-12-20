@@ -27,8 +27,11 @@ from app.core.subtitle_processor.agent_review.models import (
     agent_row_keys,
     is_row_protected_from_agent,
     is_user_edited_uncertain_row,
+    requires_review_audio,
 )
 from app.core.subtitle_processor.segment_identity import new_segment_id
+from app.core.subtitle_processor.term_rules import has_unprotected_kana
+from app.core.subtitle_processor.translation_context import review_context_hash
 
 
 def _align_reviewed_translation(row: dict) -> None:
@@ -52,8 +55,10 @@ def apply_agent_decisions_to_model_data(
     dismissed_ids: Sequence[str] = (),
     current_alert_keys: Optional[Dict[str, str]] = None,
     target_language: str = "",
+    project_context=None,
     auto_apply_confidences: Sequence[str] = ("high",),
     allow_destructive_on_user_edited: bool = False,
+    allow_protected_semantic: bool = False,
 ) -> Tuple[dict, List[Any], List[dict], AgentApplySummary]:
     """Apply only decisions whose original evidence still matches the live model."""
     working_data = deepcopy(model_data)
@@ -76,6 +81,9 @@ def apply_agent_decisions_to_model_data(
             manifest_by_id[str(entry["item_id"])] = entry
 
     key_by_sid = agent_row_keys(working_data)
+    context_hash = review_context_hash(project_context) if any(
+        requires_review_audio(entry) for entry in manifest_by_id.values()
+    ) else None
     deleted_keys: Set[str] = set()
     inserted_rows: List[dict] = []
     retranslate_sids: Set[str] = set()
@@ -106,7 +114,17 @@ def apply_agent_decisions_to_model_data(
             continue
 
         is_gap = m_item.get("source") == "gap"
-        unbound = m_item.get("source") == "verifier" and m_item.get("row_index") == -1
+        alert_ids = set(m_item.get("alert_ids") or [dec.item_id])
+        audio_review = m_item.get("review_with_audio") is True
+        semantic = requires_review_audio(m_item)
+        # UI imports always supply live keys. A detached in-memory review without
+        # either a queue or a saved context can still use the caller's language rules.
+        if (semantic and (current_alert_keys is not None or m_item.get("review_context_hash"))
+                and m_item.get("review_context_hash") != context_hash):
+            summary.skipped_stale += 1
+            continue
+        protected = False
+        unbound = m_item.get("source") in ("verifier", "verification_region") and m_item.get("row_index") == -1
         live_key = None
         cue = None
         if is_gap:
@@ -128,7 +146,8 @@ def apply_agent_decisions_to_model_data(
             if live_key is None or live_key in deleted_keys:
                 summary.skipped_stale += 1
                 continue
-            if is_row_protected_from_agent(working_data[live_key]):
+            protected = is_row_protected_from_agent(working_data[live_key])
+            if (protected and not semantic) or (semantic and working_data[live_key].get("review_status") == "ignored"):
                 summary.skipped_protected += 1
                 continue
 
@@ -141,22 +160,51 @@ def apply_agent_decisions_to_model_data(
                     bool(row.get("corrected_text")) or row.get("translation_basis") == "proposed_correction"
                 )
                 defer_user_edited_destructive = dec.action in ("delete", "replace", "mark_ignored") or clears_correction
-        if unbound or dec.action == "needs_human" or dec.confidence not in auto_conf_set or defer_user_edited_destructive:
+        listened = decision_bundle.audio_listened and (not semantic or bool(m_item.get("audio_clip")))
+        kana_blocked = False
+        guard = ""
+        if semantic:
+            if dec.action in ("keep", "replace") and live_key is not None:
+                row = working_data[live_key]
+                src = row.get("original_subtitle") or ""
+                tr = row.get("translated_subtitle") or ""
+                if dec.action == "replace":
+                    proposed = dec.new_original.strip() or src
+                    tr = dec.new_translation.strip() or (tr if proposed == src else "")
+                    src = proposed
+                kana_blocked = has_unprotected_kana(src, tr, target_language, project_context)
+            if not listened:
+                guard = "音频缺失、校验失败或未确认听完原声"
+            elif kana_blocked:
+                guard = "中文译文仍有未豁免的日文假名"
+            elif protected and not allow_protected_semantic:
+                guard = "受保护行"
+        blocked = bool(guard)
+        if blocked or unbound or dec.action == "needs_human" or dec.confidence not in auto_conf_set or defer_user_edited_destructive:
+            can_unlock_adopt = bool(
+                semantic
+                and protected
+                and listened
+                and not kana_blocked
+                and not unbound
+                and dec.action in ("keep", "replace", "mark_ignored", "delete")
+            )
             summary.advisories[dec.item_id] = {
                 **dec.to_dict(),
+                "reason": f"{guard}，仅供参考。{dec.reason}" if guard else dec.reason,
                 "action_label": ACTION_LABELS_ZH[dec.action],
                 "confidence_label": CONFIDENCE_LABELS_ZH[dec.confidence],
                 "agent_name": decision_bundle.agent_name,
-                "audio_listened": decision_bundle.audio_listened,
+                "audio_listened": listened,
                 "manifest_item": deepcopy(m_item),
                 "batch_id": decision_bundle.batch_id,
                 "target_language": target_language,
-                "adoptable": not unbound and dec.action != "needs_human",
+                "adoptable": not blocked and not unbound and dec.action != "needs_human",
+                "can_unlock_adopt": can_unlock_adopt,
             }
             summary.deferred_for_human += 1
             continue
 
-        alert_ids = set(m_item.get("alert_ids") or [dec.item_id])
         if is_gap:
             if dec.action in ("keep", "delete", "mark_ignored"):
                 records_by_gap_id[gid] = {**record, "gap_id": gid, "resolution": "dismissed"}
@@ -203,6 +251,15 @@ def apply_agent_decisions_to_model_data(
             continue
 
         seg = working_data[live_key]
+        if dec.action == "keep" and semantic:
+            # A cleared semantic suspicion says nothing about an unrelated pending rewrite.
+            summary.dismissed_item_ids.update(
+                iid for iid in alert_ids if iid.startswith("semantic:")
+                or (audio_review and not iid.startswith(("tr-fail:", "tr-empty:", "tr-corr:")))
+            )
+            summary.applied_keep += 1
+            summary.details.append(f"[#{live_key}] 已核对语义，保留原文和译文：{dec.reason}")
+            continue
         if dec.action == "keep":
             seg.pop("translation_note", None)
             seg.pop("corrected_text", None)
@@ -247,6 +304,8 @@ def apply_agent_decisions_to_model_data(
                 if not seg.get("original_asr_text"):
                     seg["original_asr_text"] = seg["original_subtitle"]
                 seg["original_subtitle"] = new_orig
+                seg.pop("correction_decision", None)
+                seg.pop("correction_decision_text", None)
             if new_trans:
                 seg["translated_subtitle"] = new_trans
                 if target_language:

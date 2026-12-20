@@ -68,9 +68,8 @@ logger = setup_logger("asr_verifier")
 
 SHADOW_VERIFIER_SCHEMA_VERSION = 1
 ASR_VERIFIER_VERSION = "asr-verifier-v1-shadow"
-# v5: VAD-blind acoustic gap detection (gap_vad_blind_acoustic). Saved v4 reports
-# predate it and are rebuilt on open; dismissals carry over via preserve_unchanged_ids.
-DETECTOR_POLICY_VERSION = "v5"
+# v8: distinguish missing secondary results from completed empty readings.
+DETECTOR_POLICY_VERSION = "v8"
 
 _SINGLE_KANA_LOOP_RE = re.compile(r"([ぁ-ゖァ-ヺ])\1{7,}")
 _PHRASE_REPEAT_RE = re.compile(r"(?:(.{1,4})\1{3,}|(.{4,24}?)\2{2,})")
@@ -351,7 +350,8 @@ class AnomalyDetector:
             if resolved_vad is not None:
                 # Separated dialogue has its own RMS floor. The mix prefilter must
                 # not discard quiet candidates before the activity gate sees them.
-                coverage = cfg.diagnostics
+                # Avoid treating background music in a mix as quiet dialogue.
+                coverage = replace(cfg.diagnostics, relative_vad=cfg.diagnostics.relative_vad and orig_audio is None)
                 if orig_audio is None and vocal_audio is not None:
                     coverage = replace(coverage, min_gap_rms_db=cfg.min_vocal_rms_db)
                 telemetry["gap_prefilter_rms_db"] = coverage.min_gap_rms_db
@@ -359,7 +359,6 @@ class AnomalyDetector:
                     track,
                     resolved_vad,
                     wav_path=vad_source_file,
-                    measure_span=_measure_open_wav_acoustics,
                     config=coverage,
                 )
                 telemetry["word_coverage_ratio"] = cov.get("word_coverage_ratio")
@@ -401,7 +400,11 @@ class AnomalyDetector:
                         gate_passed = False
                         gate_reasons.append("gap_too_short")
 
-                    if vocal_only:
+                    adaptive = "relative_score" in gap
+                    if adaptive and (vocal_only or not vocal_m):
+                        # Coverage already required local SNR and voiced frames.
+                        (vocal_m if vocal_only else orig_m)["relative_score"] = gap["relative_score"]
+                    elif vocal_only:
                         # Separated vocal track (e.g. BS-RoFormer dialogue_16k.wav):
                         # skip original-mix BGM gates and retention delta; gate on vocal thresholds only.
                         if vocal_m["rms_db"] < cfg.min_vocal_rms_db:
@@ -459,6 +462,8 @@ class AnomalyDetector:
                             primary_text="",
                             gap_id=f"shadow-gap-{start_ms}-{end_ms}",
                             reason_codes=[str(gap.get("kind") or "gap_inter_cue")] + (
+                                ["relative_activity"] if adaptive else []
+                            ) + (
                                 ["quiet_vocal_gap"] if vocal_only and vocal_m["rms_db"] < cfg.diagnostics.min_gap_rms_db
                                 else []
                             ),
@@ -480,7 +485,16 @@ class AnomalyDetector:
             raw_seg_by_idx = {s.raw_seg_index: s for s in track.raw_evidence.raw_segments}
             is_ja = (track.language or track.detected_language or "ja").lower().startswith("ja")
 
-            for cue in track.subtitle_projection.cues:
+            cues = track.subtitle_projection.cues
+            repeated = set()
+            for left, middle, right in zip(cues, cues[1:], cues[2:]):
+                norm = normalize_asr_text(middle.text)
+                if (0 < len(norm) <= 8 and normalize_asr_text(left.text) == norm == normalize_asr_text(right.text)
+                        and max(middle.start_ms - left.end_ms, right.start_ms - middle.end_ms) <= 2500
+                        and all(0 < c.end_ms - c.start_ms <= 3500 for c in (left, middle, right))):
+                    repeated.update(c.cue_index for c in (left, middle, right))
+
+            for cue in cues:
                 check_cancelled()
                 mapped_words = [word_by_id[wid] for wid in cue.source_word_ids if wid in word_by_id]
                 norm_text = normalize_asr_text(cue.text)
@@ -516,6 +530,20 @@ class AnomalyDetector:
                     default=None,
                 )
                 has_collapsed_word = any((w.end_ms - w.start_ms) <= 40 for w in mapped_words)
+
+                acoustic = vocal_m or orig_m
+                if (cue.cue_index in repeated and mean_prob is not None
+                        and mean_prob < cfg.weak_speech_mean_prob_threshold and acoustic
+                        and (acoustic["rms_db"] < -40 or acoustic["voiced_frame_ratio"] < .18)):
+                    candidates.append(AnomalyCandidate(
+                        candidate_id=f"cand-run-{cue.cue_index}", suspect_type="weak_speech",
+                        error_category="recognition_error", start_ms=cue.start_ms, end_ms=cue.end_ms,
+                        primary_text=cue.text, segment_id=cue.segment_id or None, cue_index=cue.cue_index,
+                        source_word_ids=list(cue.source_word_ids), audio_source=cue_audio_source,
+                        acoustic_metrics=orig_m, vocal_metrics=vocal_m, needs_secondary_decode=True,
+                        reason_codes=["weak_repeated_short", "low_mean_word_probability"],
+                    ))
+                    continue
 
                 # 2.0. Garbled / unassigned Unicode glitch (e.g. U+3098 or standalone dakuten clusters)
                 if has_garbled_unicode(cue.text):
@@ -770,6 +798,16 @@ def _secondary_targets(candidates, limit):
         return []
     if len(eligible) <= limit:
         return eligible
+    # Prefer the best quiet/intra-cue candidates while preserving category coverage.
+    priority = [c for c in eligible if "weak_repeated_short" in c.reason_codes
+                or "relative_activity" in c.reason_codes or "gap_intra_cue" in c.reason_codes
+                or (c.error_category == "alignment_anomaly" and c.end_ms - c.start_ms >= 3000)]
+    priority.sort(key=lambda c: ("weak_repeated_short" not in c.reason_codes,
+                                 -c.acoustic_metrics.get("relative_score", 0), c.start_ms))
+    head = priority[:max(1, limit // 2)]
+    picked = {c.candidate_id for c in head}
+    eligible = [c for c in eligible if c.candidate_id not in picked]
+    limit -= len(head)
     groups = {}
     for cand in eligible:
         groups.setdefault(cand.error_category, []).append(cand)
@@ -785,7 +823,7 @@ def _secondary_targets(candidates, limit):
                 remaining -= 1
                 if not remaining:
                     break
-    targets = []
+    targets = list(head)
     for category, count in quota.items():
         group = sorted(groups[category], key=lambda cand: cand.start_ms)
         targets.extend(group[(2 * i + 1) * len(group) // (2 * count)] for i in range(count))
@@ -1009,7 +1047,8 @@ class VerificationDecisionEngine:
                 if sec is not None:
                     sec_norm = normalize_asr_text(sec_text)
                     pri_norm = normalize_asr_text(cand.primary_text)
-                    if sec_norm and len(sec_norm) >= len(pri_norm) + 3:
+                    non_sub, _ = _is_non_substantive_qwen(sec_text, vocal_rms_db=energy_db)
+                    if not non_sub and len(sec_norm) >= len(pri_norm) + 3:
                         decision = "shadow_candidate_alignment"
                         reasons.append("stretched_span_contains_additional_speech")
                     else:
@@ -1416,6 +1455,8 @@ class ASRVerifier:
         vad_speech_spans: Optional[Sequence[Dict[str, Any]]] = None,
         gap_records: Optional[Sequence[Dict[str, Any]]] = None,
         run_secondary: bool = True,
+        targeted_only: bool = False,
+        retry_report: Optional[ASRVerifierReport] = None,
         revision_number: int = 1,
     ) -> ASRVerifierReport:
         """Execute 3-stage Shadow Mode verification without mutating `track` or official subtitles."""
@@ -1432,14 +1473,50 @@ class ASRVerifier:
         telemetry["projection_bound"] = any(cue.segment_id for cue in track.subtitle_projection.cues)
         sec_results: Dict[str, SecondaryVerificationResult] = {}
         sec_elapsed_ms = 0.0
-        if run_secondary and self.dual_verifier.available:
+        telemetry["secondary_available"] = bool(run_secondary and self.dual_verifier.available)
+        if telemetry["secondary_available"]:
+            targets = candidates
+            if targeted_only:
+                targets = [c for c in candidates if (
+                    {"relative_activity", "gap_vad_blind_acoustic", "gap_intra_cue", "weak_repeated_short"}
+                    .intersection(c.reason_codes)
+                    or c.error_category == "missing_speech" and c.end_ms - c.start_ms >= 6000
+                    or c.error_category == "alignment_anomaly" and c.end_ms - c.start_ms >= 3000
+                )]
+                targets = _secondary_targets(targets, min(32, self.config.max_decode_clips))
+            # A successfully decoded silence is evidence. A worker timeout or a
+            # partial JSONL file leaves the corresponding targets pending.
+            if targeted_only and retry_report is not None:
+                saved = retry_report.telemetry.get("secondary_completed", {})
+                for cand in targets:
+                    entry = saved.get(cand.candidate_id) if isinstance(saved, dict) else None
+                    if isinstance(entry, dict) and entry.get("input") == compute_config_hash(asdict(cand)):
+                        try:
+                            result = SecondaryVerificationResult(**entry["result"])
+                        except (KeyError, TypeError):
+                            continue
+                        if not result.error and result.candidate_id == cand.candidate_id:
+                            sec_results[cand.candidate_id] = result
+            pending = [c for c in targets if c.candidate_id not in sec_results]
             ts0 = time.perf_counter()
-            sec_results = self.dual_verifier.verify(
-                candidates,
-                wav_path=wav_path or vocal_wav_path,
-                config=self.config,
-            )
+            if pending:
+                fresh = self.dual_verifier.verify(
+                    pending,
+                    wav_path=wav_path or vocal_wav_path,
+                    config=self.config,
+                )
+                for cand in pending:
+                    result = fresh.get(cand.candidate_id)
+                    if result is not None and not result.error:
+                        sec_results[cand.candidate_id] = result
             sec_elapsed_ms = round((time.perf_counter() - ts0) * 1000.0, 2)
+            if targeted_only:
+                telemetry["secondary_pending"] = len(targets) - len(sec_results)
+                if telemetry["secondary_pending"]:
+                    telemetry["secondary_completed"] = {
+                        c.candidate_id: {"input": compute_config_hash(asdict(c)), "result": asdict(sec_results[c.candidate_id])}
+                        for c in targets if c.candidate_id in sec_results
+                    }
 
         evidence = self.decision_engine.decide(track, candidates, sec_results)
         gap_dedup_summary = deduplicate_against_gap_review(

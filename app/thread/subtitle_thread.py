@@ -20,7 +20,7 @@ from app.core.subtitle_processor.pipeline_runner import (
     SubtitlePipelineRunner,
     SubtitleStageCheckpoint,
 )
-from app.core.subtitle_processor.rate_limit import normalize_llm_credentials
+from app.core.subtitle_processor.rate_limit import BatchTransportError, FatalAPIError, normalize_llm_credentials
 from app.core.subtitle_processor.split import SubtitleSplitter
 from app.core.subtitle_processor.translate import TranslatorFactory
 from app.core.utils.cancellation import check_cancelled
@@ -158,7 +158,10 @@ class SubtitleThread(CancellableThread):
             self.finished.emit(result.video_path, result.output_path)
         except Exception as e:
             check_cancelled()
-            logger.exception("优化失败: %s", str(e))
+            if isinstance(e, (FatalAPIError, BatchTransportError)):
+                logger.error("优化失败: %s", e)
+            else:
+                logger.exception("优化失败: %s", e)
             current_stage = getattr(e, "_pipeline_stage", "init")
             if isinstance(e, SubtitleProcessError):
                 self.error_detail.emit(e.to_payload())

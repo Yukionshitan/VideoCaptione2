@@ -11,7 +11,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from qt_test_support import application as qt_application
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QEventLoop, QTimer, Qt
-from PyQt5.QtGui import QKeyEvent
+from PyQt5.QtGui import QKeyEvent, QMouseEvent
 from PyQt5.QtWidgets import QAbstractItemView, QLineEdit, QWidget
 from qfluentwidgets import (
     CheckBox,
@@ -335,6 +335,35 @@ class SubtitleWorkbenchDesignTests(_IsolatedUITestCase):
 
 
 class HomeAndSettingsRedesignTests(_IsolatedUITestCase):
+    def test_api_key_eye_toggles_on_click_and_resets_on_service_switch(self):
+        cfg.set(cfg.llm_service, LLMServiceEnum.GEMINI, save=False)
+        settings = SettingInterface()
+        self._widgets.append(settings)
+        settings.setAttribute(Qt.WA_DontShowOnScreen, True)
+        settings.show()
+        self.app.processEvents()
+        card = settings.llm_service_configs[LLMServiceEnum.GEMINI]["api_key"]
+        field = card.lineEdit
+        field.setText("test-key")
+        button = field.viewButton
+        self.assertTrue(button.isVisible())
+        self.assertEqual(field.echoMode(), QLineEdit.Password)
+        for mode in (QLineEdit.Normal, QLineEdit.Password):
+            for event, buttons in ((QEvent.MouseButtonPress, Qt.LeftButton),
+                                   (QEvent.MouseButtonRelease, Qt.NoButton)):
+                self.app.sendEvent(button, QMouseEvent(
+                    event, button.rect().center(), Qt.LeftButton, buttons, Qt.NoModifier
+                ))
+            self.app.processEvents()
+            self.assertEqual(field.echoMode(), mode)
+            self.assertEqual(field.text(), "test-key")
+
+        button.click()
+        settings.llmServiceCard.comboBox.setCurrentText(LLMServiceEnum.OPENAI.value)
+        settings.llmServiceCard.comboBox.setCurrentText(LLMServiceEnum.GEMINI.value)
+        self.assertEqual(field.echoMode(), QLineEdit.Password)
+        self.assertFalse(button.isChecked())
+
     def test_home_preset_quick_bar_and_recent_tasks_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             recent_file = Path(tmp) / "recent_tasks.json"

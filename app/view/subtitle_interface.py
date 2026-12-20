@@ -176,6 +176,7 @@ class SubtitleInterface(QWidget):
         self._audition_row = -1
         self._review_filter = "all"
         self._has_hidden_rows = False
+        self._hidden_review_rows = set()
         self._review_ui_dirty = False
         self._review_refresh_timer = QTimer(self)
         self._review_refresh_timer.setSingleShot(True)
@@ -761,8 +762,8 @@ class SubtitleInterface(QWidget):
         self.model.modelReset.connect(self.update_empty_state)
         self.model.layoutChanged.connect(self.stop_audition)
         self.model.modelReset.connect(self.stop_audition)
-        self.model.layoutChanged.connect(self._refresh_review_ui)
-        self.model.modelReset.connect(self._refresh_review_ui)
+        self.model.layoutChanged.connect(self._reset_review_filter)
+        self.model.modelReset.connect(self._reset_review_filter)
         self.model.dataChanged.connect(self._on_table_data_changed)
         self.workspace.project_about_to_change.connect(self._commit_subtitle_editor)
 
@@ -812,23 +813,36 @@ class SubtitleInterface(QWidget):
         host = self.parentWidget()
         return bool(host is not None and host.isVisible())
 
+    def _reset_review_filter(self, *_):
+        # Row numbers may now refer to another file or a different segment.
+        self._hidden_review_rows = None
+        self._refresh_review_ui()
+
     def _apply_review_filter(self, groups=None):
         if groups is None:
             groups = self.model.review_groups()
         matching = groups.get(self._review_filter)
         if matching is None and not self._has_hidden_rows:
+            self._hidden_review_rows = set()
             return
-        any_hidden = False
+        rows = range(self.model.rowCount())
+        hidden = set(rows).difference(matching) if matching is not None else set()
+        previous = self._hidden_review_rows
+        changed = rows if previous is None else sorted(previous ^ hidden)
+        if not changed:
+            self._hidden_review_rows = hidden
+            self._has_hidden_rows = bool(hidden)
+            return
+        updates = self.subtitle_table.updatesEnabled()
         self.subtitle_table.setUpdatesEnabled(False)
         try:
-            for row in range(self.model.rowCount()):
-                hidden = matching is not None and row not in matching
-                if hidden:
-                    any_hidden = True
-                self.subtitle_table.setRowHidden(row, hidden)
+            for row in changed:
+                if row < self.model.rowCount():
+                    self.subtitle_table.setRowHidden(row, row in hidden)
         finally:
-            self.subtitle_table.setUpdatesEnabled(True)
-        self._has_hidden_rows = any_hidden
+            self.subtitle_table.setUpdatesEnabled(updates)
+        self._hidden_review_rows = hidden
+        self._has_hidden_rows = bool(hidden)
 
     def _schedule_review_ui_refresh(self):
         self._review_ui_dirty = True
@@ -1497,6 +1511,9 @@ class SubtitleInterface(QWidget):
             self.workspace.target_language = str(getattr(lang_val, "value", lang_val) or "").strip()
         skipped = list(self._last_skipped_rows)
         self._last_skipped_rows = []
+        if output_path:
+            staged = getattr(self.task, "stage_for_review", False)
+            self.workspace.output_status = "draft" if staged or skipped else "published"
         self._dirty = False
         self.project_service.clear_review_drafts()
         self._clear_failure_state(clear_skips=True)
@@ -1637,7 +1654,7 @@ class SubtitleInterface(QWidget):
         if self.is_processing:
             return
         self._commit_subtitle_editor()
-        if not confirm_subtitle_output(self):
+        if not confirm_subtitle_output(self, main_output=True):
             return
         video_path = (
             self._pending_synthesis[0]

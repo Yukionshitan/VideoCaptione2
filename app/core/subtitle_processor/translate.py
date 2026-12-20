@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 import threading
 import retry
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from abc import ABC, abstractmethod
 from enum import Enum
 from openai import APIStatusError, OpenAI
@@ -69,6 +69,7 @@ from app.core.subtitle_processor.term_rules import (
     BatchDntMaskResult,
     compute_batch_rules_version,
     format_batch_glossary_prompt,
+    has_unprotected_kana,
     mask_texts_for_dnt,
     match_glossary_for_texts,
     verify_and_unmask_text,
@@ -439,21 +440,44 @@ class BaseTranslator(ABC):
             self._check_running()
             self._skip_failed_chunk(chunk, translated_dict, reason, options.get("_validated"))
 
+    def _dispatch_batches(self, requests, deferred, defer_overload):
+        """Refill the worker window at the shared endpoint's current concurrency."""
+        runner = getattr(self, "_request_runner", None)
+        pending = {}
+        cursor = 0
+        pool = self.executor
+        try:
+            while cursor < len(requests) or pending:
+                self._check_running()
+                # Cache hits still need local checks and may be deliverable during an outage.
+                # Without a cache, preserve unsent requests verbatim for the recovery probe.
+                if defer_overload and not self.use_cache and runner and runner.can_defer_overload:
+                    deferred.update(range(cursor, len(requests)))
+                    cursor = len(requests)
+                limit = min(self.thread_num, runner.bucket.dispatch_limit()) if runner else self.thread_num
+                while cursor < len(requests) and len(pending) < limit:
+                    chunk, options = requests[cursor]
+                    future = pool.submit(self._safe_translate_chunk, chunk, **options)
+                    pending[future] = cursor
+                    cursor += 1
+                if not pending:
+                    break
+                done, _ = wait(pending, timeout=.2, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield pending.pop(future), future
+        finally:
+            for future in pending:
+                future.cancel()
+
     def _collect_batches(self, requests, translated_dict, failed_rows, *, defer_overload):
-        futures = {
-            self.executor.submit(self._safe_translate_chunk, chunk, **options): (chunk, options)
-            for chunk, options in requests
-        }
         deferred = set()
-        for future in as_completed(futures):
+        for index, future in self._dispatch_batches(requests, deferred, defer_overload):
             self._check_running()
-            chunk, options = futures[future]
+            chunk, options = requests[index]
             try:
                 result = future.result()
                 translated_dict.update(result)
             except FatalAPIError:
-                for pending_future in futures:
-                    pending_future.cancel()
                 raise
             except Exception as e:
                 self._check_running()
@@ -463,7 +487,7 @@ class BaseTranslator(ABC):
                     and getattr(e, "retryable", True)
                     and e.status_code in OVERLOAD_STATUSES
                 ):
-                    deferred.add(future)
+                    deferred.add(index)
                     continue
                 logger.error(f"翻译块失败：{str(e)}")
                 if self.skip_failed:
@@ -487,7 +511,7 @@ class BaseTranslator(ABC):
                 # Deliver validated rows (including corrections) once, outside request retry handling.
                 if self.row_result_callback and self.is_running:
                     self.row_result_callback(result)
-        return [request for future, request in futures.items() if future in deferred]
+        return [requests[i] for i in sorted(deferred)]
 
     def _skip_failed_chunk(self, chunk, translated_dict, reason, validated=None):
         skipped = []
@@ -2222,6 +2246,17 @@ class OpenAITranslator(BaseTranslator):
         if single_rules_ver:
             params["batch_rules_version"] = single_rules_ver
             params["dnt_exact_spans"] = list(single_mask.exact_spans_by_row.get("0", ()))
+        verified_for_kana = self._verified_glossary_for_l2()
+
+        def _has_kana_leak(candidate: str) -> bool:
+            return has_unprotected_kana(
+                text,
+                candidate,
+                self.target_language,
+                dnt_rules=self.do_not_translate_rules,
+                verified_glossary=verified_for_kana,
+            )
+
         cached = (
             self.cache_manager.get_llm_result(content, self.model, **params)
             if self.use_cache
@@ -2230,7 +2265,7 @@ class OpenAITranslator(BaseTranslator):
         if (
             cached
             and self._usable_single(cached, text)
-            and not ((before or after) and same_wording(cached, CONTEXT_ACKNOWLEDGEMENT))
+            and not _has_kana_leak(cached)
         ):
             if not single_mask.has_protections or all(
                 cached.count(b.raw_text) >= sum(1 for x in single_mask.bindings_by_row["0"] if x.raw_text == b.raw_text)
@@ -2245,15 +2280,13 @@ class OpenAITranslator(BaseTranslator):
             references.append({"before": [], "after": []})
         send_text = single_mask.masked_texts["0"] if single_mask.has_protections else text
         last_dnt_reason = ""
+        kana_fallback = ""
+        kana_retried = False
         for reference in references:
             self._check_running()
             value, _ = self._invoke_api(prompt, send_text, reference=reference, metric_field="single_requests")
             self._check_running()
             value = re.sub(r"<think>.*?</think>", "", value or "", flags=re.DOTALL).strip()
-            if (reference["before"] or reference["after"]) and same_wording(
-                value, CONTEXT_ACKNOWLEDGEMENT
-            ):
-                continue
             if single_mask.has_protections:
                 unmasked = verify_and_unmask_text(
                     value, row_key="0", mask_result=single_mask, allow_soft_match=True
@@ -2264,16 +2297,47 @@ class OpenAITranslator(BaseTranslator):
                     continue
                 value = unmasked.text
             if self._usable_single(value, text):
+                if _has_kana_leak(value):
+                    if not kana_fallback:
+                        kana_fallback = value
+                    if not kana_retried:
+                        kana_retried = True
+                        retry_prompt = (
+                            prompt
+                            + "\n注意：中文译文中严禁残留任何未免译的日文假名或片假名长音符"
+                            "（如拟声词、语气词、称呼后缀），请全部译为自然中文。"
+                        )
+                        retry_val, _ = self._invoke_api(
+                            retry_prompt, send_text, reference=reference, metric_field="single_requests"
+                        )
+                        self._check_running()
+                        retry_val = re.sub(r"<think>.*?</think>", "", retry_val or "", flags=re.DOTALL).strip()
+                        if single_mask.has_protections:
+                            retry_unmasked = verify_and_unmask_text(
+                                retry_val, row_key="0", mask_result=single_mask, allow_soft_match=True
+                            )
+                            retry_val = retry_unmasked.text if retry_unmasked.ok else ""
+                        if retry_val and self._usable_single(retry_val, text) and not _has_kana_leak(retry_val):
+                            if self.use_cache:
+                                self.cache_manager.set_llm_result(content, retry_val, self.model, **params)
+                            return retry_val
+                    continue
                 if self.use_cache:
                     self.cache_manager.set_llm_result(content, value, self.model, **params)
                 return value
+        if kana_fallback:
+            logger.warning("单行补翻中文译文仍残留未免译日文假名，保留候选但不写入健康缓存")
+            return kana_fallback
         if last_dnt_reason:
             raise ValueError(f"禁翻占位符校验未通过：{last_dnt_reason}")
         raise ValueError("补翻未返回与当前字幕对应的有效译文")
 
     def _usable_single(self, value, source):
-        return self._valid_translation(value, source) and plausible_columns(
-            source, source, value, self.target_language, self.custom_prompt
+        # All paths, including kana retries and cached results, share this check.
+        return (
+            self._valid_translation(value, source)
+            and not same_wording(value, CONTEXT_ACKNOWLEDGEMENT)
+            and plausible_columns(source, source, value, self.target_language, self.custom_prompt)
         )
 
     def _call_api(self, prompt: str, user_content: str, *, reference=None, history=(), target_ids=None) -> Any:
