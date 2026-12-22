@@ -2,10 +2,11 @@ import os
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QSignalBlocker, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, QSignalBlocker
 from PyQt5.QtGui import QShowEvent
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -23,7 +24,6 @@ from qfluentwidgets import (
     HyperlinkCard,
     InfoBar,
     InfoBarPosition,
-    MessageBoxBase,
     ProgressBar,
     PushButton,
     PushSettingCard,
@@ -50,7 +50,9 @@ from app.core.entities import (
     WhisperModelEnum,
 )
 from app.core.utils.faster_whisper_runtime import PRESETS, inspect_program, resolve_program
-from app.thread.file_download_thread import FileDownloadThread
+from app.components.download_dialog import DownloadDialogBase
+from app.core.utils.cancellation import check_cancelled
+from app.thread.file_download_thread import DownloadWorker, FileDownloadThread
 from app.thread.modelscope_download_thread import ModelscopeDownloadThread
 
 from ..common.config import cfg
@@ -169,47 +171,40 @@ def check_faster_whisper_exists() -> tuple[bool, list[str]]:
     return bool(installed_versions), installed_versions
 
 
-# 添加新的解压线程类
-class UnzipThread(QThread):
-    """7z解压线程"""
-
-    finished = pyqtSignal()  # 解压完成信号
-    error = pyqtSignal(str)  # 解压错误信号
+class UnzipThread(DownloadWorker):
+    """7z 解压与引擎自检，两个子进程都随安装任务取消。"""
 
     def __init__(self, zip_file, extract_path):
         super().__init__()
         self.zip_file = zip_file
         self.extract_path = extract_path
 
-    def run(self):
-        try:
-            subprocess.run(
-                [str(Path(BIN_PATH) / "7z.exe"), "x", self.zip_file, f"-o{self.extract_path}", "-y"],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            executable = Path(self.extract_path) / "Faster-Whisper-XXL" / "faster-whisper-xxl.exe"
-            info = inspect_program(str(executable))
-            if not info.supports("--ff_vocal_extract"):
-                raise RuntimeError("下载的程序缺少 XXL r245.4 所需参数")
-            executable.with_name("engine.json").write_text(json.dumps({
-                "release": "r245.4", "source": FASTER_WHISPER_PROGRAMS[0]["downloadLink"],
-                "validation": "archive_extraction_and_cli_passed",
-            }, indent=2), encoding="utf-8")
-            self.finished.emit()
-        except subprocess.CalledProcessError as e:
-            self.error.emit(f"解压失败: {str(e)}")
-        except Exception as e:
-            self.error.emit(str(e))
+    def execute(self):
+        target = Path(self.extract_path)
+        with tempfile.TemporaryDirectory(prefix=".xxl-", dir=target.parent) as staging:
+            extracted = Path(staging) / "extracted"
+            self._extract_and_validate(extracted)
+            check_cancelled()
+            os.replace(extracted, target)
+
+    def _extract_and_validate(self, extracted):
+        self.stream(
+            [str(Path(BIN_PATH) / "7z.exe"), "x", self.zip_file, f"-o{extracted}", "-y", "-sccUTF-8", "-bsp0"],
+            failure_label=self.tr("7-Zip 解压失败"),
+        )
+        executable = extracted / "Faster-Whisper-XXL" / "faster-whisper-xxl.exe"
+        info = inspect_program(str(executable))
+        check_cancelled()
+        if not info.supports("--ff_vocal_extract"):
+            raise RuntimeError("下载的程序缺少 XXL r245.4 所需参数")
+        executable.with_name("engine.json").write_text(json.dumps({
+            "release": "r245.4", "source": FASTER_WHISPER_PROGRAMS[0]["downloadLink"],
+            "validation": "archive_extraction_and_cli_passed",
+        }, indent=2), encoding="utf-8")
 
 
-class FasterWhisperDownloadDialog(MessageBoxBase):
+class FasterWhisperDownloadDialog(DownloadDialogBase):
     """Faster Whisper 下载对话框"""
-
-    # 添加类变量跟踪下载状态
-    is_downloading = False
 
     def __init__(self, parent=None, setting_widget=None):
         super().__init__(parent)
@@ -217,7 +212,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         self.program_download_thread = None
         self.model_download_thread = None
         self._setup_ui()
-        self._connect_signals()
         self.setting_widget = setting_widget
 
     def _setup_ui(self):
@@ -412,10 +406,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         button_layout.addStretch()
         self.model_table.setCellWidget(row, 3, button_container)
 
-    def _connect_signals(self):
-        """连接信号"""
-        self.rejected.connect(self._on_dialog_reject)
-
     def _start_download(self):
         """开始下载"""
         if FasterWhisperDownloadDialog.is_downloading:
@@ -427,7 +417,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             )
             return
 
-        FasterWhisperDownloadDialog.is_downloading = True
         # 禁用所有下载按钮
         self._set_all_download_buttons_enabled(False)
 
@@ -449,12 +438,8 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
                 duration=3000,
                 parent=self,
             )
-            FasterWhisperDownloadDialog.is_downloading = False
             self._set_all_download_buttons_enabled(True)
             return
-
-        # 确保 BIN_PATH 目录存在
-        os.makedirs(BIN_PATH, exist_ok=True)
 
         self.progress_bar.show()
         self.progress_label.show()
@@ -467,14 +452,10 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         self.program_download_thread = FileDownloadThread(
             program["downloadLink"], save_path
         )
-        self.program_download_thread.progress.connect(
-            self._on_program_download_progress
+        self._start_worker(
+            self.program_download_thread, self._on_program_download_progress,
+            lambda: self._on_program_download_finished(save_path), self._on_program_download_error,
         )
-        self.program_download_thread.finished.connect(
-            lambda: self._on_program_download_finished(save_path)
-        )
-        self.program_download_thread.error.connect(self._on_program_download_error)
-        self.program_download_thread.start()
 
     def _on_program_download_progress(self, value, status_msg):
         """更新程序下载进度"""
@@ -486,8 +467,10 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
         try:
             # 检查是否是 CPU 版本的直接下载
             if save_path.endswith(".exe"):
-                # 如果是exe文件,重命名为faster-whisper.exe
-                os.rename(save_path, os.path.join(BIN_PATH, "faster-whisper.exe"))
+                target = Path(BIN_PATH) / "faster-whisper.exe"
+                if Path(save_path) != target:
+                    os.replace(save_path, target)
+                self._pending_program = target
                 self._finish_program_installation()
             else:
                 # GPU 版本需要解压
@@ -497,9 +480,7 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
                 candidate_dir = Path(BIN_PATH) / f"XXL-r245.4-install-{time.time_ns()}"
                 self._pending_program = candidate_dir / "Faster-Whisper-XXL" / "faster-whisper-xxl.exe"
                 self.unzip_thread = UnzipThread(save_path, candidate_dir)
-                self.unzip_thread.finished.connect(self._finish_program_installation)
-                self.unzip_thread.error.connect(self._on_unzip_error)
-                self.unzip_thread.start()
+                self._start_worker(self.unzip_thread, None, self._finish_program_installation, self._on_unzip_error)
                 return  # 提前返回,等待解压完成
 
         except Exception as e:
@@ -509,26 +490,11 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
     def _on_program_download_error(self, error):
         """程序下载错误处理"""
         InfoBar.error(self.tr("下载失败"), error, duration=3000, parent=self)
-        FasterWhisperDownloadDialog.is_downloading = False
         self._set_all_download_buttons_enabled(True)
         self.program_download_btn.setEnabled(True)
         self.program_combo.setEnabled(True)
         self.progress_bar.hide()
         self.progress_label.hide()
-
-    def _on_dialog_reject(self):
-        """对话框关闭处理"""
-        if self.program_download_thread and self.program_download_thread.isRunning():
-            self.program_download_thread.stop()
-        if self.model_download_thread and self.model_download_thread.isRunning():
-            self.model_download_thread.terminate()
-        FasterWhisperDownloadDialog.is_downloading = False
-        self.reject()
-
-    def closeEvent(self, event):
-        """窗口关闭事件处理"""
-        self._on_dialog_reject()
-        super().closeEvent(event)
 
     def _download_model(self, row):
         """下载选中的模型"""
@@ -541,7 +507,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             )
             return
 
-        FasterWhisperDownloadDialog.is_downloading = True
         self._set_all_download_buttons_enabled(False)
 
         model = FASTER_WHISPER_MODELS[row]
@@ -565,7 +530,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             self.progress_label.setText(msg)
 
         def _on_model_download_finished():
-            FasterWhisperDownloadDialog.is_downloading = False
             self._set_all_download_buttons_enabled(True)
             # 更新状态
             status_item = QTableWidgetItem(self.tr("已下载"))
@@ -596,7 +560,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             self.progress_label.hide()
 
         def _on_model_download_error(error):
-            FasterWhisperDownloadDialog.is_downloading = False
             self._set_all_download_buttons_enabled(True)
             if download_btn:
                 download_btn.setEnabled(True)
@@ -605,10 +568,8 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             self.progress_bar.hide()
             self.progress_label.hide()
 
-        self.model_download_thread.progress.connect(_on_model_download_progress)
-        self.model_download_thread.finished.connect(_on_model_download_finished)
-        self.model_download_thread.error.connect(_on_model_download_error)
-        self.model_download_thread.start()
+        self._start_worker(self.model_download_thread, _on_model_download_progress,
+                           _on_model_download_finished, _on_model_download_error)
 
     def _set_all_download_buttons_enabled(self, enabled: bool):
         """设置所有下载按钮的启用状态"""
@@ -658,8 +619,8 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
             duration=3000,
             parent=self,
         )
-        self.accept()
         self._cleanup_installation()
+        self.accept()
 
     def _on_unzip_error(self, error_msg):
         """处理解压错误"""
@@ -669,7 +630,6 @@ class FasterWhisperDownloadDialog(MessageBoxBase):
     def _cleanup_installation(self):
         """清理安装状态"""
         self._pending_program = None
-        FasterWhisperDownloadDialog.is_downloading = False
         self._set_all_download_buttons_enabled(True)
         self.progress_bar.hide()
         self.progress_label.hide()
@@ -978,7 +938,10 @@ class FasterWhisperSettingWidget(QWidget):
     def _show_model_manager(self):
         """显示模型管理对话框"""
         dialog = FasterWhisperDownloadDialog(self.window(), self)
-        dialog.exec_()
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
 
     def show_error_info(self, error_msg):
         """显示错误信息"""

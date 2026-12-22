@@ -574,6 +574,8 @@ class LogInterface(QWidget):
         target = self._current_file or (self.log_dir / "app.log")
         window_bytes = self.MAX_FULL_BYTES if self._load_full_requested else self.TAIL_BYTES
         dropped_blocks = 0
+        cut = 0
+        previous = self._raw_buffer
 
         try:
             with target.open("rb") as source:
@@ -625,10 +627,50 @@ class LogInterface(QWidget):
         self._read_error = None
         if replaced:
             self._error_jump_cursor = -1
+        # A complete line can start a new group unless it continues an error.
+        # Rotation, eviction, partial UTF-8 and traceback continuations rebuild below.
+        if (not replaced and not cut and previous.endswith(b"\n") and data.endswith(b"\n")
+                and self._append_records(data[len(previous):])):
+            return
         self._entries = parse_log_entries(self._raw_buffer.decode("utf-8", errors="replace"))
         self._render_filtered_view(preserve_scroll=not replaced, dropped_blocks=dropped_blocks)
 
     # ------------------------------------------------------------------ Filtering & Rendering
+
+    def _append_records(self, chunk):
+        text = chunk.decode("utf-8", errors="replace")
+        if not self._filtered_entries or (self._entries[-1].level == "ERROR"
+                                          and not _LOG_HEADER_RE.match(text.partition("\n")[0])):
+            return False
+        added = parse_log_entries(text)
+        visible = filter_log_entries(added, level_filter=self._level_filter, query=self.search_input.text())
+        if visible:
+            bar = self.log_text.verticalScrollBar()
+            position = bar.value()
+            follow = (self.auto_scroll_btn.isChecked() and position >= bar.maximum() - 4
+                      and not self.log_text.textCursor().hasSelection())
+            selection = self.log_text.textCursor()
+            anchor, end = selection.anchor(), selection.position()
+            cursor = QTextCursor(self.log_text.document())
+            cursor.movePosition(QTextCursor.End)
+            line = cursor.blockNumber() + 1
+            for entry in visible:
+                if entry.level == "ERROR":
+                    self._error_block_numbers.append(line)
+                line += entry.text.count("\n") + 1
+            cursor.insertText("\n" + "\n".join(entry.text for entry in visible))
+            if follow:
+                self.log_text.moveCursor(QTextCursor.End)
+            elif anchor != end:
+                selection.setPosition(anchor)
+                selection.setPosition(end, QTextCursor.KeepAnchor)
+                self.log_text.setTextCursor(selection)
+            bar.setValue(bar.maximum() if follow else position)
+        self._entries.extend(added)
+        self._filtered_entries.extend(visible)
+        self._update_filter_badges()
+        self._update_status_strip()
+        return True
 
     def set_level_filter(self, level: str):
         lvl = (level or "ALL").upper()

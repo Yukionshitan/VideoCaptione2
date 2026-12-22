@@ -1,106 +1,36 @@
+"""Keep ModelScope's stdout, stderr and download threads in a child process."""
 import re
 import sys
+from pathlib import Path
 
-from modelscope.hub.snapshot_download import snapshot_download
-from PyQt5.QtCore import QThread, pyqtSignal
+from app.config import ROOT_PATH
+from app.thread.file_download_thread import DownloadWorker
 
 
-class ModelscopeDownloadThread(QThread):
-    progress = pyqtSignal(int, str)  # 进度值和状态消息
-    error = pyqtSignal(str)  # 错误信息
-    
+class ModelscopeDownloadThread(DownloadWorker):
     def __init__(self, model_id, save_path):
         super().__init__()
         self.model_id = model_id
         self.save_path = save_path
-        self._original_stdout = None
-        self._original_stderr = None
-        
-    def custom_write(self, text):
-        # 解析进度信息
-        if '%|' in text:
-            try:
-                # 提取百分比
-                match = re.search(r'(\d+)%', text)
-                if match:
-                    percentage = int(match.group(1))
-                    # 提取文件名
-                    file_match = re.search(r'\[(.*?)\]:', text)
-                    if file_match:
-                        filename = file_match.group(1)
-                        self.progress.emit(percentage, f"正在下载 {filename}: {percentage}%")
-            except Exception:
-                pass
-        # 写入原始stdout
-        self._original_stdout.write(text)
-        self._original_stdout.flush()
-        
-    def run(self):
-        try:
-            # 发送开始下载信号
-            self.progress.emit(0, "开始下载...")
-            
-            # 保存原始stdout
-            self._original_stdout = sys.stdout
-            self._original_stderr = sys.stderr
-            
-            # 创建自定义输出对象
-            class CustomOutput:
-                def __init__(self, callback):
-                    self.callback = callback
-                def write(self, text):
-                    self.callback(text)
-                def flush(self):
-                    pass
-            
-            # 重定向输出
-            sys.stdout = CustomOutput(self.custom_write)
-            sys.stderr = CustomOutput(self.custom_write)
-            
-            try:
-                # 下载模型
-                snapshot_download(
-                    self.model_id,
-                    local_dir=self.save_path
-                )
-            finally:
-                # 恢复原始输出
-                sys.stdout = self._original_stdout
-                sys.stderr = self._original_stderr
-            
-            # 发送完成信号
-            self.progress.emit(100, "下载完成")
-            
-        except Exception as e:
-            self.error.emit(str(e))
 
+    def _progress(self, line):
+        match = re.search(r"(\d+)%\|", line)
+        if match:
+            filename = re.search(r"\[(.*?)\]:", line)
+            name = filename[1] if filename else self.model_id
+            self.progress.emit(int(match[1]), f"正在下载 {name}: {match[1]}%")
 
-if __name__ == "__main__":
-    import sys
-
-    from PyQt5.QtCore import QCoreApplication
-    app = QCoreApplication(sys.argv)
-    model_id = "pengzhendong/faster-whisper-tiny"
-    save_path = r"models\faster-whisper-tiny"  # 保存到当前目录下的models文件夹
-    downloader = ModelscopeDownloadThread(model_id, save_path)
-    def on_progress(percentage, message):
-        print(f"进度: {message}")
-    def on_error(error_msg):
-        print(f"错误: {error_msg}")
-        app.quit()
-    def on_finished():
-        print("下载完成！")
-        app.quit()
-
-    downloader.progress.connect(on_progress)
-    downloader.error.connect(on_error)
-    downloader.finished.connect(on_finished)
-    
-    # 开始下载
-    print(f"开始下载模型 {model_id}")
-    downloader.start()
-    
-    # 运行事件循环
-    sys.exit(app.exec_())
-
-
+    def execute(self):
+        bundled = ROOT_PATH.parent / "runtime" / "python.exe"
+        python = str(bundled) if bundled.is_file() else sys.executable
+        self.progress.emit(0, "开始下载...")
+        self.stream([
+            python, "-B", "-X", "utf8", "-u", "-c",
+            "import sys; from modelscope.hub.snapshot_download import snapshot_download; "
+            "snapshot_download(sys.argv[1], local_dir=sys.argv[2])",
+            self.model_id, str(self.save_path),
+        ], self._progress)
+        model = Path(self.save_path) / "model.bin"
+        if not model.is_file() or not model.stat().st_size:
+            raise RuntimeError("模型下载不完整，未找到 model.bin")
+        self.progress.emit(100, "下载完成")

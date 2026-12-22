@@ -80,6 +80,7 @@ class BatchTask:
         self.error_message = ""
         self.review_rows = []
         self.untranslated_rows = []
+        self.stale_rows = []
         self.source_subtitle_path = None
         self.subtitle_output_path = None
         self.video_output_path = None
@@ -835,6 +836,7 @@ class BatchProcessThread(QThread):
             if sub_cfg is not None
             else bool(cfg.need_translate.value)
         )
+        batch_task.stale_rows = []
         if not BatchProcessThread._exports_translated_output(batch_task, sub_cfg):
             return []
         asr_data = ASRData.from_subtitle_file(subtitle_path, include_ignored=True)
@@ -845,6 +847,8 @@ class BatchProcessThread(QThread):
         if Path(subtitle_path).suffix.lower() == ".srt" and asr_data.file_layout is None:
             _restore_srt_orientation(asr_data, state)
         state.restore_into_segments(asr_data.segments)
+        batch_task.stale_rows = [str(i) for i, seg in enumerate(asr_data.segments, 1)
+                                 if seg.review_status != "ignored" and seg.has_stale_translation]
         return [
             str(i)
             for i, seg in enumerate(asr_data.segments, 1)

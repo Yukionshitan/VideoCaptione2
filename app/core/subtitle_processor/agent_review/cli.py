@@ -110,10 +110,12 @@ def _resolve_agent_cli_with_version(
     run_process_fn: Callable = run_process,
 ) -> Tuple[Optional[str], str]:
     """Find a working CLI executable and capture its `--version` summary in a single probe."""
+    check_cancelled()
     paths = [shutil.which(exe_name)]
     if os.name == "nt":
         paths.append(shutil.which(f"{exe_name}.exe"))
     for p in candidate_paths_fn(exe_name):
+        check_cancelled()
         try:
             if p.is_file():
                 paths.append(str(p))
@@ -247,6 +249,7 @@ def probe_agent_cli(
             return True, f"可用：{first_line or resolved}"
         return False, f"执行失败（退出码 {proc.returncode}）：{first_line}"
     except Exception as exc:
+        check_cancelled()
         return False, f"检测失败：{exc}"
 
 

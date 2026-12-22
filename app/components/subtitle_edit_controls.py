@@ -1,15 +1,17 @@
 """Shared find, timeline and export controls for the subtitle editors."""
 
 import re
+from pathlib import Path
 from dataclasses import dataclass
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence
-from PyQt5.QtWidgets import QDialog, QFormLayout, QHBoxLayout, QInputDialog, QMessageBox, QShortcut
+from PyQt5.QtWidgets import QDialog, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QMessageBox, QShortcut
 from qfluentwidgets import CaptionLabel, ComboBox, LineEdit, InfoBar, PushButton
 
 from app.common.config import cfg
-from app.core.bk_asr.asr_data import ASRDataSeg
+from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
+from app.core.task_factory import clean_subtitle_stem
 from app.core.subtitle_processor.semantic_review import semantic_coverage
 from app.core.subtitle_processor.translation_alignment import is_high_risk_correction_note
 from app.core.bk_asr.gap_verifier import WHISPER_OUTRO_RE
@@ -62,6 +64,8 @@ class SubtitleFindDialog(QDialog):
 
     def _select(self, row, column):
         table = self.view.subtitle_table
+        if getattr(self.view, "_review_filter", "all") != "all":
+            self.view._set_review_filter("all")
         if table.isHidden() and hasattr(self.view, "_toggle_subtitle_table_visible"):
             self.view._toggle_subtitle_table_visible()
         index = self.view.model.index(row, column)
@@ -277,21 +281,51 @@ def output_review_summary(view):
     return OutputReviewSummary(tuple(missing), tuple(stale), tuple(unverified), tuple(risks), covered, total)
 
 
+def reveal_review_item(page, item_id):
+    """Find a risk by identity after switching tabs and rebuilding the queue."""
+    if hasattr(page, "_set_queue_filter"):
+        if page._review_scope != "all":
+            page._review_scope = "all"
+        page.fold_secondary_asr_action.setChecked(False)
+        page.fold_acoustic_gaps_action.setChecked(False)
+        page._refresh_queue()
+        page._set_queue_filter("all")
+        items = page._visible_items
+        item = next((it for it in page._all_items if it.item_id == item_id), None)
+        if item:
+            for primary, duplicate in page._merged_repetition_dismissals.items():
+                if duplicate == (item.dismissal_key or item_id):
+                    item_id = primary
+                    break
+    else:
+        page._refresh_queue()
+        items = page._items
+    for i, item in enumerate(items):
+        if item.item_id == item_id:
+            table = page.queue_table
+            table.setCurrentCell(i, 0)
+            table.selectRow(i)
+            table.scrollTo(table.model().index(i, 0))
+            return True
+    return False
+
+
 def _jump_to_risk(view, summary):
     rows = summary.stale or summary.missing or summary.unverified
     if not rows and summary.risks:
         row, item_id = summary.risks[0]
-        if hasattr(view, "_set_queue_filter"):
-            view._set_queue_filter("all")
-            for i, it in enumerate(view._visible_items):
-                if it.item_id == item_id:
-                    view.queue_table.selectRow(i)
-                    return
+        if item_id and hasattr(view, "focus_review_item"):
+            if view.focus_review_item(item_id):
+                return
+        elif item_id and hasattr(view, "_set_queue_filter") and reveal_review_item(view, item_id):
+            return
         rows = [row] if row >= 0 else []
     if not rows:
         return
     table = getattr(view, "subtitle_table", None)
     if table is not None:
+        if getattr(view, "_review_filter", "all") != "all":
+            view._set_review_filter("all")
         if table.isHidden() and hasattr(view, "_toggle_subtitle_table_visible"):
             view._toggle_subtitle_table_visible()
         index = view.model.index(rows[0], 2)
@@ -299,19 +333,113 @@ def _jump_to_risk(view, summary):
         table.scrollTo(index)
 
 
-def confirm_subtitle_output(view, *, all_layouts=False, main_output=False):
-    layout = cfg.subtitle_layout.value
+class SubtitleExportMixin:
+    """Keep save-as, layout selection and export checks identical on both pages."""
+
+    def _add_reopen_action(self, menu, rows):
+        from qfluentwidgets import Action, FluentIcon
+
+        locked = [i for i in rows if self.model._data[str(i + 1)].get("review_status") in ("ignored", "frozen")]
+        if locked:
+            action = Action(FluentIcon.EDIT, self.tr(f"解冻或取消免译 ({len(locked)})"))
+            generation = self.workspace.project_generation
+            ids = [self.workspace.segment_id_for_row(i) for i in locked]
+
+            def reopen():
+                if self.workspace.project_generation == generation:
+                    self.edit_service.reopen_rows([self.workspace.row_index_for_segment(sid) for sid in ids])
+
+            action.triggered.connect(reopen)
+            menu.addAction(action)
+
+    def _retranslation_targets(self, rows):
+        requested = sorted(set(r for r in rows if 0 <= r < self.model.rowCount()))
+        targets = [r for r in requested if self.model._data[str(r + 1)].get("review_status")
+                   not in ("ignored", "frozen")]
+        skipped = len(requested) - len(targets)
+        if skipped:
+            InfoBar.warning(self.tr("跳过受保护字幕"),
+                            self.tr(f"{skipped} 行已冻结或免译，未发送重译请求。请在字幕表右键解冻或取消免译。"),
+                            duration=4000, parent=self)
+        return targets
+
+    def _export_defaults(self):
+        task = self.workspace.task
+        source = self.workspace.subtitle_path
+        output = getattr(task, "output_path", None) or source
+        folder = Path(output).parent if output else Path.cwd()
+        return folder, clean_subtitle_stem(source or "subtitle.srt", getattr(task, "video_path", None))
+
+    def on_save_format_clicked(self, fmt: str) -> None:
+        if self.is_processing:
+            return
+        self._commit_subtitle_editor()
+        if not self.workspace.subtitle_path:
+            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
+            return
+        folder, stem = self._export_defaults()
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, self.tr("保存字幕文件"), str(folder / f"{stem}.{fmt}"), f"{self.tr('字幕文件')} (*.{fmt})",
+        )
+        if not file_path or self.is_processing:
+            return
+        try:
+            if not confirm_export_path(self, file_path, fmt):
+                return
+            self.project_service.export_subtitle_to_path(file_path)
+        except Exception as exc:
+            InfoBar.error(self.tr("保存失败"), str(exc), duration=5000, parent=self)
+        else:
+            InfoBar.success(self.tr("保存成功"), self.tr("字幕已保存至 ") + file_path, duration=3000, parent=self)
+        finally:
+            self._refresh_after_export()
+
+    def on_export_all_layouts_clicked(self) -> None:
+        if self.is_processing:
+            return
+        self._commit_subtitle_editor()
+        if not self.model._data:
+            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
+            return
+        default_dir, stem = self._export_defaults()
+        folder = QFileDialog.getExistingDirectory(self, self.tr("选择导出文件夹"), str(default_dir))
+        if not folder or self.is_processing or not confirm_subtitle_output(self, all_layouts=True):
+            return
+        try:
+            data = ASRData.from_json(self.model._data)
+            written = self.project_service.export_all_layouts_to_dir(data, Path(folder), stem)
+            InfoBar.success(
+                self.tr("导出成功"), self.tr("已导出 {0} 种排布字幕至 {1}").format(len(written), folder),
+                duration=3500, parent=self,
+            )
+        except Exception as exc:
+            InfoBar.error(self.tr("导出失败"), str(exc), duration=5000, parent=self)
+
+
+def confirm_export_path(view, file_path, fmt):
+    main_target = view.project_service.resolve_save_target()
+    is_main = bool(main_target and Path(file_path).resolve() == Path(main_target).resolve())
+    if fmt == "json" and not (is_main and cfg.export_all_layouts.value
+                              and getattr(getattr(view.workspace.task, "subtitle_config", None), "need_translate", False)):
+        return True
+    return confirm_subtitle_output(view, main_output=is_main)
+
+
+def confirm_subtitle_output(view, *, all_layouts=False, main_output=False, finalizing=False):
+    layout = getattr(view.workspace, "batch_review_layout", None) or cfg.subtitle_layout.value
     task_config = getattr(view.workspace.task, "subtitle_config", None)
     if main_output and cfg.export_all_layouts.value and getattr(task_config, "need_translate", False):
         all_layouts = True
     if not all_layouts and layout == "仅原文":
-        return True
+        if not finalizing or not any(seg.has_stale_translation and seg.review_status != "ignored"
+                                     for seg in ASRData.from_json(view.model._data).segments):
+            return True
     has_translation = any((seg.get("translated_subtitle") or "").strip() for seg in view.model._data.values())
     if not (all_layouts or layout == "仅译文" or has_translation or getattr(task_config, "need_translate", False)):
         return True
     summary = output_review_summary(view)
     if not (summary.missing or summary.stale or summary.unverified or summary.risks):
-        if summary.covered < summary.total:
+        if 0 < summary.covered < summary.total:
             InfoBar.warning(view.tr("导出核查"), view.tr(summary.describe()), duration=6000, parent=view)
         return True
 
@@ -319,7 +447,7 @@ def confirm_subtitle_output(view, *, all_layouts=False, main_output=False):
     prompt.setWindowTitle(view.tr("导出前核查"))
     prompt.setText(view.tr(summary.describe()))
     notes = []
-    translate = ignore = proceed = None
+    translate = retranslate = ignore = proceed = None
     vocal_rows = []
     if summary.missing:
         translate = prompt.addButton(view.tr("补翻待译行"), QMessageBox.ActionRole)
@@ -328,6 +456,12 @@ def confirm_subtitle_output(view, *, all_layouts=False, main_output=False):
             ignore = prompt.addButton(view.tr("将 {0} 行重复拟声标为免译").format(len(vocal_rows)), QMessageBox.ActionRole)
         notes.append("仅译文文件将跳过缺译行，双语文件将保留原文。")
     if summary.stale:
+        editable = [i for i in summary.stale
+                    if view.model._data[str(i + 1)].get("review_status") not in ("frozen", "ignored")]
+        if editable:
+            retranslate = prompt.addButton(view.tr("重译过期行"), QMessageBox.ActionRole)
+        if len(editable) < len(summary.stale):
+            notes.append("已冻结的过期行需要先解冻，再重译。")
         notes.append("请先更新过期译文，再导出。")
     else:
         proceed = prompt.addButton(view.tr("继续导出"), QMessageBox.AcceptRole)
@@ -346,6 +480,8 @@ def confirm_subtitle_output(view, *, all_layouts=False, main_output=False):
         rows = list(summary.missing)
         resume = view.model.translation_resume_keys(rows)
         view.retranslate_selected_rows(rows, resume_keys=resume)
+    elif choice is retranslate:
+        view.retranslate_selected_rows(editable)
     elif choice is ignore:
         view.mark_rows_ignored(vocal_rows)
     elif choice is jump:

@@ -18,6 +18,7 @@ from qfluentwidgets import (
 )
 
 from app.common.config import cfg
+from app.thread.cancellable_thread import AuxiliaryThread, cancellable_run
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
     CONTROL_HEIGHT,
@@ -40,6 +41,26 @@ from app.core.subtitle_processor.agent_reviewer import (
 )
 
 
+class _CliProbeThread(AuxiliaryThread):
+    def __init__(self, backend=None, template=""):
+        super().__init__()
+        self.backend = backend
+        self.template = template
+        self.result = None
+        self.failure = ""
+
+    @cancellable_run
+    def run(self):
+        try:
+            if self.backend is None:
+                self.result = detect_available_agent_clis()
+            else:
+                self.result = probe_agent_cli(self.backend, custom_template=self.template)
+        except Exception as exc:
+            self.cancel_token.check()
+            self.failure = str(exc) or type(exc).__name__
+
+
 class AgentReviewConfigDialog(QDialog):
     """Configure local Agent CLI backend (`codex` / `agy` / `claude` / custom command)."""
 
@@ -48,6 +69,8 @@ class AgentReviewConfigDialog(QDialog):
         self.setWindowTitle(self.tr("配置 Agent 字幕裁判后端"))
         self.resize(640, 460)
         self.setMinimumSize(580, 420)
+        self._probe_thread = None
+        self._cli_status = {}
         self._init_ui()
         apply_page_font(self)
         self._apply_theme_style()
@@ -177,7 +200,55 @@ class AgentReviewConfigDialog(QDialog):
         )
 
     def _refresh_cli_status(self) -> None:
-        self._cli_status = detect_available_agent_clis()
+        self._start_probe()
+
+    def _probe_selected_backend(self) -> None:
+        key = self.backend_combo.currentData() or AGENT_BACKEND_ANTIGRAVITY
+        self._start_probe(key, self.custom_cmd_edit.text().strip())
+
+    def _start_probe(self, backend=None, template=""):
+        if self._probe_thread is not None:
+            return
+        self.refresh_detect_btn.setEnabled(False)
+        self.test_cli_btn.setEnabled(False)
+        if backend is None:
+            self.env_status_label.setText(self.tr("正在检测本机 CLI…"))
+        else:
+            self.probe_result_label.setText(self.tr("正在检测所选后端…"))
+            self.probe_result_label.show()
+        thread = _CliProbeThread(backend, template)
+        self._probe_thread = thread
+        thread.finished.connect(self._on_probe_finished)
+        thread.finished.connect(thread.deleteLater)
+        self.destroyed.connect(thread.stop)
+        try:
+            thread.start()
+        except Exception as exc:
+            thread.failure = str(exc) or type(exc).__name__
+            thread.deleteLater()
+            self._finish_probe(thread)
+
+    def _on_probe_finished(self):
+        self._finish_probe(self.sender())
+
+    def _finish_probe(self, thread):
+        if thread is None or thread is not self._probe_thread:
+            return
+        self._probe_thread = None
+        self.refresh_detect_btn.setEnabled(True)
+        self.test_cli_btn.setEnabled(True)
+        if thread.backend is not None:
+            if (thread.backend != self.backend_combo.currentData()
+                    or thread.template != self.custom_cmd_edit.text().strip()):
+                self.probe_result_label.hide()
+                return
+            ok, msg = thread.result or (False, thread.failure)
+            self.probe_result_label.setText(("✅ " if ok else "⚠ ") + msg)
+            return
+        if thread.failure:
+            self.env_status_label.setText(self.tr("检测失败：") + thread.failure)
+            return
+        self._cli_status = thread.result or {}
         status_lines = []
         for key, name in (
             (AGENT_BACKEND_ANTIGRAVITY, "Antigravity CLI (agy · 原生支持听原声)"),
@@ -191,14 +262,14 @@ class AgentReviewConfigDialog(QDialog):
                 status_lines.append(f"• {name}：未检测到")
         self.env_status_label.setText("\n".join(status_lines))
 
-    def _probe_selected_backend(self) -> None:
-        key = self.backend_combo.currentData() or AGENT_BACKEND_ANTIGRAVITY
-        ok, msg = probe_agent_cli(key, custom_template=self.custom_cmd_edit.text().strip())
-        self.probe_result_label.setText(("✅ " if ok else "⚠ ") + msg)
-        self.probe_result_label.show()
-        self._refresh_cli_status()
+    def done(self, result):
+        thread, self._probe_thread = self._probe_thread, None
+        if thread is not None:
+            thread.stop()
+        super().done(result)
 
     def _sync_custom_row(self) -> None:
+        self.probe_result_label.hide()
         key = self.backend_combo.currentData()
         is_custom = key == AGENT_BACKEND_CUSTOM
         self.custom_label.setVisible(is_custom)

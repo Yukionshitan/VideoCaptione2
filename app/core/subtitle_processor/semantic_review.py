@@ -1,6 +1,8 @@
 """Read-only bilingual screening. Only the audio review workflow can apply changes."""
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import hashlib
 import json
@@ -8,7 +10,7 @@ import re
 import threading
 from pathlib import Path
 
-from app.config import CACHE_PATH
+from app import config as app_config
 from app.core.utils.atomic_io import atomic_write_json
 
 from openai import OpenAI
@@ -27,11 +29,11 @@ from app.core.subtitle_processor.term_rules import (
     _KANA_IN_TRANSLATION, compute_glossary_stats, has_unprotected_kana,
 )
 from app.core.subtitle_processor.translation_context import review_context_hash
-from app.core.utils.cancellation import check_cancelled
+from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v3"
+SEMANTIC_REVIEW_VERSION = "semantic-v4"
 RARE_HITS = 3
 BATCH_ROWS = 100
 BATCH_CHARS = 8000
@@ -175,8 +177,14 @@ def _parse_issues(content, allowed):
     if not isinstance(content, str):
         raise ValueError("缺少模型输出")
     text = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
-    payload = json.loads(text)
+    # Allow prose and Markdown around one object, never extract an inner
+    # object from a damaged response or silently choose between two results.
+    start = text.find("{")
+    if start < 0 or "[" in text[:start] or "}" in text[:start]:
+        raise ValueError("缺少完整体检结果")
+    payload, end = json.JSONDecoder().raw_decode(text, start)
+    if any(ch in text[end:] for ch in "{}[]"):
+        raise ValueError("体检结果包含多余的 JSON 数据")
     if not isinstance(payload, dict) or not isinstance(payload.get("issues"), list):
         raise ValueError("缺少 issues 数组")
     issues = {}
@@ -196,7 +204,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                    stop_event=None, progress=None, previous=None, cache_scope=None,
                    stretched_words=None):
     """Scan active rows in order. Preserve original table numbers across ignored rows."""
-    stop = stop_event or threading.Event()
+    stop = stop_event or current_cancel_event() or threading.Event()
 
     def check():
         check_cancelled()
@@ -255,9 +263,10 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
     context_hash = review_context_hash(context)
     # Glossary definitions belong to the context. Hit counts are derived from individual
     # rows and a single edit must not invalidate other rows in the project.
+    endpoint = str(getattr(config, "base_url", "") or "").strip().rstrip("/")
     signature = _digest([SEMANTIC_REVIEW_VERSION, language, context_hash,
-                         model, str(getattr(config, "base_url", "")), str(cache_scope or "")])
-    path = Path(CACHE_PATH) / "semantic_review" / (signature + ".json") if cache_scope else None
+                         model, endpoint, str(cache_scope or "")])
+    path = Path(app_config.CACHE_PATH) / "semantic_review" / (signature + ".json") if cache_scope else None
     stamps = {r["segment_id"]: row_stamp(r) for r in rows if r.get("review_status") != "ignored"}
     cached = {s: (s, stamp, kind, why) for s, stamp, kind, why in _load_results(path)
               if stamps.get(s) == stamp}
@@ -282,11 +291,10 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
     warnings = []
     remaining = None
 
-    def request_batch(start, end, depth, replay=False):
-        nonlocal remaining
+    workers = max(1, min(8, int(getattr(config, "thread_num", 1) or 1)))
+
+    def request_batch(start, end):
         check()
-        if progress:
-            progress(int(95 * len(cached) / len(lines)), f"AI 语义体检 · 已覆盖 {len(cached)}/{len(lines)} 行")
         batch = lines[start:end]
         request = {
             "language": language, "background": background, "terms": hints[:40],
@@ -300,44 +308,19 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
         def send():
             return client.chat.completions.create(model=model, messages=messages, temperature=0.1)
 
-        if runner and runner.overload_status is not None:
-            remaining = runner.wait_for_replay(remaining)
-            if remaining is None:
-                raise BatchTransportError("已达到冷却等待上限，剩余行保留待扫", retryable=False)
-            runner.start_pass(replay=replay)
-        try:
-            response = runner.invoke(send, max_rate_limit_retries=1, max_transient_retries=1) if runner else send()
-        except BatchTransportError as exc:
-            check()
-            if not exc.retryable and exc.status_code in OVERLOAD_STATUSES:
-                raise
-            if not replay and exc.retryable and exc.status_code in OVERLOAD_STATUSES:
-                deferred.append((start, end, depth))
-            else:
-                failures.append((start, end, str(exc)))
-            return
-        except FatalAPIError:
-            raise
-        except Exception as exc:
-            check()
-            failures.append((start, end, type(exc).__name__))
-            return
+        response = runner.invoke(send, max_rate_limit_retries=1, max_transient_retries=1) if runner else send()
         check()
         try:
             choice = response.choices[0]
             if getattr(choice, "finish_reason", None) not in ("stop", None):
                 raise ValueError("模型回复不完整")
-            issues = _parse_issues(choice.message.content, {line[0] for line in batch})
+            return _parse_issues(choice.message.content, {line[0] for line in batch})
         except (ValueError, AttributeError, IndexError, TypeError):
-            # Bound the request count for persistently malformed providers.
-            if end - start > 1 and depth < 2:
-                mid = (start + end) // 2
-                request_batch(start, mid, depth + 1, replay)
-                request_batch(mid, end, depth + 1, replay)
-            else:
-                failures.append((start, end, "回复格式无效"))
-            return
-        for key, *_ in batch:
+            return None
+
+    def record(start, end, issues):
+        # Only the coordinator updates results, progress and the checkpoint.
+        for key, *_ in lines[start:end]:
             sid = rows[key - 1]["segment_id"]
             cached[sid] = (sid, stamps[sid], *issues.get(key, ("", "")))
         if path:
@@ -347,19 +330,73 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
                 if "无法保存本地体检断点。" not in warnings:
                     warnings.append("无法保存本地体检断点。")
 
+    def dispatch(pool, batches, *, replay=False):
+        nonlocal remaining
+        queue = deque(batches)
+        active = {}
+        fatal = None
+        if replay and runner and runner.overload_status is None:
+            runner.start_pass(replay=True)
+        while active or queue:
+            check()
+            # Never reset a rate-limit pass while requests still hold permits.
+            if not active and runner and runner.overload_status is not None:
+                remaining = runner.wait_for_replay(remaining)
+                if remaining is None:
+                    raise BatchTransportError("已达到冷却等待上限，剩余行保留待扫", retryable=False)
+                runner.start_pass(replay=replay)
+            limit = min(workers, runner.bucket.dispatch_limit()) if runner else workers
+            while (not fatal and queue and len(active) < limit
+                   and (not runner or runner.overload_status is None)):
+                check()
+                if progress:
+                    progress(int(95 * len(cached) / len(lines)), f"AI 语义体检 · 已覆盖 {len(cached)}/{len(lines)} 行")
+                args = queue.popleft()
+                active[pool.submit(request_batch, *args[:2])] = args
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                start, end, depth = active.pop(future)
+                check()
+                try:
+                    issues = future.result()
+                except BatchTransportError as exc:
+                    if not exc.retryable and exc.status_code in OVERLOAD_STATUSES:
+                        fatal = fatal or exc
+                    elif not replay and exc.retryable and exc.status_code in OVERLOAD_STATUSES:
+                        deferred.append((start, end, depth))
+                    else:
+                        failures.append((start, end, str(exc)))
+                except FatalAPIError as exc:
+                    fatal = fatal or exc
+                except Exception as exc:
+                    check()
+                    failures.append((start, end, type(exc).__name__))
+                else:
+                    if issues is not None:
+                        record(start, end, issues)
+                    elif end - start > 1 and depth < 2:
+                        mid = (start + end) // 2
+                        queue.appendleft((mid, end, depth + 1))
+                        queue.appendleft((start, mid, depth + 1))
+                    else:
+                        failures.append((start, end, "回复格式无效"))
+            if fatal and not active:
+                raise fatal
+
     try:
         if own_client and pending:
             if not config or not model:
                 raise ValueError("请先在「LLM 配置」中选择模型")
-            base, key = normalize_llm_credentials(config.base_url, config.api_key)
+            base, key = normalize_llm_credentials(endpoint, config.api_key)
             client = OpenAI(base_url=base, api_key=key, timeout=90, max_retries=0)
-            bucket = RateLimitRegistry.get_bucket(base, key, max_concurrency=config.thread_num or 1)
+            bucket = RateLimitRegistry.get_bucket(base, key, max_concurrency=getattr(config, "thread_num", 1) or 1)
             runner = LLMRequestRunner(bucket, stop, logger, stage="review", cancel_message="已取消语义体检")
             remaining = runner.max_retry_after
-        for args in pending:
-            request_batch(*args)
-        for args in deferred:
-            request_batch(*args, replay=True)
+        if pending:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="semantic") as pool:
+                dispatch(pool, pending)
+                if deferred:
+                    dispatch(pool, sorted(deferred), replay=True)
     except Exception as exc:
         check()
         logger.warning("语义体检中断，已扫描 %d/%d 行，错误类型 %s", len(cached), len(lines), type(exc).__name__)
@@ -370,6 +407,7 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
             close_llm_client(client, logger)
     check()
     if failures:
+        failures.sort()
         for a, b, reason in failures:
             logger.warning("体检第 %d–%d 行待补扫，%s", lines[a][0], lines[b-1][0], reason)
         warnings.append(f"{len(failures)} 批待补扫，首批原因为{failures[0][2]}。")
@@ -397,4 +435,4 @@ def scan_subtitles(rows, *, language, context=None, readings=None, config=None, 
             (readings or {}).get(index, ""),
         ))
     return SemanticReport(language, tuple(findings), len(lines), len(cached), " ".join(warnings),
-                          context_hash, signature, tuple(cached.values()))
+                          context_hash, signature, tuple(cached[s] for s in stamps if s in cached))

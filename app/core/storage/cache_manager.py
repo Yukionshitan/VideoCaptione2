@@ -4,7 +4,7 @@ import json
 import logging
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional, TypeVar, Generic
-from sqlalchemy import and_, exists
+from sqlalchemy import and_, exists, func
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
@@ -79,8 +79,13 @@ class CacheManager(BaseManager):
                     session.query(model).filter(
                         model.created_at < cleanup_date
                     ).delete()
-                session.commit()
-                self.logger.info("Cleaned up old cache entries")
+                asr_cutoff = datetime.utcnow() - CACHE_CONFIG["asr_max_age"]
+                session.query(ASRCache).filter(
+                    func.coalesce(ASRCache.updated_at, ASRCache.created_at) < asr_cutoff
+                ).delete(synchronize_session=False)
+            self.prune_orphaned_asr_evidence()
+            self.db_manager.checkpoint()
+            self.logger.info("Cleaned up old cache entries")
         except Exception as e:
             self._handle_db_error("cleanup_old_cache", e)
 

@@ -274,9 +274,11 @@ class VideoInfoCard(CardWidget):
         self.empty_hint_label.hide()
         for chip in (self.resolution_info, self.file_size_info, self.duration_info):
             chip.show()
-        self.resolution_info.setText(
-            self.tr("画质: ") + f"{video_info.width}x{video_info.height}"
-        )
+        if video_info.width and video_info.height:
+            self.resolution_info.setText(self.tr("画质: ") + f"{video_info.width}x{video_info.height}")
+        else:
+            rate = f" · {video_info.audio_sampling_rate} Hz" if video_info.audio_sampling_rate else ""
+            self.resolution_info.setText(self.tr("音频: ") + video_info.audio_codec.upper() + rate)
         file_size_mb = os.path.getsize(video_info.file_path) / 1024 / 1024
         self.file_size_info.setText(self.tr("大小: ") + f"{file_size_mb:.1f} MB")
         duration = datetime.timedelta(seconds=int(video_info.duration_seconds))
@@ -535,7 +537,7 @@ class TranscriptionInterface(QWidget):
         self.task = None
         self.is_processing = False
         self._info_threads = set()
-        self._info_request = 0
+        self.video_info_thread = None
 
         self._init_ui()
         self._setup_signals()
@@ -688,24 +690,32 @@ class TranscriptionInterface(QWidget):
         if self.is_processing:
             return
         self.video_info_card.start_button.setEnabled(False)
-        self._info_request += 1
-        request = self._info_request
+        for previous in tuple(self._info_threads):
+            previous.stop()
         thread = VideoInfoThread(file_path)
         self._info_threads.add(thread)
         self.video_info_thread = thread
-        thread.info_ready.connect(lambda info: self._on_video_info_ready(request, info))
-        thread.error.connect(lambda error: self._on_video_info_error(error) if request == self._info_request else None)
-        thread.finished.connect(lambda: self._release_info_thread(thread))
+        thread.info_ready.connect(self._on_video_info_ready)
+        thread.error.connect(self._on_probe_error)
+        thread.finished.connect(self._release_info_thread)
+        self.destroyed.connect(thread.stop)
         thread.start()
 
-    def _on_video_info_ready(self, request, info):
-        if request == self._info_request:
+    def _on_video_info_ready(self, info):
+        if self.video_info_thread is not None and self.sender() is self.video_info_thread:
             try:
                 self.video_info_card.update_info(info)
             except OSError as error:
                 self._on_video_info_error(str(error))
 
-    def _release_info_thread(self, thread):
+    def _on_probe_error(self, message):
+        if self.video_info_thread is not None and self.sender() is self.video_info_thread:
+            self._on_video_info_error(message)
+
+    def _release_info_thread(self):
+        thread = self.sender()
+        if thread is self.video_info_thread:
+            self.video_info_thread = None
         self._info_threads.discard(thread)
         thread.deleteLater()
 
@@ -777,8 +787,9 @@ class TranscriptionInterface(QWidget):
 
     def closeEvent(self, event):
         self.video_info_card.stop()
+        self.video_info_thread = None
         for thread in tuple(self._info_threads):
-            thread.wait(2000)
+            thread.stop()
         super().closeEvent(event)
 
 

@@ -265,14 +265,13 @@ def classify_synthesis_lane(
     """Route synthesis/publishing to GPU (hardware encode) or CPU_IO (soft-sub / CPU encode)."""
     if video_path and is_audio_only_media(video_path):
         return ResourceLane.CPU_IO
-    if config is not None:
-        should_render = config.should_render_video
-        encoder = str(config.ffmpeg_encoder or config.video_encoder or "").lower()
-    else:
-        should_render = bool(cfg.need_video.value) and not bool(cfg.soft_subtitle.value)
-        encoder = str(cfg.video_encoder.value or "").lower()
-
-    if not should_render:
+    if config is None:
+        config = SynthesisConfig(
+            need_video=cfg.need_video.value, soft_subtitle=cfg.soft_subtitle.value,
+            video_codec=cfg.video_codec.value, video_encoder=cfg.video_encoder.value,
+        )
+    encoder = str(config.ffmpeg_encoder or config.video_encoder or "").lower()
+    if not config.should_render_video:
         return ResourceLane.CPU_IO
     if any(marker in encoder for marker in _HARDWARE_ENCODER_MARKERS):
         return ResourceLane.GPU

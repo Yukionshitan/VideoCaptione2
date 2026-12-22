@@ -72,6 +72,10 @@ from app.core.utils.video_utils import is_audio_only_media
 logger = setup_logger(__name__)
 
 
+class ProjectSwitchCancelled(Exception):
+    """A pre-switch prompt kept the current project open."""
+
+
 class DraftSaveError(OSError):
     """Raised when switching projects fails to persist the current workspace's unsaved review draft."""
 
@@ -110,10 +114,10 @@ def _is_raw_subtitle(path) -> bool:
     return bool(path and Path(path).name.casefold().endswith(".raw.srt"))
 
 
-def _check_translation_basis(data: ASRData, *, freeze_all: bool = False) -> None:
+def _check_translation_basis(data: ASRData) -> None:
     stale_segments = [
         seg for seg in data.segments
-        if (freeze_all or seg.review_status != "ignored") and seg.has_stale_translation
+        if seg.review_status != "ignored" and seg.has_stale_translation
     ]
     if stale_segments:
         first = stale_segments[0]
@@ -186,6 +190,8 @@ class ProjectService:
             return False
         atomic_write_json(path, {
             "version": 1,
+            "source_path": str(self._loaded_subtitle_inputs[0]),
+            "state_file": self.workspace.state_snapshot[0].name,
             "rows": self.model._data,
             "gaps": workspace.gap_records,
             "dismissed": sorted(workspace.dismissed_review_ids),
@@ -670,6 +676,17 @@ class ProjectService:
         if expected is not None and Path(file_path).resolve() == expected[0] and _subtitle_inputs(file_path) != expected:
             raise StateConflictError("正式字幕或漏句记录已被修改，请重新打开并核对后保存")
 
+    def _confirm_project_switch(self):
+        # Direct UI slots vote before we mutate paths, undo history or context.
+        votes = []
+        self.workspace.project_switch_requested.emit(votes)
+        if not all(votes):
+            raise ProjectSwitchCancelled("已取消切换，当前术语表修改仍保留。")
+
+    @property
+    def delivery_layout(self):
+        return self.workspace.batch_review_layout or cfg.subtitle_layout.value
+
     def load_subtitle_project(
         self,
         file_path: str,
@@ -683,6 +700,7 @@ class ProjectService:
         publish_output_path: Optional[str] = None,
     ) -> LoadedProjectResult:
         """Load subtitle file, gap records, translation state, and context into `SubtitleWorkspace`."""
+        self._confirm_project_switch()
         self.workspace.project_about_to_change.emit()
         if self.workspace.has_unsaved_changes:
             try:
@@ -714,6 +732,8 @@ class ProjectService:
         self.workspace.source_subtitle_layout = "仅原文" if _is_raw_subtitle(file_path) else source_layout
         self.workspace.pending_synthesis = None
         self.workspace.batch_review_file_path = None
+        self.workspace.batch_review_layout = None
+        self.workspace.batch_layout_changed.emit()
         task_out = getattr(task, "output_path", None)
         resolved_work = (
             str(work_output_path).strip()
@@ -880,7 +900,7 @@ class ProjectService:
                     sid = row["segment_id"] = new_segment_id()
                 rows_by_id[sid] = row
             asr_data = ASRData.from_json(self.model._data)
-            resolved_layout = layout or cfg.subtitle_layout.value
+            resolved_layout = layout or self.delivery_layout
             task = self.workspace.task
             sub_cfg = getattr(task, "subtitle_config", None)
             publish_target = self.resolve_save_target(publish=True) if not require_unchanged_source else None
@@ -889,7 +909,7 @@ class ProjectService:
             if freeze_all or export_all or (
                 not require_unchanged_source and resolved_layout != "仅原文" and output_path.suffix.lower() != ".json"
             ):
-                _check_translation_basis(asr_data, freeze_all=freeze_all)
+                _check_translation_basis(asr_data)
             _protect_raw_subtitle(resolved_target, asr_data, resolved_layout)
             style_str = get_subtitle_style(cfg.subtitle_style_name.value)
             media_path = self.resolve_media_path()
@@ -957,9 +977,13 @@ class ProjectService:
             self.workspace.state_snapshot = (state_path, proj_state.state_revision)
             if saving_source:
                 self._loaded_subtitle_inputs = saved_source_inputs
-            elif is_main_output and output_path != canonical_source:
+                self.workspace.output_status = ""
+            elif output_path != canonical_source and (
+                is_main_output or publishing
+                or (self._reviewed_output_inputs is not None and self._reviewed_output_inputs[0] == output_path)
+            ):
                 self._reviewed_output_inputs = _subtitle_inputs(resolved_target)
-            if is_main_output and output_path != canonical_source:
+            if (is_main_output or publishing) and output_path != canonical_source:
                 self.workspace.output_status = proj_state.reviewed_subtitle.get("status", "")
             if publishing and not saving_source:
                 # An automatically resolved video-side path may not have been
@@ -1078,7 +1102,7 @@ class ProjectService:
                 is_main_output=bool(main_path and resolved == Path(main_path).resolve()),
             )
         asr_data = ASRData.from_json(self.model._data)
-        layout = cfg.subtitle_layout.value
+        layout = self.delivery_layout
         if layout != "仅原文" and resolved.suffix.lower() != ".json":
             _check_translation_basis(asr_data)
         _protect_raw_subtitle(file_path, asr_data, layout)
@@ -1099,6 +1123,7 @@ class ProjectService:
         if not media_path or not Path(media_path).is_file():
             raise ValueError("所选音视频文件不存在")
 
+        self._confirm_project_switch()
         state, path = ProjectTranslationState.load(sub_path, media_path)
         snapshot = (path, state.state_revision)
         ctx, _ = ProjectTranslationContext.load(sub_path, media_path)

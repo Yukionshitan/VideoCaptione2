@@ -53,6 +53,7 @@ from qfluentwidgets import (
     setFont,
 )
 
+from app.application.project_service import ProjectSwitchCancelled
 from app.common.config import cfg
 from app.components.audition_controller import AuditionController
 from app.components.page_style import (
@@ -72,6 +73,7 @@ from app.components.page_style import (
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.subtitle_processor.review_assistant import (
+    comparison_context,
     CATEGORY_ALIGNMENT,
     CATEGORY_MISSING,
     CATEGORY_RECOGNITION,
@@ -171,8 +173,6 @@ class ASRReviewInterface(QWidget):
             workspace.model = SubtitleTableModel("")
         self.workspace = workspace
         self._shadow_jobs = ShadowVerifierJobs.for_workspace(workspace)
-        self._shadow_jobs.completed.connect(self._on_shadow_result)
-        self._show_shadow_when_ready = False
         self.model: SubtitleTableModel = workspace.model
         self.edit_service = workspace.edit_service
         self.project_service = workspace.project_service
@@ -513,7 +513,6 @@ class ASRReviewInterface(QWidget):
             self.original_audio_checkbox.blockSignals(prev)
 
     def _on_project_loaded(self, _file_path: str) -> None:
-        self._show_shadow_when_ready = False
         self._cancel_compare_worker()
         self._pending_translation = None
         self._auto_fixed_count = 0
@@ -624,6 +623,9 @@ class ASRReviewInterface(QWidget):
                 video_path=video_path or None,
                 restore_reviewed=False,
             )
+        except ProjectSwitchCancelled:
+            self._pending_translation = None
+            return active_mode
         except Exception as exc:
             self._pending_translation = None
             InfoBar.error(
@@ -815,13 +817,11 @@ class ASRReviewInterface(QWidget):
         return (self.tr("原始 ASR"), "" if item.source == "gap" else (item.official_text or "").strip(),
                 self.tr("二次识别候选"), self._candidate_text_for(item) or item.candidate_b_text)
 
-    def _diagnostic_key_for(self, item: ReviewQueueItem) -> str:
-        if item.is_verification_region:
-            return item.dismissal_key
-        key = f"{item.item_id}|{item.start_ms}|{item.end_ms}|{self._comparison_readings(item)!r}"
-        if item.category == CATEGORY_MISSING:
-            key += f"|{self._context_neighbors(item)!r}"
-        return key
+    def _diagnostic_key_for(self, item: ReviewQueueItem, context=None) -> str:
+        context = context or comparison_context(self.model._data, item)
+        return repr((item.dismissal_key or item.item_id, item.start_ms, item.end_ms,
+                     self._comparison_readings(item), context["before"], context["after"],
+                     context["current_translation"], self.workspace.custom_prompt_text or cfg.custom_prompt_text.value))
 
     def _render_empty_detail(self) -> None:
         self.orig_title_label.setText(self.tr("原始 ASR"))
@@ -953,26 +953,9 @@ class ASRReviewInterface(QWidget):
     def _on_shadow_audit_clicked(self) -> None:
         if self.is_processing:
             return
-        if self.workspace.subtitle_path and self.workspace.shadow_report is None:
-            self._show_shadow_when_ready = True
-            self._shadow_jobs.request(force=True)
-            return
         self.dialog_coordinator.open_shadow_verifier_dialog(
             on_locate=lambda start_ms, _end_ms=0: self._locate_by_time(start_ms),
-            refresh_if_missing=False,
         )
-        self._refresh_queue()
-
-    def _on_shadow_result(self, result, error):
-        if not self._show_shadow_when_ready:
-            return
-        self._show_shadow_when_ready = False
-        if self._is_tab_sleeping():
-            return
-        if error or self.workspace.shadow_report is None:
-            InfoBar.info(self.tr("异常核查"), error or self.tr("当前字幕暂无词级 ASR 证据"), parent=self)
-        else:
-            self._on_shadow_audit_clicked()
 
     def _locate_by_time(self, start_ms: int) -> None:
         for idx, item in enumerate(self._items):
@@ -1184,30 +1167,9 @@ class ASRReviewInterface(QWidget):
         self._refresh_queue()
         return adopted_any
 
-    def _context_neighbors(self, item: ReviewQueueItem) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
-        rows = list(self.model._data.values())
-        row_idx = self._resolve_live_row(item)
-        members = item.live_region_rows(self.model._data, include_frozen=True) if item.region_members else []
-        if members or row_idx >= 0:
-            indices = members or [row_idx]
-            first, last = min(indices), max(indices)
-            before = rows[max(0, first - 2):first]
-            after = rows[last + 1:last + 3]
-        elif item.category == CATEGORY_MISSING:
-            dialogue = [row for row in rows if row.get("review_status") != "ignored"
-                        and (row.get("original_subtitle") or row.get("translated_subtitle"))
-                        and row.get("start_time") is not None and row.get("end_time") is not None]
-            before = sorted((row for row in dialogue if int(row["end_time"]) <= item.start_ms),
-                            key=lambda row: int(row["end_time"]))[-2:]
-            after = sorted((row for row in dialogue if int(row["start_time"]) >= item.end_ms),
-                           key=lambda row: int(row["start_time"]))[:2]
-        else:
-            return [], []
-
-        def readings(neighbors):
-            return [(row.get("original_subtitle") or "", row.get("translated_subtitle") or "") for row in neighbors]
-
-        return readings(before), readings(after)
+    def _context_neighbors(self, item: ReviewQueueItem):
+        context = comparison_context(self.model._data, item)
+        return context["before"], context["after"]
 
     def compare_selected_in_chinese(self) -> None:
         """Run strictly read-only ephemeral Chinese diagnostic comparison (never touches formal cache)."""
@@ -1221,11 +1183,11 @@ class ASRReviewInterface(QWidget):
             return
         self._cancel_compare_worker()
 
-        diag_key = self._diagnostic_key_for(item)
+        context = comparison_context(self.model._data, item)
+        diag_key = self._diagnostic_key_for(item, context)
         request_gen = self.workspace.project_generation
         self._compare_request_key = diag_key
         self._compare_request_generation = request_gen
-        before_ctx, after_ctx = self._context_neighbors(item)
         sub_cfg = None
         try:
             sub_cfg = TaskFactory.create_subtitle_task(
@@ -1242,8 +1204,9 @@ class ASRReviewInterface(QWidget):
                 "text_a": text_a,
                 "label_b": label_b,
                 "text_b": text_b,
-                "before_context": before_ctx,
-                "after_context": after_ctx,
+                "before_context": context["before"],
+                "after_context": context["after"],
+                "current_translation": context["current_translation"],
                 "subtitle_config": sub_cfg,
                 "custom_prompt": self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
             }

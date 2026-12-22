@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated_app_data  # noqa: F401
@@ -37,7 +37,9 @@ for line in sys.stdin.buffer:
     if value == 'stall':
         time.sleep(15)
     if value == 'crash':
+        print('worker error', file=sys.stderr, flush=True)
         sys.exit(4)
+    print('batch diagnostic', file=sys.stderr, flush=True)
     output.write_text(str(os.getpid()) + ':' + value)
     marker.touch()
 """, encoding="utf-8")
@@ -80,9 +82,36 @@ for line in sys.stdin.buffer:
         with self.assertRaises(TaskCancelled), cancellation_scope(token):
             self.send("stall", heartbeat=lambda _: token.cancel())
         self.assertIsNone(self.session._process)
-        with self.assertRaises(subprocess.CalledProcessError):
+        with self.assertRaises(subprocess.CalledProcessError) as error:
             self.send("crash")
+        self.assertIn(b"worker error", error.exception.stderr)
+        self.assertNotIn(b"batch diagnostic", error.exception.stderr)
         self.assertEqual(self.send("retry")[1], "retry")
+
+    def test_broken_pipe_on_reuse_restarts_once(self):
+        first, _ = self.send("warm")
+        self.assertEqual(self.session._stderr_tail(), b"")
+        self.output.unlink()
+        old = self.session._process
+        with patch.object(old.stdin, "write", side_effect=BrokenPipeError), patch.object(
+                self.session, "_start", wraps=self.session._start) as start:
+            second, value = self.send("after")
+            start.assert_called_once()
+        self.assertNotEqual(first, second)
+        self.assertEqual(value, "after")
+        self.assertIsNotNone(old.poll())
+
+    def test_cleanup_detaches_even_if_wait_times_out(self):
+        proc, log = Mock(), Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("worker", 5)
+        self.session._process, self.session._log = proc, log
+        with patch("app.core.bk_asr.qwen_session.kill_process"), self.assertRaises(subprocess.TimeoutExpired):
+            self.session.close()
+        proc.stdin.close.assert_called_once()
+        log.close.assert_called_once()
+        self.assertIsNone(self.session._process)
+        self.assertIsNone(self.session._log)
 
     def test_idle_reclamation(self):
         self.session.idle_seconds = .25

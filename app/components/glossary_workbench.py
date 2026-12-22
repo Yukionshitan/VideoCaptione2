@@ -720,6 +720,8 @@ class GlossaryWorkbenchWidget(QWidget):
         self._global_selected = False
         self._extract_origin = None
         self._stats_pending = False
+        self._reload_pending = False
+        self._discard_on_switch = False
         self._compact = True
         self._current_language: str = "简体中文"
         self._glossary_filter: str = "all"
@@ -1340,13 +1342,58 @@ class GlossaryWorkbenchWidget(QWidget):
     def _bind_workspace(self):
         if self.workspace is None:
             return
-        self.workspace.project_loaded.connect(lambda _p: self.reload_context())
-        self.workspace.project_context_loaded.connect(lambda _c: self.reload_context())
+        if not (self._explicit_subtitle_path or self._explicit_video_path):
+            self.workspace.project_switch_requested.connect(self._confirm_project_switch)
+        # Loading, re-linking media and reusing a project all emit this signal.
+        self.workspace.project_context_loaded.connect(self._on_workspace_project_changed)
         self.workspace.project_context_updated.connect(self._on_external_context_updated)
         if self.workspace.model is not None:
             self.workspace.model.dataChanged.connect(self._schedule_workspace_stats)
             self.workspace.model.layoutChanged.connect(self._schedule_workspace_stats)
             self.workspace.model.modelReset.connect(self._schedule_workspace_stats)
+
+    def commit_rule_editor(self):
+        if self._editing_rule() and self.focusWidget():
+            self.focusWidget().clearFocus()
+
+    def _confirm_project_switch(self, votes):
+        if self._reload_pending and self._discard_on_switch:
+            return
+        self._discard_on_switch = False
+        self.commit_rule_editor()
+        if not self.has_unsaved_changes():
+            return
+        # Fail closed if a save is cancelled or validation rejects the draft.
+        votes.append(False)
+        answer = QMessageBox.question(
+            self, self.tr("术语表有未保存修改"),
+            self.tr("当前术语表、禁翻表或背景风格有未保存修改，切换项目前是否先保存？"),
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+        )
+        if answer == QMessageBox.Save:
+            votes[-1] = self.save_changes(prompt_retranslate=False)
+        elif answer == QMessageBox.Discard:
+            self._discard_on_switch = True
+            self._discard_generation = self.workspace.project_generation
+            votes[-1] = True
+
+    def _on_workspace_project_changed(self, *_):
+        # A failed load may be followed by an in-place task refresh. Consent to
+        # discard applied only to the switch, not to subsequent edits here.
+        if (self._discard_on_switch and self.workspace.project_generation == self._discard_generation
+                and self._active_paths() == self._loaded_paths):
+            self._discard_on_switch = False
+        self._stats_timer.stop()
+        self._reload_pending = True
+        if self.isVisible():
+            self._maybe_reload_for_project_switch()
+
+    def _maybe_reload_for_project_switch(self):
+        if not self._discard_on_switch and (self.has_unsaved_changes() or self._editing_rule()):
+            # An in-place task/context refresh must never replace the draft.
+            self._reload_pending = self._active_paths() != self._loaded_paths
+            return
+        self.reload_context()
 
     def _schedule_workspace_stats(self, *_):
         if self.isVisible():
@@ -1356,13 +1403,18 @@ class GlossaryWorkbenchWidget(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._stats_pending:
+        if self._reload_pending:
+            self._maybe_reload_for_project_switch()
+        elif self._stats_pending:
             self.refresh_stats_only()
 
     def _on_external_context_updated(self, _ctx=None):
         if self._emitting_self_update:
             return
         editing = self.has_unsaved_changes() or self._editing_rule()
+        if not self.isVisible() and not editing:
+            self._reload_pending = True
+            return
         if (self._ctx is not None and isinstance(_ctx, ProjectTranslationContext) and not self._using_global_scope
                 and _ctx.project_id == self._ctx.project_id and _ctx.last_write_kind == "auto_glossary"):
             if _ctx.context_revision <= self._before_save_snapshot.context_revision:
@@ -1414,13 +1466,16 @@ class GlossaryWorkbenchWidget(QWidget):
         return normalize_glossary_language(cfg.target_language.value) or "简体中文"
 
     def refresh_on_return(self):
-        if self._ctx is None or self._active_paths() != self._loaded_paths:
-            self.reload_context()
+        if self._reload_pending or self._ctx is None or self._active_paths() != self._loaded_paths:
+            self._maybe_reload_for_project_switch()
         else:
             self.refresh_stats_only()
 
     def reload_context(self):
         """Reload current project (or global default) context and refresh all UI tables & stats."""
+        self._reload_pending = False
+        self._discard_on_switch = False
+        self._stats_timer.stop()
         self._loading_ui = True
         try:
             sub_path, vid_path = self._active_paths()
@@ -1553,6 +1608,8 @@ class GlossaryWorkbenchWidget(QWidget):
         )
 
     def has_unsaved_changes(self) -> bool:
+        if self._reload_pending and self._discard_on_switch:
+            return False
         if self._ctx is None or self._before_save_snapshot is None:
             return False
         snap = self._before_save_snapshot
@@ -3199,7 +3256,8 @@ class GlossaryWorkbenchWidget(QWidget):
         self._glossary_entries = deepcopy(self._ctx.glossary_for_language(self._current_language))
         self._dnt_entries = deepcopy(self._ctx.do_not_translate)
 
-        if self.workspace is not None and not self._using_global_scope:
+        if (self.workspace is not None and not self._using_global_scope
+                and self._active_paths() == self._loaded_paths):
             self.workspace.active_project_context = deepcopy(self._ctx)
             self.workspace.base_prompt_text = self._ctx.compile_prompt_text(self._default_target_language())
             self.workspace.auto_glossary_prompt = ""

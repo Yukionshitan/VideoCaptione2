@@ -747,12 +747,7 @@ class BaseTranslator(ABC):
                 self.executor = None
         close_llm_client(getattr(self, "client", None), logger)
         if hasattr(self, "cache_manager") and getattr(self.cache_manager, "db_manager", None) is not None:
-            engine = getattr(self.cache_manager.db_manager, "_engine", None)
-            if engine is not None:
-                try:
-                    engine.dispose()
-                except Exception:
-                    pass
+            self.cache_manager.db_manager.close()
 
 
 class OpenAITranslator(BaseTranslator):

@@ -41,7 +41,7 @@ class SubtitleEditService:
         self.workspace = workspace
         self._undo = deque(maxlen=25)
         self._recording = False
-        self.workspace.project_about_to_change.connect(self._undo.clear)
+        self.workspace.project_loaded.connect(lambda _path: self._undo.clear())
 
     def _row_signature(self) -> bytes:
         rows = {
@@ -52,7 +52,7 @@ class SubtitleEditService:
         return hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()).digest()
 
     @contextmanager
-    def record_edit(self, *, structural=False):
+    def record_edit(self, *, structural=False, dismissals=()):
         if self._recording or self.model is None or self.workspace.is_processing:
             yield
             return
@@ -63,6 +63,8 @@ class SubtitleEditService:
             "rows": zlib.compress(json.dumps(self.model._data, ensure_ascii=False).encode(), level=1),
             "errors": deepcopy(self.model._row_errors),
         }
+        if dismissals:
+            saved["dismissals"] = set(dismissals) - self.workspace.dismissed_review_ids
         if structural:
             saved["processing"] = deepcopy(self.workspace.snapshot_processing_rows())
             saved["gaps"] = deepcopy(self.workspace.gap_records)
@@ -92,7 +94,11 @@ class SubtitleEditService:
         self._undo.pop()
         rows = json.loads(zlib.decompress(saved["rows"]))
         previous = {row.get("segment_id"): row for row in self.model._data.values()}
+        if saved.get("dismissals"):
+            self.workspace.dismissed_review_ids.difference_update(saved["dismissals"])
         self.model.replace_review_rows(rows, saved["errors"])
+        if saved.get("dismissals"):
+            self.workspace.review_state_changed.emit()
         for row in rows.values():
             sid = row.get("segment_id")
             if sid and row != previous.get(sid):
@@ -132,12 +138,43 @@ class SubtitleEditService:
                 self._sync_gap_records_if_present()
         return changed
 
+    def reopen_rows(self, rows) -> int:
+        """Explicitly return protected rows to pending without changing text or basis."""
+        return self._change_review_status(rows, "pending")
+
+    def mark_ignored(self, rows, *, dismissals=()) -> int:
+        return self._change_review_status(rows, "ignored", dismissals=dismissals)
+
+    def _change_review_status(self, rows, status, *, dismissals=()) -> int:
+        if self.workspace.is_processing or self.model is None:
+            return 0
+        changed = []
+        with self.record_edit(dismissals=dismissals):
+            for row in sorted(set(rows)):
+                key = str(row + 1)
+                item = self.model._data.get(key)
+                if not item or item.get("review_status") == status:
+                    continue
+                if status == "pending" and item.get("review_status") not in ("ignored", "frozen"):
+                    continue
+                item.update(review_status=status, edit_origin="user_edited")
+                if status == "ignored":
+                    self.model._row_errors.pop(key, None)
+                self.model._bump_row_revision(item, kind="translation", emit_signal=False)
+                changed.append(row)
+            if changed:
+                self.workspace.dismiss_review_items(dismissals)
+                self.model.dataChanged.emit(self.model.index(changed[0], 0), self.model.index(changed[-1], 3))
+                self.workspace.revisions_changed.emit()
+                self.workspace.dirty = True
+        return len(changed)
+
     def replace_subtitle_text(self, pattern, replacement, columns) -> int:
         if self.workspace.is_processing or self.model is None:
             return 0
         keys = {2: "original_subtitle", 3: "translated_subtitle"}
         count = 0
-        with self.record_edit():
+        with self.record_edit(), self.model.batch_text_changes():
             for row, item in enumerate(self.model._data.values()):
                 for column in columns:
                     original = item.get(keys[column]) or ""

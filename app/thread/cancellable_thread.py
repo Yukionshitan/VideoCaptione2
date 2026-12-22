@@ -60,6 +60,23 @@ class CancellableThread(QThread):
             _running_threads.discard(self)
             raise
 
+    # A native slot disconnects from the owner's destroyed signal on Qt deletion,
+    # even if a Python reference to the finished worker is still held.
+    @pyqtSlot()
     def stop(self):
         self.cancel_token.cancel(async_kill=True)
         self.requestInterruption()
+
+
+class AuxiliaryThread(CancellableThread):
+    """Short-lived UI workers that must drain before the Qt event loop exits."""
+
+    @staticmethod
+    def stop_pending():
+        pending = False
+        for thread in tuple(_running_threads):
+            if isinstance(thread, AuxiliaryThread) and thread.isRunning():
+                if not thread.cancel_token.event.is_set():
+                    thread.stop()
+                pending = True
+        return pending

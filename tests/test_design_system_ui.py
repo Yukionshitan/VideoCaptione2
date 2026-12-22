@@ -335,6 +335,21 @@ class SubtitleWorkbenchDesignTests(_IsolatedUITestCase):
 
 
 class HomeAndSettingsRedesignTests(_IsolatedUITestCase):
+    def test_preset_refresh_releases_replaced_menus(self):
+        home = TaskCreationInterface()
+        self._widgets.append(home)
+        buttons = (home.asr_preset_button, home.llm_service_button, home.translate_quick_button)
+        old_menus = []
+        for _ in range(3):
+            old_menus.extend(button.menu() for button in buttons)
+            home._refresh_preset_bar()
+        for menu in old_menus:
+            if not sip.isdeleted(menu):
+                self.app.sendPostedEvents(menu, QEvent.DeferredDelete)
+            self.assertTrue(sip.isdeleted(menu))
+        for button in buttons:
+            self.assertTrue(button.menu().menuActions())
+
     def test_api_key_eye_toggles_on_click_and_resets_on_service_switch(self):
         cfg.set(cfg.llm_service, LLMServiceEnum.GEMINI, save=False)
         settings = SettingInterface()

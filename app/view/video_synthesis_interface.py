@@ -258,6 +258,7 @@ class VideoSynthesisInterface(QWidget):
 
     def on_video_codec_changed(self, index):
         cfg.set(cfg.video_codec, self.codec_combo.currentData())
+        # VP9 forces CPU for this task. Keep the preference for codecs that support it.
         self.update_encoder_options(cfg.video_encoder.value)
         self.update_mode_description()
 

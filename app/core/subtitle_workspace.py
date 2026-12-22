@@ -74,6 +74,8 @@ class SubtitleWorkspace(QObject):
     - Isolated ephemeral ASR diagnostic storage (never persisted into Translation Core v2.2 cache).
     """
 
+    project_switch_requested = pyqtSignal(object)
+    batch_layout_changed = pyqtSignal()
     project_about_to_change = pyqtSignal()
     project_loaded = pyqtSignal(str)
     dirty_changed = pyqtSignal(bool)
@@ -112,6 +114,7 @@ class SubtitleWorkspace(QObject):
         self.work_output_path: Optional[str] = None
         self.output_status = ""
         self.publish_output_path: Optional[str] = None
+        self.batch_review_layout: Optional[str] = None
         self.batch_review_file_path: Optional[str] = None
         self.base_prompt_text: str = ""
         self.auto_glossary_prompt: str = ""

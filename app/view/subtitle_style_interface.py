@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
-from PyQt5.QtCore import QSignalBlocker, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
+from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from PyQt5.QtGui import QColor, QFontDatabase
 from PyQt5.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget
@@ -60,7 +61,7 @@ DEFAULT_BG_PORTRAIT = {
 }
 
 
-class PreviewThread(QThread):
+class PreviewThread(CancellableThread):
     previewReady = pyqtSignal(str)
     previewError = pyqtSignal(str)
 
@@ -84,6 +85,7 @@ class PreviewThread(QThread):
         self.width = width
         self.height = height
 
+    @cancellable_run
     def run(self):
         try:
             preview_path = generate_preview(
@@ -93,9 +95,11 @@ class PreviewThread(QThread):
                 width=self.width,
                 height=self.height,
             )
-            self.previewReady.emit(preview_path)
+            if not self.isInterruptionRequested():
+                self.previewReady.emit(preview_path)
         except Exception as error:
-            self.previewError.emit(str(error))
+            if not self.isInterruptionRequested():
+                self.previewError.emit(str(error))
 
 
 class SubtitleStyleInterface(QWidget):
@@ -103,6 +107,7 @@ class SubtitleStyleInterface(QWidget):
         super().__init__(parent=parent)
         self.setObjectName("SubtitleStyleInterface")
         self.setWindowTitle(self.tr("字幕样式配置"))
+        self._closing = False
         self.preview_thread = None
         self._preview_dirty = False
         self._preview_timer = QTimer(self)
@@ -580,12 +585,30 @@ class SubtitleStyleInterface(QWidget):
 
         return f"[V4+ Styles]\n{style_format}\n{main_style}\n{sub_style}"
 
+    def stop_background_tasks(self):
+        self._closing = True
+        self._preview_dirty = False
+        self._preview_timer.stop()
+        worker = self.preview_thread
+        if worker and worker.isRunning():
+            worker.stop()
+            return worker
+        return None
+
+    def closeEvent(self, event):
+        self.stop_background_tasks()
+        super().closeEvent(event)
+
     def updatePreview(self):
         """更新预览图片"""
+        if self._closing:
+            return
         self._preview_dirty = True
         self._preview_timer.start()
 
     def _start_preview(self):
+        if self._closing:
+            return
         # A preview uses shared ASS/image files. Coalesce quick edits and keep
         # one worker alive until it has really finished writing those files.
         if self.preview_thread is not None and self.preview_thread.isRunning():
@@ -646,12 +669,12 @@ class SubtitleStyleInterface(QWidget):
             self._preview_timer.start()
 
     def onPreviewError(self, error):
-        if not self._preview_dirty:
+        if not self._closing and not self._preview_dirty:
             InfoBar.warning(self.tr("预览失败"), str(error), duration=5000, parent=self)
 
     def onPreviewReady(self, preview_path):
         """预览图片生成完成的回调"""
-        if self._preview_dirty:
+        if self._closing or self._preview_dirty:
             return
         self.previewImage.setImage(preview_path)
         self.updatePreviewImage()

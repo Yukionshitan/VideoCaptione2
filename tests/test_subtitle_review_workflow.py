@@ -1070,12 +1070,15 @@ class FiveStepWorkflowUITests(_IsolatedCase):
                 review.batch_retranscribe_rows()
                 mock_retrans.assert_called_once_with([1], multipass_mode=True, auto_chinese_gloss=True)
 
-            # 5. Quick exit: 标为免译/拟声 -> sets ignored, clears translation/note, drops out of queue
+            # 5. Marking a row ignored keeps the translation for undo and excludes it from output.
             with patch("app.view.subtitle_review_interface.InfoBar.success"):
                 review._ignore_selected_item_row()
             self.assertEqual(review.model._data["2"]["review_status"], "ignored")
-            self.assertEqual(review.model._data["2"]["translated_subtitle"], "")
+            self.assertEqual(review.model._data["2"]["translated_subtitle"], "雨之刃")
             self.assertEqual(review.queue_table.rowCount(), 0)
+            self.assertNotIn("雨之刃", ASRData.from_json(review.model._data).to_srt())
+            self.assertTrue(review.edit_service.undo_last_edit())
+            self.assertEqual(review.queue_table.rowCount(), 1)
 
     def test_row_retranscribe_dialog_multipass_mode_shows_auto_chinese_column(self):
         mp_result = MultiPassRowResult(

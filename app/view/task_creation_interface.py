@@ -762,6 +762,14 @@ class TaskCreationInterface(QWidget):
                 pass
         super().closeEvent(event)
 
+    @staticmethod
+    def _replace_preset_menu(button, menu: RoundMenu):
+        previous = button.menu()
+        button.setMenu(menu)
+        # The old menu may still be dispatching the action that refreshed the bar.
+        if previous is not None and previous is not menu:
+            previous.deleteLater()
+
     def _refresh_preset_bar(self, *_):
         # 1. ASR preset & engine summary + dropdown menu
         model_enum = cfg.transcribe_model.value
@@ -793,7 +801,7 @@ class TaskCreationInterface(QWidget):
             action = Action(text=f"{prefix}引擎 · {engine.value}")
             action.triggered.connect(lambda _checked=False, e=engine: self.select_asr_model(e))
             asr_menu.addAction(action)
-        self.asr_preset_button.setMenu(asr_menu)
+        self._replace_preset_menu(self.asr_preset_button, asr_menu)
 
         # 2. LLM service summary + dropdown menu
         llm_service = cfg.llm_service.value
@@ -810,7 +818,7 @@ class TaskCreationInterface(QWidget):
             action = Action(text=f"{prefix}{service.value}")
             action.triggered.connect(lambda _checked=False, s=service: self.select_llm_service(s))
             llm_menu.addAction(action)
-        self.llm_service_button.setMenu(llm_menu)
+        self._replace_preset_menu(self.llm_service_button, llm_menu)
 
         # 3. Translation quick switch summary + dropdown menu
         need_tr = cfg.need_translate.value
@@ -840,7 +848,7 @@ class TaskCreationInterface(QWidget):
             clear_prompt_action = Action(text=self.tr("清空已设文稿提示（避免串用旧片术语）"))
             clear_prompt_action.triggered.connect(lambda _checked=False: cfg.set(cfg.custom_prompt_text, ""))
             tr_menu.addAction(clear_prompt_action)
-        self.translate_quick_button.setMenu(tr_menu)
+        self._replace_preset_menu(self.translate_quick_button, tr_menu)
 
     def select_asr_preset(self, preset_name: str):
         if preset_name not in FASTER_WHISPER_PRESETS:

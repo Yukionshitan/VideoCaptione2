@@ -313,9 +313,9 @@ def default_agent_pack_dir(subtitle_path: Optional[str]) -> Path:
 
 
 def managed_cli_pack_root(subtitle_path: Optional[str], media_path: Optional[str], session_id: str) -> Path:
-    local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache")
-    key = agent_project_id(subtitle_path, media_path, session_id)
-    return local_data / "VideoCaptioner" / "agent_review" / key
+    from app.core.storage.review_cleanup import managed_agent_root
+
+    return managed_agent_root() / agent_project_id(subtitle_path, media_path, session_id)
 
 
 def _pack_has_audio_clips(folder: Path) -> bool:

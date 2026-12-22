@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from openai import OpenAI
 
 from app.config import CACHE_PATH
+from app.core.bk_asr.asr_data import compute_basis_text_hash, is_translation_basis_mismatched
 from app.core.bk_asr.asr_verifier import compute_kana_similarity
 from app.core.entities import SubtitleConfig, TranslatorServiceEnum
 from app.core.storage.cache_manager import CacheManager
@@ -511,18 +512,14 @@ def _row_source_trust(row: Dict[str, Any]) -> Tuple[str, str, bool, bool]:
 def _row_translation_trusted(row: Dict[str, Any], current: str, unverified: bool) -> bool:
     """A translation may be shown to the scorer only if it was made from the wording on screen."""
     translation = str(row.get("translated_subtitle") or "").strip()
-    if not translation or unverified:
+    if not translation or unverified or row.get("review_status") == "ignored":
         return False
     if str(row.get("basis_status") or "") in _UNTRUSTED_BASIS_STATUSES:
         return False
     if row.get("translation_basis") == "proposed_correction":
-        # Built from a proposal that is still pending (or was rejected), not from this text.
-        if str(row.get("corrected_text") or "").strip():
-            return False
-        basis = str(row.get("basis_text") or "").strip()
-        if basis and basis != current:
-            return False
-    return True
+        return False
+    basis_hash = row.get("basis_text_hash") or compute_basis_text_hash(row.get("basis_text") or "")
+    return not is_translation_basis_mismatched(current, basis_hash)
 
 
 def relisten_context_for_rows(
@@ -530,6 +527,7 @@ def relisten_context_for_rows(
     source_rows: Sequence[int],
     *,
     window: int = 2,
+    span: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
     """Build the context fields of one relisten scoring request from table rows.
 
@@ -545,11 +543,11 @@ def relisten_context_for_rows(
         "source_confirmed": False,
         "source_unverified": False,
     }
-    if not subtitle_rows or not source_rows:
+    if not subtitle_rows or (not source_rows and span is None):
         return empty
     keys = list(subtitle_rows.keys())
     targets = [i for i in sorted(set(source_rows)) if 0 <= i < len(keys)]
-    if not targets:
+    if any(subtitle_rows[keys[i]].get("review_status") == "ignored" for i in targets):
         return empty
 
     def neighbour(i: int) -> Tuple[str, str]:
@@ -563,9 +561,26 @@ def relisten_context_for_rows(
         )
         return text, translation
 
-    first, last = targets[0], targets[-1]
-    before = [neighbour(i) for i in range(max(0, first - window), first)]
-    after = [neighbour(i) for i in range(last + 1, min(len(keys), last + 1 + window))]
+    def take(indices):
+        result = []
+        for i in indices:
+            if len(result) >= window:
+                break
+            if subtitle_rows[keys[i]].get("review_status") != "ignored":
+                result.append(neighbour(i))
+        return result
+
+    if not targets:
+        if span is None:
+            return empty
+        # Rowless gaps have no editable target. Use the closest non-overlapping cues.
+        timed = [(i, row) for i, row in enumerate(subtitle_rows.values())
+                 if row.get("start_time") is not None and row.get("end_time") is not None]
+        left = sorted(((r["end_time"], i) for i, r in timed if r["end_time"] <= span[0]), reverse=True)
+        right = sorted((r["start_time"], i) for i, r in timed if r["start_time"] >= span[1])
+        return dict(empty, before=take(i for _, i in left)[::-1], after=take(i for _, i in right))
+    before = take(range(targets[0] - 1, -1, -1))[::-1]
+    after = take(range(targets[-1] + 1, len(keys)))
     trust = [_row_source_trust(subtitle_rows[keys[i]]) for i in targets]
     translations = [
         str(subtitle_rows[keys[i]].get("translated_subtitle") or "").strip()
@@ -585,6 +600,18 @@ def relisten_context_for_rows(
         "source_confirmed": all(confirmed for _o, _c, confirmed, _u in trust),
         "source_unverified": any(unverified for *_rest, unverified in trust),
     }
+
+
+def comparison_context(rows, item: ReviewQueueItem, window=2):
+    """Resolve the same live targets for both review pages, including frozen cues."""
+    targets = item.live_region_rows(rows, include_frozen=True) if item.is_verification_region else []
+    if not item.is_verification_region and item.row_index >= 0:
+        index = item.row_index
+        if item.segment_id and rows.get(str(index + 1), {}).get("segment_id") != item.segment_id:
+            index = next((i for i, r in enumerate(rows.values()) if r.get("segment_id") == item.segment_id), -1)
+        if index >= 0:
+            targets = [index]
+    return relisten_context_for_rows(rows, targets, window=window, span=(item.start_ms, item.end_ms))
 
 
 def gloss_candidates_batch_in_chinese(

@@ -816,8 +816,14 @@ class SecondPassAuditFixesTests(_IsolatedAuditCase):
                     lambda path: MainWindow._on_batch_review_confirmed(fake_win, path)
                 )
 
-                # Open batch item in review -> confirm button switches to batch mode
+                # Batch defaults and subsequent edits must not alter the global layout.
+                cfg.set(cfg.subtitle_layout, "仅原文", save=False)
                 MainWindow._open_batch_item_in_review(fake_win, str(raw_srt), str(video))
+                self.assertEqual(cfg.subtitle_layout.value, "仅原文")
+                self.assertEqual(home.subtitle_workspace.project_service.delivery_layout, "译文在上")
+                home.subtitle_review_interface._set_delivery_layout("原文在上")
+                self.assertEqual(home.subtitle_optimization_interface.layout_button.text(), "原文在上")
+                self.assertEqual(cfg.subtitle_layout.value, "仅原文")
                 self.assertEqual(
                     home.subtitle_review_interface.confirm_synthesis_btn.text(),
                     "保存并继续此批量任务",
@@ -833,6 +839,8 @@ class SecondPassAuditFixesTests(_IsolatedAuditCase):
                     home.subtitle_review_interface.confirm_and_proceed_to_synthesis()
                     standalone_synth.assert_not_called()
 
+                self.assertEqual(bt.subtitle_config.subtitle_layout, "原文在上")
+                self.assertEqual(home.subtitle_workspace.project_service.delivery_layout, "仅原文")
                 # Queue switched back to WAITING (synthesis_only) without duplicate standalone synthesis
                 self.assertIn(batch_ui, switched)
                 self.assertEqual(bt.status, BatchTaskStatus.WAITING)

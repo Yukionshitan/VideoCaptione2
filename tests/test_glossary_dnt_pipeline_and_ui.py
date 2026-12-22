@@ -509,7 +509,13 @@ class SidebarGlossaryUITests(unittest.TestCase):
             wb = GlossaryWorkbenchWidget(workspace=ws)
             self.addCleanup(wb.close)
             self.assertEqual(wb.scope_combo.currentData(), "global")
-            ws.project_service.load_subtitle_project(str(paths[0]), restore_reviewed=False)
+            with patch.object(wb, "refresh_stats_only", wraps=wb.refresh_stats_only) as refresh:
+                ws.project_service.load_subtitle_project(str(paths[0]), restore_reviewed=False)
+                self.assertTrue(wb._reload_pending)
+                refresh.assert_not_called()
+                wb.show()
+                self._app.processEvents()
+                refresh.assert_called_once()
             self.assertEqual(wb.scope_combo.currentData(), "project")
             self.assertEqual(len(wb._workspace_rows()), 1)
             with patch.object(AutoGlossaryExtractThread, "start", lambda self: None):
@@ -522,6 +528,35 @@ class SidebarGlossaryUITests(unittest.TestCase):
                 self.assertTrue(wb.save_changes(prompt_retranslate=False))
                 on_disk, _ = ProjectTranslationContext.load(str(paths[1]))
                 self.assertEqual(on_disk.active_glossary_entries("英语"), [])
+
+    def test_cancel_switch_preserves_project_and_save_writes_old_context_only(self):
+        from PyQt5.QtWidgets import QMessageBox
+        from app.application.project_service import ProjectSwitchCancelled
+        from app.components.glossary_workbench import GlossaryWorkbenchWidget
+
+        with tempfile.TemporaryDirectory() as directory, patch("app.components.glossary_workbench.InfoBar"):
+            old, new = (str(Path(directory) / name) for name in ("old.srt", "new.srt"))
+            for path in (old, new):
+                ASRData([ASRDataSeg("テスト", 0, 1000)]).to_srt(save_path=path)
+            ws = SubtitleWorkspace(model=SubtitleTableModel(""))
+            ws.project_service.load_subtitle_project(old)
+            wb = GlossaryWorkbenchWidget(workspace=ws)
+            self.addCleanup(wb.close)
+            wb.background_edit.setPlainText("原项目的草稿")
+            generation = ws.project_generation
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Cancel):
+                with self.assertRaises(ProjectSwitchCancelled):
+                    ws.project_service.load_subtitle_project(new)
+            self.assertEqual((ws.subtitle_path, ws.project_generation), (old, generation))
+            self.assertTrue(wb.has_unsaved_changes())
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Save):
+                ws.project_service.load_subtitle_project(new)
+            self.assertTrue(wb._reload_pending)
+            self.assertEqual(ProjectTranslationContext.load(old)[0].background, "原项目的草稿")
+            self.assertNotEqual(ws.active_project_context.background, "原项目的草稿")
+            wb.refresh_on_return()
+            self.assertFalse(wb.has_unsaved_changes())
+            self.assertEqual(wb._loaded_paths[0], new)
 
     def test_auto_notification_keeps_unsaved_foreground_edits(self):
         from app.components.glossary_workbench import GlossaryWorkbenchWidget

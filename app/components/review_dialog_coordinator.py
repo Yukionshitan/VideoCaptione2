@@ -17,9 +17,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
+from PyQt5.QtCore import QObject, pyqtSlot
 from PyQt5.QtWidgets import QFileDialog, QWidget
 from qfluentwidgets import InfoBar, InfoBarPosition
 
+from app.application.project_service import ProjectSwitchCancelled
 from app.common.config import cfg
 from app.components.audition_controller import AuditionController
 from app.core.bk_asr.audio_clips import resolve_project_audio
@@ -48,7 +50,7 @@ class GapDialogOutcome:
     stale_rejected: bool = False
 
 
-class ReviewDialogCoordinator:
+class ReviewDialogCoordinator(QObject):
     """Thin UI dialog orchestrator shared across ASR Review, Translation, and Subtitle Review pages."""
 
     def __init__(
@@ -57,9 +59,12 @@ class ReviewDialogCoordinator:
         workspace: SubtitleWorkspace,
         audition: AuditionController,
     ):
-        self.parent = parent
+        super().__init__(parent if isinstance(parent, QWidget) else None)
+        self._page = parent
         self.workspace = workspace
         self.audition = audition
+        self._pending_shadow = None
+        self._shadow_jobs = None
 
     def _audio_context(self, media):
         return (
@@ -71,35 +76,36 @@ class ReviewDialogCoordinator:
         self,
         *,
         on_locate: Callable[..., object],
-        refresh_if_missing: bool = True,
+        refresh_if_missing: bool = False,
     ) -> bool:
         """Open read-only `ShadowVerifierDialog` for the active project."""
+        if self.workspace.is_processing:
+            return False
         if not self.workspace.subtitle_path:
             InfoBar.warning(
-                self.parent.tr("异常核查"),
-                self.parent.tr("请先加载对应的字幕文件"),
-                parent=self.parent,
+                self._page.tr("异常核查"),
+                self._page.tr("请先加载对应的字幕文件"),
+                parent=self._page,
             )
             return False
         report = self.workspace.shadow_report
         if report is None or refresh_if_missing:
-            shadow = self.workspace.project_service.load_or_run_shadow_verifier()
-            if not shadow.has_reliable_evidence or shadow.report is None:
-                InfoBar.info(
-                    self.parent.tr("异常核查"),
-                    self.parent.tr("当前项目尚无可核对的词级 ASR 证据"),
-                    parent=self.parent,
-                )
-                return False
-            report = shadow.report
+            from app.thread.review_threads import ShadowVerifierJobs
+            if self._shadow_jobs is None:
+                self._shadow_jobs = ShadowVerifierJobs.for_workspace(self.workspace)
+                self._shadow_jobs.completed.connect(self._shadow_ready)
+            self._pending_shadow = (self.workspace.project_generation, on_locate)
+            self._shadow_jobs.request(force=True)
+            return False
 
+        self._pending_shadow = None
         from app.components.shadow_verifier_dialog import ShadowVerifierDialog
 
         self.audition.stop()
         dialog = ShadowVerifierDialog(
             report,
             media_path=self.audition.resolve_audio(),
-            parent=self.parent,
+            parent=self._page,
         )
         dialog.locate_requested.connect(on_locate)
         try:
@@ -107,6 +113,23 @@ class ReviewDialogCoordinator:
         finally:
             dialog.deleteLater()
         return True
+
+    def close(self):
+        self._pending_shadow = None
+        if self._shadow_jobs is not None:
+            self._shadow_jobs.stop()
+
+    @pyqtSlot(object, str)
+    def _shadow_ready(self, result, error):
+        pending, self._pending_shadow = self._pending_shadow, None
+        if (not pending or pending[0] != self.workspace.project_generation
+                or self.workspace.is_processing or not self._page.isVisible()):
+            return
+        if error or not result or not result.has_reliable_evidence or self.workspace.shadow_report is None:
+            InfoBar.info(self._page.tr("异常核查"), error or self._page.tr("当前项目尚无可核对的词级 ASR 证据"),
+                         parent=self._page)
+            return
+        self.open_shadow_verifier_dialog(on_locate=pending[1])
 
     def open_row_retranscribe_dialog(
         self,
@@ -122,20 +145,20 @@ class ReviewDialogCoordinator:
         valid_rows = sorted({int(r) for r in rows if 0 <= int(r) < model.rowCount()})
         if not valid_rows:
             InfoBar.warning(
-                self.parent.tr("重听识别"),
-                self.parent.tr("请先选中需要重听的字幕行"),
+                self._page.tr("重听识别"),
+                self._page.tr("请先选中需要重听的字幕行"),
                 duration=2500,
-                parent=self.parent,
+                parent=self._page,
             )
             return RetranscribeDialogOutcome()
         media = self.audition.resolve_media()
         if not media:
             self.audition.missing_audio.emit()
             InfoBar.warning(
-                self.parent.tr("找不到原音视频"),
-                self.parent.tr("请先右键字幕行选择「关联原音视频」后再使用重听功能"),
+                self._page.tr("找不到原音视频"),
+                self._page.tr("请先右键字幕行选择「关联原音视频」后再使用重听功能"),
                 duration=4000,
-                parent=self.parent,
+                parent=self._page,
             )
             return RetranscribeDialogOutcome()
 
@@ -177,7 +200,7 @@ class ReviewDialogCoordinator:
             audio.path if audio else media,
             rows_payload,
             config,
-            self.parent,
+            self._page,
             subtitle_rows=snapshot,
             subtitle_config=sub_cfg,
             custom_prompt=self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
@@ -202,10 +225,10 @@ class ReviewDialogCoordinator:
             return RetranscribeDialogOutcome()
         if self.workspace.is_processing or self._audio_context(self.audition.resolve_media()) != audio_context:
             InfoBar.warning(
-                self.parent.tr("重听识别"),
-                self.parent.tr("字幕项目或音轨已更新，请重新重听"),
+                self._page.tr("重听识别"),
+                self._page.tr("字幕项目或音轨已更新，请重新重听"),
                 duration=3000,
-                parent=self.parent,
+                parent=self._page,
             )
             return RetranscribeDialogOutcome(stale_rejected=True)
 
@@ -237,10 +260,10 @@ class ReviewDialogCoordinator:
         )
         if not applied_rows:
             InfoBar.warning(
-                self.parent.tr("重听识别"),
-                self.parent.tr("目标字幕行已被修改或删除，已安全放弃过期写回"),
+                self._page.tr("重听识别"),
+                self._page.tr("目标字幕行已被修改或删除，已安全放弃过期写回"),
                 duration=3000,
-                parent=self.parent,
+                parent=self._page,
             )
             return RetranscribeDialogOutcome(stale_rejected=True)
 
@@ -276,29 +299,29 @@ class ReviewDialogCoordinator:
 
         if not should_retranslate:
             InfoBar.success(
-                self.parent.tr("已更新重听原文"),
-                self.parent.tr(f"已替换 {len(applied_rows)} 行原声识别文本，可按 Ctrl+R 重新翻译"),
+                self._page.tr("已更新重听原文"),
+                self._page.tr(f"已替换 {len(applied_rows)} 行原声识别文本，可按 Ctrl+R 重新翻译"),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
-                parent=self.parent,
+                parent=self._page,
             )
         elif reused_rows and not rows_to_retranslate:
             InfoBar.success(
-                self.parent.tr("已直接复用中文参考译文"),
-                self.parent.tr(f"已写入 {len(reused_rows)} 行原文和中文译文（已省去重复调用翻译 API）"),
+                self._page.tr("已直接复用中文参考译文"),
+                self._page.tr(f"已写入 {len(reused_rows)} 行原文和中文译文（已省去重复调用翻译 API）"),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
-                parent=self.parent,
+                parent=self._page,
             )
         elif reused_rows and rows_to_retranslate:
             InfoBar.info(
-                self.parent.tr("部分复用中文参考译文"),
-                self.parent.tr(
+                self._page.tr("部分复用中文参考译文"),
+                self._page.tr(
                     f"已直接复用 {len(reused_rows)} 行参考译文，仅对其余 {len(rows_to_retranslate)} 行调用翻译 API"
                 ),
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
-                parent=self.parent,
+                parent=self._page,
             )
         return RetranscribeDialogOutcome(
             applied_rows=applied_rows,
@@ -311,9 +334,9 @@ class ReviewDialogCoordinator:
         """Run `GapReviewDialog` and commit accepted cues via `SubtitleEditService`."""
         if not self.workspace.subtitle_path:
             InfoBar.warning(
-                self.parent.tr("漏句复查"),
-                self.parent.tr("请先加载对应的字幕文件"),
-                parent=self.parent,
+                self._page.tr("漏句复查"),
+                self._page.tr("请先加载对应的字幕文件"),
+                parent=self._page,
             )
             return GapDialogOutcome()
         if self.workspace.is_processing or self.workspace.model is None:
@@ -334,7 +357,7 @@ class ReviewDialogCoordinator:
         gap_revision = self.workspace.gap_review_revision
         audio_context = self._audio_context(media)
         dialog = GapReviewDialog(
-            media, data.segments, config, self.parent, previous_records=previous_records,
+            media, data.segments, config, self._page, previous_records=previous_records,
             subtitle_path=source_path,
         )
         inserted_rows: List[int] = []
@@ -351,9 +374,9 @@ class ReviewDialogCoordinator:
                 or self.workspace.gap_review_revision != gap_revision
             ):
                 InfoBar.warning(
-                    self.parent.tr("漏句复查"),
-                    self.parent.tr("字幕已更新，请重新复查"),
-                    parent=self.parent,
+                    self._page.tr("漏句复查"),
+                    self._page.tr("字幕已更新，请重新复查"),
+                    parent=self._page,
                 )
                 return GapDialogOutcome(stale_rejected=True)
             if additions:
@@ -367,7 +390,7 @@ class ReviewDialogCoordinator:
                 if updated_records != previous_records:
                     self.workspace.dirty = True
         except (OSError, ValueError) as error:
-            InfoBar.error(self.parent.tr("漏句记录保存失败"), str(error), parent=self.parent)
+            InfoBar.error(self._page.tr("漏句记录保存失败"), str(error), parent=self._page)
             return GapDialogOutcome()
         finally:
             dialog.deleteLater()
@@ -379,28 +402,30 @@ class ReviewDialogCoordinator:
             return False
         extensions = " ".join("*" + ext for ext in sorted(MEDIA_SUFFIXES))
         media, _ = QFileDialog.getOpenFileName(
-            self.parent,
-            self.parent.tr("关联原音视频"),
+            self._page,
+            self._page.tr("关联原音视频"),
             str(Path(self.workspace.subtitle_path).parent),
-            self.parent.tr("音视频文件") + f" ({extensions})",
+            self._page.tr("音视频文件") + f" ({extensions})",
         )
         if not media or not Path(media).is_file():
             return False
         self.audition.stop()
         try:
             self.workspace.project_service.link_media(media)
+        except ProjectSwitchCancelled:
+            return False
         except Exception as error:
             InfoBar.error(
-                self.parent.tr("关联原音视频失败"),
+                self._page.tr("关联原音视频失败"),
                 str(error),
                 duration=8000,
-                parent=self.parent,
+                parent=self._page,
             )
             return False
         InfoBar.success(
-            self.parent.tr("已关联原音视频"),
-            self.parent.tr("点击「试听」播放当前行原声，或点击「重听」重新识别"),
+            self._page.tr("已关联原音视频"),
+            self._page.tr("点击「试听」播放当前行原声，或点击「重听」重新识别"),
             duration=2500,
-            parent=self.parent,
+            parent=self._page,
         )
         return True

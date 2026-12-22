@@ -1,18 +1,22 @@
+import logging
 import os
 import threading
 
-from PyQt5.QtCore import QSize
+from PyQt5.QtCore import QSize, QTimer, Qt
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
+from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget, QHBoxLayout, QVBoxLayout, QSizePolicy
 from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import (
+    CaptionLabel, TransparentPushButton,
     FluentWindow,
     NavigationItemPosition,
     SplashScreen,
 )
 
 from app.common.config import cfg
-from app.config import ASSETS_PATH, CACHE_PATH
+from app.config import APPDATA_PATH, ASSETS_PATH, CACHE_PATH, LOG_PATH
+from app.core.storage.review_cleanup import cleanup_review_files, managed_agent_root
+from app.core.subtitle_media import prune_stale_links
 from app.core.storage.constants import CACHE_CONFIG
 from app.core.utils.cancellation import terminate_tracked_processes
 from app.view.batch_process_interface import BatchProcessInterface
@@ -52,6 +56,7 @@ class MainWindow(FluentWindow):
 
         # 初始化导航界面
         self.initNavigation()
+        self._setup_task_strip()
         self.splashScreen.finish()
 
         # 后台静默清理过期缓存与孤立证据
@@ -61,6 +66,103 @@ class MainWindow(FluentWindow):
         import atexit
 
         atexit.register(self.stop)
+
+    def _setup_task_strip(self):
+        self.widgetLayout.removeWidget(self.stackedWidget)
+        column = QVBoxLayout()
+        column.setSpacing(0)
+        self.widgetLayout.addLayout(column)
+        column.addWidget(self.stackedWidget, 1)
+        self.task_strip = QWidget(self)
+        row = QHBoxLayout(self.task_strip)
+        row.setContentsMargins(12, 3, 12, 3)
+        self.task_summary = CaptionLabel("", self.task_strip)
+        self.task_summary.setTextFormat(Qt.PlainText)
+        self.task_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.task_return = TransparentPushButton(self.tr("查看任务"), self.task_strip)
+        self.task_cancel = TransparentPushButton(self.tr("取消当前任务"), self.task_strip)
+        self.batch_return = TransparentPushButton(self.tr("批量队列"), self.task_strip)
+        row.addWidget(self.task_summary, 1)
+        for button in (self.task_return, self.task_cancel, self.batch_return):
+            row.addWidget(button)
+        column.addWidget(self.task_strip)
+        self.task_strip.hide()
+        self._task_target = None
+        self.task_return.clicked.connect(self._return_to_task)
+        self.task_cancel.clicked.connect(self._cancel_visible_task)
+        self.batch_return.clicked.connect(lambda: self.switchTo(self.batchProcessInterface))
+        self._task_timer = QTimer(self)
+        self._task_timer.timeout.connect(self._refresh_task_strip)
+        self._task_timer.start(400)
+
+    def _running_page(self):
+        home = self.homeInterface
+        if home.transcription_interface.is_processing:
+            return home.transcription_interface
+        if home.video_synthesis_interface.is_processing:
+            return home.video_synthesis_interface
+        if home.task_creation_interface.is_downloading:
+            return home.task_creation_interface
+        for page in (home.subtitle_optimization_interface, home.subtitle_review_interface):
+            if home.subtitle_workspace.is_processing_for(page):
+                return page
+        return None
+
+    def _refresh_task_strip(self):
+        home = self.homeInterface
+        page = self._running_page()
+        if self.stackedWidget.currentWidget() is home and home.stackedWidget.currentWidget() is page:
+            page = None
+        self._task_target = page
+        batch = self.batchProcessInterface
+        show_batch = self.stackedWidget.currentWidget() is not batch and batch.is_processing
+        self.task_strip.setVisible(bool(page or show_batch))
+        self.batch_return.setVisible(show_batch)
+        self.task_return.setVisible(page is not None)
+        self.task_cancel.setVisible(page is not None)
+        if page is None:
+            if show_batch:
+                from app.core.entities import BatchTaskStatus
+                active = [t for t in list(batch.batch_thread.current_tasks.values())
+                          if t.status in (BatchTaskStatus.RUNNING, BatchTaskStatus.WAITING)]
+                running = next((t for t in active if t.status == BatchTaskStatus.RUNNING), None)
+                label = self.tr(f"批量队列 · {len(active)} 项")
+                if running:
+                    index = batch._find_row(running.file_path)
+                    if index >= 0:
+                        label += f"　{batch.task_table.cellWidget(index, 2).percent.text()}　{os.path.basename(running.file_path)}"
+                self.task_summary.setText(label)
+                self.task_summary.setToolTip(label)
+            return
+        panel = getattr(page, "video_info_card", page)
+        if page is home.transcription_interface:
+            status = panel.progress_status.text()
+            percent = panel.progress_label.text()
+        elif page is home.task_creation_interface:
+            status = panel.status_label.text()
+            percent = ""
+        else:
+            status = page.status_label.text()
+            percent = page.task_progress.percent_label.text()
+        text = f"{home.pivot.items[page.objectName()].text()}  ·  {percent}  {status}"
+        self.task_summary.setText(text)
+        self.task_summary.setToolTip(text)
+        self.task_cancel.setEnabled(self._cancel_control(page).isEnabled())
+
+    def _cancel_control(self, page):
+        if page is self.homeInterface.task_creation_interface:
+            return page.cancel_download_button
+        return getattr(page, "video_info_card", page).cancel_button
+
+    def _cancel_visible_task(self):
+        page = self._task_target
+        if page is not None and page is self._running_page():
+            self._cancel_control(page).click()
+
+    def _return_to_task(self):
+        if self._task_target is not None:
+            self.switchTo(self.homeInterface)
+            self.homeInterface.stackedWidget.setCurrentWidget(self._task_target)
 
     def initNavigation(self):
         """初始化导航栏"""
@@ -78,7 +180,7 @@ class MainWindow(FluentWindow):
         self.addSubInterface(
             self.settingInterface,
             FIF.SETTING,
-            self.tr("Settings"),
+            self.tr("设置"),
             NavigationItemPosition.BOTTOM,
         )
 
@@ -164,25 +266,27 @@ class MainWindow(FluentWindow):
             subtitle_path,
             video_path,
             work_output_path=work_out,
+            batch_review=True,
         ):
-            self.homeInterface.subtitle_workspace.batch_review_file_path = video_path
             review = self.homeInterface.subtitle_review_interface
             layout = getattr(getattr(task, "subtitle_config", None), "subtitle_layout", None)
-            if layout:
-                review._set_delivery_layout(layout)
+            review._set_delivery_layout(layout or cfg.subtitle_layout.value)
             review._refresh_confirm_action_text()
+            self.homeInterface._remember_last_session()
 
     def _on_batch_review_confirmed(self, batch_file_path: str):
         task = self.batchProcessInterface.batch_thread.current_tasks.get(batch_file_path)
+        workspace = self.homeInterface.subtitle_workspace
         if task is not None and task.subtitle_config is not None:
-            task.subtitle_config.subtitle_layout = cfg.subtitle_layout.value
+            task.subtitle_config.subtitle_layout = workspace.batch_review_layout or cfg.subtitle_layout.value
         if not self.batchProcessInterface.resume_synthesis_task(batch_file_path, force=True):
             return
-        home = getattr(self, "homeInterface", None)
-        if home is not None:
-            home.subtitle_workspace.batch_review_file_path = None
-            home.subtitle_workspace.pending_synthesis = None
-            home.subtitle_review_interface._refresh_confirm_action_text()
+        self.homeInterface.subtitle_review_interface.review_completed.emit(workspace.subtitle_path or "")
+        workspace.pending_synthesis = None
+        workspace.batch_review_file_path = None
+        workspace.batch_review_layout = None
+        workspace.batch_layout_changed.emit()
+        self.homeInterface.subtitle_review_interface._refresh_confirm_action_text()
         self.switchTo(self.batchProcessInterface)
 
     def initWindow(self):
@@ -211,10 +315,30 @@ class MainWindow(FluentWindow):
         super().resizeEvent(e)
         if hasattr(self, "splashScreen"):
             self.splashScreen.resize(self.size())
+        if hasattr(self, "homeInterface"):
+            self.homeInterface.subtitle_review_interface.sync_compact_layout()
 
     def closeEvent(self, event):
-        if not self._confirm_subtitle_close():
+        if not getattr(self, "_exit_confirmed", False):
+            if not self._confirm_subtitle_close():
+                event.ignore()
+                return
+            self._exit_confirmed = True
+            if hasattr(self, "_task_timer"):
+                self._task_timer.stop()
+            self.setEnabled(False)
+            for name in ("settingInterface", "subtitleStyleInterface"):
+                page = getattr(self, name, None)
+                if page is not None:
+                    page.stop_background_tasks()
+        # A running HTTP call cannot be forcibly interrupted. Keep Qt alive
+        # to deliver completion signals without blocking the GUI event loop.
+        from app.thread.cancellable_thread import AuxiliaryThread
+        if AuxiliaryThread.stop_pending() or any(w is not None and w.isRunning() for w in (
+                getattr(getattr(self, "settingInterface", None), "connection_thread", None),
+                getattr(getattr(self, "subtitleStyleInterface", None), "preview_thread", None))):
             event.ignore()
+            QTimer.singleShot(100, self.close)
             return
         super().closeEvent(event)
         if event.isAccepted():
@@ -226,6 +350,10 @@ class MainWindow(FluentWindow):
                 self.logInterface.close()
             if hasattr(self, "batchProcessInterface"):
                 self.batchProcessInterface.close()
+            if hasattr(self, "subtitleStyleInterface"):
+                self.subtitleStyleInterface.close()
+            if hasattr(self, "settingInterface"):
+                self.settingInterface.close()
             QApplication.quit()
 
     def _save_workspace_for_exit(self, home) -> bool:
@@ -237,7 +365,44 @@ class MainWindow(FluentWindow):
             return home.asr_review_interface.save_source_subtitle(error_parent=error_parent)
         return bool(home.subtitle_review_interface.save_current_subtitle(notify=False))
 
+    def _confirm_glossary_close(self) -> bool:
+        glossary_iface = getattr(self, "glossaryInterface", None)
+        workbench = getattr(glossary_iface, "workbench", None)
+        if workbench is None:
+            return True
+        workbench.commit_rule_editor()
+        if not workbench.has_unsaved_changes():
+            return True
+        parent = self if isinstance(self, QWidget) else None
+        prompt = QMessageBox(parent)
+        prompt.setWindowTitle(self.tr("术语表有未保存的修改"))
+        prompt.setText(self.tr("当前术语表、禁翻表或背景风格有未保存修改，退出前是否保存？"))
+        save = prompt.addButton(self.tr("保存并退出"), QMessageBox.AcceptRole)
+        discard = prompt.addButton(self.tr("放弃修改"), QMessageBox.DestructiveRole)
+        cancel = prompt.addButton(self.tr("取消"), QMessageBox.RejectRole)
+        prompt.setDefaultButton(save)
+        prompt.setEscapeButton(cancel)
+        prompt.exec_()
+        clicked = prompt.clickedButton()
+        if clicked is save:
+            return bool(workbench.save_changes(prompt_retranslate=False))
+        return clicked is discard
+
     def _confirm_subtitle_close(self) -> bool:
+        style = getattr(self, "subtitleStyleInterface", None)
+        if getattr(style, "_style_dirty", False):
+            answer = QMessageBox.question(
+                self, self.tr("字幕样式有未保存修改"), self.tr("退出前是否保存当前字幕样式？"),
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+            )
+            if answer == QMessageBox.Save:
+                style._save_selected_style()
+                if getattr(style, "_style_dirty", False):
+                    return False
+            elif answer != QMessageBox.Discard:
+                return False
+        if not MainWindow._confirm_glossary_close(self):
+            return False
         home = getattr(self, "homeInterface", None)
         if home is None:
             return True
@@ -284,7 +449,7 @@ class MainWindow(FluentWindow):
             saved = MainWindow._save_workspace_for_exit(self, home)
             if saved and hasattr(home, "mark_exit_draft_finalized"):
                 home.mark_exit_draft_finalized()
-            return saved
+            return bool(saved)
         if prompt.clickedButton() is discard:
             try:
                 workspace.project_service.discard_review_draft()
@@ -299,9 +464,16 @@ class MainWindow(FluentWindow):
         return False
 
     @staticmethod
-    def _run_startup_cache_cleanup(cache_path=None):
+    def _run_startup_cache_cleanup(cache_path=None, log_path=None):
         """在后台清理过期缓存与孤立 ASR 证据，不阻塞启动，失败仅忽略。"""
         target_dir = str(cache_path or CACHE_PATH)
+        try:
+            cleanup_review_files(target_dir, LOG_PATH if cache_path is None and log_path is None else log_path,
+                                 agent_root=managed_agent_root() if cache_path is None else None)
+            if cache_path is None:
+                prune_stale_links(APPDATA_PATH)
+        except Exception:
+            logging.getLogger(__name__).exception("启动时清理审校文件失败")
         db_file = os.path.join(target_dir, CACHE_CONFIG["db_filename"])
         if not os.path.isfile(db_file):
             return
@@ -311,9 +483,8 @@ class MainWindow(FluentWindow):
 
             manager = CacheManager(target_dir)
             manager.cleanup_old_cache()
-            manager.prune_orphaned_asr_evidence()
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("启动时清理数据库缓存失败")
         finally:
             if manager is not None:
                 try:

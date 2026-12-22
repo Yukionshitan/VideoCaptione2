@@ -133,7 +133,10 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(cfg.video_encoder.value, "nvenc")
         task = TaskFactory.create_synthesis_task("input.mp4", "subtitle.ass", need_next_task=True)
         self.assertEqual(task.output_path, "input中文字幕.webm")
+        self.assertEqual(task.synthesis_config.video_encoder, "cpu")
         self.assertEqual(task.synthesis_config.ffmpeg_encoder, "libvpx-vp9")
+        from app.core.task_scheduler import ResourceLane, classify_synthesis_lane
+        self.assertEqual(classify_synthesis_lane(), ResourceLane.CPU_IO)
 
         self.widget.codec_combo.setCurrentText("AV1")
         self.assertTrue(self.widget.encoder_combo.isEnabled())

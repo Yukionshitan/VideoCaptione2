@@ -79,6 +79,8 @@ class HomeInterface(QWidget):
             workspace=self.subtitle_workspace,
             audition_controller=self.audition_controller,
         )
+        self.subtitle_optimization_interface.focus_review_item = self._focus_review_item
+        self.subtitle_review_interface.focus_review_item = self._focus_review_item
         self.video_synthesis_interface = VideoSynthesisInterface(self)
         self.task_creation_interface.host_busy_reason = self.busy_reason
         self.transcription_interface.video_info_card.host_busy_reason = self.busy_reason
@@ -157,6 +159,7 @@ class HomeInterface(QWidget):
         for control in (review.high_priority_only_checkbox, review.hide_low_risk_checkbox, review.hide_dismissed_checkbox):
             control.stateChanged.connect(self._schedule_review_position)
         cfg.subtitle_layout.valueChanged.connect(self._schedule_review_position)
+        self.subtitle_workspace.batch_layout_changed.connect(self._schedule_review_position)
 
         self._draft_timer = QTimer(self)
         self._draft_timer.setSingleShot(True)
@@ -261,7 +264,11 @@ class HomeInterface(QWidget):
             target_language=self.subtitle_workspace.effective_target_language(),
             work_output_path=work_out,
             publish_output_path=pub_out,
-            review_position=self.subtitle_review_interface.review_position(),
+            review_position={
+                **self.subtitle_review_interface.review_position(),
+                "batch_file": self.subtitle_workspace.batch_review_file_path or "",
+                "batch_layout": self.subtitle_workspace.batch_review_layout,
+            },
         )
         self.task_creation_interface.refresh_last_session()
 
@@ -305,6 +312,16 @@ class HomeInterface(QWidget):
             return
         self._complete_review_session(str(source))
 
+    def _focus_review_item(self, item_id):
+        from app.components.subtitle_edit_controls import reveal_review_item
+
+        source = self.subtitle_workspace.review_service.build_queue(scope="source")
+        page = (self.asr_review_interface if any(it.item_id == item_id for it in source)
+                else self.subtitle_review_interface)
+        self.stackedWidget.setCurrentWidget(page)
+        self.pivot.setCurrentItem(page.objectName())
+        return reveal_review_item(page, item_id)
+
     def resume_last_session(
         self,
         subtitle_path: str,
@@ -313,6 +330,7 @@ class HomeInterface(QWidget):
         *,
         work_output_path: str = "",
         publish_output_path: str = "",
+        batch_review: bool = False,
     ) -> bool:
         busy = self.busy_reason(media_path=video_path or None)
         if busy:
@@ -331,6 +349,28 @@ class HomeInterface(QWidget):
                 resolved_work = str(last.get("work_output_path") or "").strip()
             if not resolved_pub:
                 resolved_pub = str(last.get("publish_output_path") or "").strip()
+        batch_layout = None
+        if not batch_review and review_position.get("batch_file"):
+            from app.core.entities import BatchTaskStatus
+
+            batch = getattr(self.window(), "batchProcessInterface", None)
+            key = review_position["batch_file"]
+            task = batch.batch_thread.current_tasks.get(key) if batch and isinstance(key, str) else None
+            source = task.source_subtitle_path if task else None
+            if task and (not source or not Path(source).is_file()):
+                source = task.subtitle_output_path
+            if (not source or task.status != BatchTaskStatus.NEEDS_REVIEW
+                    or Path(source).resolve() != Path(subtitle_path).resolve()
+                    or not video_path or Path(key).resolve() != Path(video_path).resolve()):
+                InfoBar.warning(self.tr("无法恢复批量审校"), self.tr("任务状态已变化，请从批量队列重新打开。"),
+                                duration=4000, parent=self)
+                return False
+            batch_review = True
+            video_path = key
+            resolved_work = task.subtitle_output_path or resolved_work
+            batch_layout = review_position.get("batch_layout")
+            if batch_layout not in ("原文在上", "译文在上", "仅原文", "仅译文"):
+                batch_layout = getattr(task.subtitle_config, "subtitle_layout", None) or cfg.subtitle_layout.value
         if not self.subtitle_review_interface.load_subtitle_file(
             subtitle_path,
             video_path=video_path or None,
@@ -339,7 +379,12 @@ class HomeInterface(QWidget):
             publish_output_path=resolved_pub or None,
         ):
             return False
+        if batch_review:
+            self.subtitle_workspace.batch_review_file_path = video_path
+            if batch_layout:
+                self.subtitle_review_interface._set_delivery_layout(batch_layout)
         self.open_subtitle_review()
+        self.subtitle_review_interface._refresh_confirm_action_text()
         self.subtitle_review_interface.restore_review_position(review_position)
         self._remember_last_session()
         return True
@@ -407,6 +452,8 @@ class HomeInterface(QWidget):
             self._draft_save_failed = True
             return False
         self._draft_save_failed = False
+        if written:
+            self.subtitle_review_interface.note_draft_saved()
         return written
 
     def _show_draft_recovered(self, _path: str) -> None:

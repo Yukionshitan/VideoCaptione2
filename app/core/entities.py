@@ -588,6 +588,11 @@ class SynthesisConfig:
     video_codec: str = "H.265"
     video_encoder: str = "nvenc"
 
+    def __post_init__(self):
+        # A task snapshot records the usable encoder without changing the user's preference.
+        if self.video_codec in VIDEO_CODECS and self.video_encoder not in VIDEO_CODECS[self.video_codec]:
+            self.video_encoder = "cpu"
+
     @property
     def should_render_video(self) -> bool:
         return self.need_video and not self.soft_subtitle

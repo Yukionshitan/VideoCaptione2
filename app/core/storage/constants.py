@@ -16,6 +16,7 @@ class OperationType(Enum):
 
 # 缓存配置
 CACHE_CONFIG = {
+    "asr_max_age": timedelta(days=90),
     "max_age": timedelta(days=30),  # 缓存最大保存时间
     "db_filename": "cache.db",
     "cleanup_threshold": 10000,  # 触发清理的记录数阈值

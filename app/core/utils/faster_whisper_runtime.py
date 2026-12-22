@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from app.core.utils.cancellation import run_process
+
 
 PRESETS = {
     "兼容": {"model": "large-v1"},
@@ -66,7 +68,7 @@ def inspect_program(program: str) -> ProgramInfo:
 
 @lru_cache(maxsize=8)
 def _inspect(path: str, size: int, modified: int, manifest_stamp: int) -> ProgramInfo:
-    result = subprocess.run(
+    result = run_process(
         [path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         encoding="utf-8", errors="replace", timeout=60,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,

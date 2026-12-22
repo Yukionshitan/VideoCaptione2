@@ -233,7 +233,8 @@ def remember_translation_project(output_path, source_path, video_path):
         return
     links = QSettings(str(APPDATA_PATH / "translation-projects.ini"), QSettings.IniFormat)
     source = resolve_project_source(source_path, video_path)
-    links.setValue(_project_link_key(output_path, video_path), str(Path(source).resolve()))
+    from app.core.subtitle_media import remember_path_link
+    remember_path_link(links, _project_link_key(output_path, video_path), Path(source).resolve())
 
 
 def project_state_path(
@@ -850,7 +851,7 @@ class ProjectTranslationState:
                 history = history[-20:]
 
             review_status = seg.review_status or prev.get("review_status") or "pending"
-            if freeze_all and (seg.translated_text or "").strip():
+            if freeze_all and review_status != "ignored" and (seg.translated_text or "").strip():
                 review_status = "frozen"
                 seg.review_status = "frozen"
 

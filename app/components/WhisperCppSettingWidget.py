@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -25,7 +25,6 @@ from qfluentwidgets import (
     HyperlinkCard,
     InfoBar,
     InfoBarPosition,
-    MessageBoxBase,
     ProgressBar,
     PushButton,
     PushSettingCard,
@@ -51,7 +50,7 @@ from app.core.entities import (
 )
 from app.core.utils.logger import setup_logger
 from app.thread.file_download_thread import FileDownloadThread
-from app.thread.modelscope_download_thread import ModelscopeDownloadThread
+from app.components.download_dialog import DownloadDialogBase
 
 logger = setup_logger("whisper_download")
 
@@ -133,7 +132,7 @@ def check_whisper_cpp_exists():
     return True, []
 
 
-class DownloadDialog(MessageBoxBase):
+class DownloadDialog(DownloadDialogBase):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setup_ui()
@@ -178,6 +177,8 @@ class DownloadDialog(MessageBoxBase):
         self.cancelButton.setText(self.tr("关闭"))
 
     def start_download(self):
+        if self.is_downloading:
+            return
         selected_index = self.model_combo.currentIndex()
         model = WHISPER_CPP_MODELS[selected_index]
         save_path = os.path.join(MODEL_PATH, model["value"])
@@ -199,10 +200,7 @@ class DownloadDialog(MessageBoxBase):
         self.download_thread = FileDownloadThread(
             model["mirrorLink"], save_path, expected_sha=model.get("sha", "")
         )
-        self.download_thread.progress.connect(self.update_progress)
-        self.download_thread.finished.connect(self.download_finished)
-        self.download_thread.error.connect(self.download_error)
-        self.download_thread.start()
+        self._start_worker(self.download_thread, self.update_progress, self.download_finished, self.download_error)
 
     def update_progress(self, value, status_msg):
         self.progress_bar.setValue(int(value))
@@ -228,18 +226,9 @@ class DownloadDialog(MessageBoxBase):
         self.download_button.setEnabled(True)
         self.progress_label.hide()
 
-    def reject(self):
-        if self.download_thread and self.download_thread.isRunning():
-            logger.info("关闭下载对话框,终止下载")
-            self.download_thread.stop()
-        super().reject()
 
-
-class WhisperCppDownloadDialog(MessageBoxBase):
+class WhisperCppDownloadDialog(DownloadDialogBase):
     """WhisperCpp 下载对话框"""
-
-    # 添加类变量跟踪下载状态
-    is_downloading = False
 
     def __init__(self, parent=None, setting_widget=None):
         super().__init__(parent)
@@ -410,7 +399,6 @@ class WhisperCppDownloadDialog(MessageBoxBase):
             )
             return
 
-        WhisperCppDownloadDialog.is_downloading = True
         self._set_all_download_buttons_enabled(False)
 
         model = WHISPER_CPP_MODELS[row]
@@ -429,7 +417,6 @@ class WhisperCppDownloadDialog(MessageBoxBase):
             self.progress_label.setText(msg)
 
         def _on_model_download_finished():
-            WhisperCppDownloadDialog.is_downloading = False
             self._set_all_download_buttons_enabled(True)
             # 更新状态
             status_item = QTableWidgetItem(self.tr("已下载"))
@@ -466,7 +453,6 @@ class WhisperCppDownloadDialog(MessageBoxBase):
             self.progress_label.hide()
 
         def _on_model_download_error(error):
-            WhisperCppDownloadDialog.is_downloading = False
             self._set_all_download_buttons_enabled(True)
             if download_btn:
                 download_btn.setEnabled(True)
@@ -480,10 +466,8 @@ class WhisperCppDownloadDialog(MessageBoxBase):
             os.path.join(MODEL_PATH, model["value"]),
             expected_sha=model.get("sha", ""),
         )
-        self.model_download_thread.progress.connect(_on_model_download_progress)
-        self.model_download_thread.finished.connect(_on_model_download_finished)
-        self.model_download_thread.error.connect(_on_model_download_error)
-        self.model_download_thread.start()
+        self._start_worker(self.model_download_thread, _on_model_download_progress,
+                           _on_model_download_finished, _on_model_download_error)
 
     def _set_all_download_buttons_enabled(self, enabled: bool):
         """设置所有下载按钮的启用状态"""
@@ -607,4 +591,5 @@ class WhisperCppSettingWidget(QWidget):
     def show_download_dialog(self):
         """显示下载对话框"""
         download_dialog = WhisperCppDownloadDialog(self.window(), self)
+        download_dialog.finished.connect(download_dialog.deleteLater)
         download_dialog.show()

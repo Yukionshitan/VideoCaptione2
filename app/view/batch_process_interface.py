@@ -342,7 +342,7 @@ class BatchProcessInterface(QWidget):
             review_action.triggered.connect(lambda: self._open_task_in_review(file_path))
             menu.addAction(review_action)
 
-            resume_action = Action(FIF.PLAY, "补齐后仅继续合成")
+            resume_action = Action(FIF.PLAY, "补齐后继续任务")
             resume_action.triggered.connect(lambda: self.resume_synthesis_task(file_path))
             menu.addAction(resume_action)
         else:
@@ -414,8 +414,10 @@ class BatchProcessInterface(QWidget):
         row = self._find_row(file_path)
         if row >= 0:
             status_item = self.task_table.item(row, 3)
-            status_item.setText(self.tr(f"待补翻（{missing_count} 行）"))
             task = self.batch_thread.current_tasks.get(file_path)
+            stale = len(getattr(task, "stale_rows", ()))
+            label = f"待审校 · 缺译 {max(0, missing_count - stale)} · 过期 {stale}" if stale else f"待补翻（{missing_count} 行）"
+            status_item.setText(self.tr(label))
             lines = []
             if task and task.untranslated_rows:
                 lines.append(f"缺译或译文已过期：第 {', '.join(task.untranslated_rows[:12])} 行")
@@ -425,7 +427,7 @@ class BatchProcessInterface(QWidget):
                     for entry in task.review_rows[:10]
                     if entry.get("row_key")
                 )
-            lines.append("右键可「打开审校补翻」，补齐保存后点「补齐后仅继续合成」")
+            lines.append("双击打开审校，修订后点「保存并继续此批量任务」")
             status_item.setToolTip("\n".join(lines))
             self.task_table.cellWidget(row, 2).setValue(66)
         self._save_queue()
@@ -499,12 +501,12 @@ class BatchProcessInterface(QWidget):
             cell.bar.resume()
             cell.setValue(66)
             status = self.task_table.item(row, 3)
-            status.setText(self.tr("等待合成"))
+            status.setText(self.tr("等待发布" if self._row_task_type(row) == BatchTaskType.TRANS_SUB else "等待合成"))
             status.setToolTip("")
         self._save_queue()
         if notify:
             InfoBar.success(
-                self.tr("继续合成"), os.path.basename(file_path), duration=2000, parent=self,
+                self.tr("继续批量任务"), os.path.basename(file_path), duration=2000, parent=self,
             )
         return True
 
@@ -541,7 +543,7 @@ class BatchProcessInterface(QWidget):
     @property
     def is_processing(self) -> bool:
         return any(task.status in (BatchTaskStatus.WAITING, BatchTaskStatus.RUNNING)
-                   for task in self.batch_thread.current_tasks.values())
+                   for task in list(self.batch_thread.current_tasks.values()))
 
     def cancel_task(self, file_path: str):
         self.batch_thread.stop_task(file_path)
@@ -604,6 +606,7 @@ class BatchProcessInterface(QWidget):
                 "video_output": task.video_output_path, "synthesis_only": task.synthesis_only,
                 "review_before_synthesis": task.review_before_synthesis,
                 "untranslated_rows": list(task.untranslated_rows),
+                "stale_rows": list(task.stale_rows),
                 "review_rows": list(task.review_rows),
                 "error": task.error_message,
                 "subtitle_config": subtitle,
@@ -640,6 +643,7 @@ class BatchProcessInterface(QWidget):
                     task.video_output_path = entry.get("video_output")
                     task.synthesis_only = bool(entry.get("synthesis_only"))
                     task.untranslated_rows = list(entry.get("untranslated_rows") or [])
+                    task.stale_rows = list(entry.get("stale_rows") or [])
                     task.review_rows = list(entry.get("review_rows") or [])
                     task.error_message = str(entry.get("error") or "")
                     if entry.get("subtitle_config"):
@@ -687,7 +691,7 @@ class BatchProcessInterface(QWidget):
         row = index.row()
         file_path = self.task_table.item(row, 0).toolTip()
         status = self.task_table.item(row, 3).text()
-        if status.startswith(str(BatchTaskStatus.NEEDS_REVIEW)):
+        if status.startswith((str(BatchTaskStatus.NEEDS_REVIEW), "待审校")):
             self._open_task_in_review(file_path)
         elif status == str(BatchTaskStatus.FAILED):
             self._show_task_error(file_path)

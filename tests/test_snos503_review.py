@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -84,6 +85,45 @@ def quiet_audio(path, duration, bursts=(), amplitude=350):
 
 
 class ScreeningTests(unittest.TestCase):
+    def test_concurrent_checkpoints_and_normalized_endpoint(self):
+        gate = threading.Barrier(2)
+        workers, writes = set(), []
+        rows = [row(i) for i in range(301)]
+        config = NS(thread_num=2, base_url=" https://example.invalid/v1/ ", llm_model="offline")
+        from app.core.utils.atomic_io import atomic_write_json
+
+        def reply(ids):
+            workers.add(threading.get_ident())
+            gate.wait(timeout=4)
+            answer = response()
+            answer.choices[0].message.content = '检查完成。\n```json\n{"issues":[]}\n```\n以上是结果。'
+            return answer
+
+        def save(path, data, **kwargs):
+            writes.append((threading.get_ident(), len(data)))
+            atomic_write_json(path, data, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, patch("app.config.CACHE_PATH", tmp), patch(
+                "app.core.subtitle_processor.semantic_review.atomic_write_json", side_effect=save):
+            report = scan(rows, reply, config=config, cache_scope="concurrent")
+            self.assertEqual(report.scanned, len(rows), report.warning)
+            self.assertEqual(len(workers), 2)
+            self.assertEqual(len(writes), 4)
+            self.assertEqual({tid for tid, _ in writes}, {threading.get_ident()})
+            self.assertEqual(writes[-1][1], len(rows))
+            self.assertEqual([result[0] for result in report.results], [r["segment_id"] for r in rows])
+            config.base_url = "https://example.invalid/v1"
+            again = scan(rows, lambda _: self.fail("checkpoint missed"), config=config, cache_scope="concurrent")
+            self.assertEqual(again.results, report.results)
+            self.assertEqual(len(writes), 4)
+
+    def test_ambiguous_or_truncated_json_is_never_clean(self):
+        from app.core.subtitle_processor.semantic_review import _parse_issues
+        for text in ('{"issues":[]} {"issues":[]}', '[{"issues":[]}]', '{"data":{"issues":[]}',
+                     '{"issues":[{"id":4,"kind":"name","reason":"bad"}]}'):
+            with self.assertRaises(ValueError):
+                _parse_issues(text, {1})
+
     def test_overload_deferred_500_not_replayed_successful_clean_rows_covered(self):
         calls = []
 
@@ -116,7 +156,7 @@ class ScreeningTests(unittest.TestCase):
                 raise BatchTransportError("bad gateway", status_code=502)
             return response(dict(id=1, kind="name", reason="称呼存疑"))
 
-        with tempfile.TemporaryDirectory() as temp, patch("app.core.subtitle_processor.semantic_review.CACHE_PATH", temp):
+        with tempfile.TemporaryDirectory() as temp, patch("app.config.CACHE_PATH", temp):
             r = scan(rows, reply, cache_scope="sn", context=ctx)
             self.assertEqual((r.scanned, sent), (2, [[1, 2, 3, 4], [1, 2], [3, 4]]))
             sent.clear()
@@ -482,10 +522,15 @@ class LanguageAndDeliveryTests(unittest.TestCase):
             ws.project_service.save_project_subtitle(str(draft))
             self.assertEqual(ws.output_status, "draft")
             ws.project_service.export_subtitle_to_path(str(final))
+            self.assertEqual(ws.output_status, "published")
+            self.assertEqual(ws.project_service._reviewed_output_inputs[0], final)
             state, _ = ProjectTranslationState.load(str(src))
             self.assertEqual(state.output_status(final), "published")
             self.assertEqual(state.output_status(draft), "draft")
             self.assertEqual(ws.work_output_path, str(draft))
+            reopened = SubtitleWorkspace(SubtitleTableModel(""))
+            reopened.project_service.load_subtitle_project(str(final))
+            self.assertEqual(reopened.output_status, "published")
 
     def _published_pair(self):
         temp = tempfile.TemporaryDirectory()

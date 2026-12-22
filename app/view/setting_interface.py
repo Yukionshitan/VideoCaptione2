@@ -1,4 +1,5 @@
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal
+from app.thread.cancellable_thread import CancellableThread, cancellable_run
 from PyQt5.QtWidgets import QFileDialog, QWidget
 from qfluentwidgets import (
     ComboBoxSettingCard,
@@ -32,6 +33,8 @@ class SettingInterface(ScrollArea):
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
+        self._closing = False
+        self.connection_thread = None
         self.setWindowTitle(self.tr("设置"))
         self.scrollWidget = QWidget()
         self.expandLayout = ExpandLayout(self.scrollWidget)
@@ -607,7 +610,18 @@ class SettingInterface(ScrollArea):
     def __onThemeChanged(self, _index: int):
         setTheme(cfg.get(cfg.themeMode))
 
+    def stop_background_tasks(self):
+        self._closing = True
+        worker = self.connection_thread
+        if worker and worker.isRunning():
+            worker.stop()
+            return worker
+        return None
+
     def closeEvent(self, event):
+        self.stop_background_tasks()
+        for card in self.findChildren(LineEditSettingCard):
+            card.flush()
         for item in getattr(self, "_summary_cfg_items", ()):
             try:
                 item.valueChanged.disconnect(self._refresh_expand_summaries)
@@ -672,8 +686,7 @@ class SettingInterface(ScrollArea):
         cfg.set(cfg.work_dir, folder)
         self.savePathCard.setContent(folder)
 
-    def checkLLMConnection(self):
-        """检查 LLM 连接"""
+    def _connection_inputs(self):
         current_service = LLMServiceEnum(self.llmServiceCard.comboBox.currentText())
         service_config = self.llm_service_configs.get(current_service)
         if not service_config:
@@ -696,6 +709,16 @@ class SettingInterface(ScrollArea):
         )
 
         api_base = (api_base or "").strip()
+        return current_service, api_base, api_key, model
+
+    def checkLLMConnection(self):
+        """检查 LLM 连接"""
+        if self._closing or (self.connection_thread and self.connection_thread.isRunning()):
+            return
+        inputs = self._connection_inputs()
+        if not inputs:
+            return
+        service, api_base, api_key, model = inputs
         if not api_base.startswith(("http://", "https://")):
             InfoBar.error(
                 self.tr("错误"),
@@ -709,20 +732,28 @@ class SettingInterface(ScrollArea):
         self.checkLLMConnectionCard.button.setText(self.tr("正在检查..."))
 
         self.connection_thread = LLMConnectionThread(api_base, api_key, model)
-        self.connection_thread.finished.connect(self.onConnectionCheckFinished)
+        self.connection_thread.service = service
+        self.connection_thread.result.connect(self.onConnectionCheckFinished)
         self.connection_thread.error.connect(self.onConnectionCheckError)
         self.connection_thread.start()
 
-    def onConnectionCheckError(self, message):
-        """处理连接检查错误事件"""
+    def _accept_connection_result(self):
+        worker = self.connection_thread
+        if self._closing or worker is None or self.sender() is not worker:
+            return False
         self.checkLLMConnectionCard.button.setEnabled(True)
         self.checkLLMConnectionCard.button.setText(self.tr("检查连接"))
+        self.connection_thread = None
+        return self._connection_inputs() == (worker.service, worker.api_base, worker.api_key, worker.model)
+
+    def onConnectionCheckError(self, message):
+        if not self._accept_connection_result():
+            return
         InfoBar.error(self.tr("LLM 连接测试错误"), message, duration=3000, parent=self)
 
     def onConnectionCheckFinished(self, is_success, message, models):
-        """处理连接检查完成事件"""
-        self.checkLLMConnectionCard.button.setEnabled(True)
-        self.checkLLMConnectionCard.button.setText(self.tr("检查连接"))
+        if not self._accept_connection_result():
+            return
 
         current_service = LLMServiceEnum(self.llmServiceCard.comboBox.currentText())
 
@@ -789,8 +820,8 @@ class SettingInterface(ScrollArea):
         self.expandLayout.update()
 
 
-class LLMConnectionThread(QThread):
-    finished = pyqtSignal(bool, str, list)
+class LLMConnectionThread(CancellableThread):
+    result = pyqtSignal(bool, str, list)
     error = pyqtSignal(str)
 
     def __init__(self, api_base, api_key, model):
@@ -799,11 +830,15 @@ class LLMConnectionThread(QThread):
         self.api_key = api_key
         self.model = model
 
+    @cancellable_run
     def run(self):
         """检查 LLM 连接并获取模型列表"""
         try:
             is_success, message = test_openai(self.api_base, self.api_key, self.model)
-            models = get_openai_models(self.api_base, self.api_key)
-            self.finished.emit(is_success, message, models)
+            if not self.isInterruptionRequested():
+                models = get_openai_models(self.api_base, self.api_key)
+                if not self.isInterruptionRequested():
+                    self.result.emit(is_success, message, models)
         except Exception as e:
-            self.error.emit(str(e))
+            if not self.isInterruptionRequested():
+                self.error.emit(str(e))

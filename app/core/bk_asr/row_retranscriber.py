@@ -41,7 +41,7 @@ logger = setup_logger("row_retranscriber")
 # Cached relisten entries keep two layers. Model readings are acoustic evidence and
 # stay valid. Context scores (fit / Chinese gloss) depend on the scoring prompt and
 # on what context was sent, so they are reused only under the same signature.
-RELISTEN_SCORING_VERSION = "relisten-scoring-v4"
+RELISTEN_SCORING_VERSION = "relisten-scoring-v5"
 
 
 def relisten_scoring_signature(

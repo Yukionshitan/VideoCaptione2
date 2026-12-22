@@ -408,8 +408,16 @@ class AuditP2FixesTests(_IsolatedCase):
             patch("app.view.subtitle_interface.InfoBar.success") as mock_ok,
             patch("app.view.subtitle_interface.InfoBar.warning") as mock_warn,
         ):
+            with patch.object(RetranslateRowsThread, "for_workspace") as factory:
+                tr_page.retranslate_selected_rows([0])
+                factory.assert_not_called()
+                mock_warn.assert_called_once()
+                mock_warn.reset_mock()
+            # Also guard a row frozen after dispatch.
+            tr_page.model._data["1"]["review_status"] = "pending"
             tr_page.retranslate_selected_rows([0])
             worker = tr_page.retranslate_thread
+            tr_page.model._data["1"]["review_status"] = "frozen"
             worker.row_updated.emit("1", "不应覆盖的新译文")
             worker.finished.emit(1)
             self.app.processEvents()

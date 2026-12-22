@@ -49,6 +49,7 @@ from qfluentwidgets import (
     setFont,
 )
 
+from app.application.project_service import ProjectSwitchCancelled
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
 from app.components.SubtitleSettingDialog import SubtitleSettingDialog
@@ -56,7 +57,7 @@ from app.components.audition_controller import AuditionController
 from app.components.review_dialog_coordinator import ReviewDialogCoordinator
 from app.components.subtitle_edit_controls import (
     bind_subtitle_edit_shortcuts, confirm_batch_subtitle_delete, confirm_subtitle_output,
-    prompt_shift_subtitle_rows,
+    SubtitleExportMixin, prompt_shift_subtitle_rows,
 )
 from app.components.page_style import (
     COMPACT_CONTROL_HEIGHT,
@@ -121,7 +122,7 @@ from app.core.subtitle_processor.translation_state import (
     remember_translation_project,
 )
 from app.core.subtitle_workspace import AsyncWriteGuard, SubtitleWorkspace
-from app.core.task_factory import TaskFactory, clean_subtitle_stem
+from app.core.task_factory import TaskFactory
 from app.core.subtitle_media import MEDIA_SUFFIXES, find_media, remember_media
 from app.core.utils.cancellation import check_cancelled
 from app.core.utils.get_subtitle_style import get_subtitle_style
@@ -144,7 +145,7 @@ from app.components.subtitle_table_model import (  # noqa: F401
 from app.thread.retranslate_rows_thread import RetranslateRowsThread  # noqa: F401
 
 
-class SubtitleInterface(QWidget):
+class SubtitleInterface(QWidget, SubtitleExportMixin):
     finished = pyqtSignal(str, str)
     review_requested = pyqtSignal(str, str)
     go_to_review_requested = pyqtSignal()
@@ -308,7 +309,7 @@ class SubtitleInterface(QWidget):
         self._setup_bottom_layout()
 
     def set_values(self):
-        self.layout_button.setText(cfg.subtitle_layout.value)
+        self.layout_button.setText(self.project_service.delivery_layout)
         self.optimize_button.setChecked(cfg.need_optimize.value)
         self.target_language_button.setText(cfg.target_language.value.value)
         self._sync_translation_controls(cfg.need_translate.value)
@@ -462,6 +463,17 @@ class SubtitleInterface(QWidget):
         self.failure_detail_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.failure_detail_label.hide()
         banner_layout.addWidget(self.failure_detail_label)
+        recovery = QHBoxLayout()
+        self.retry_rows_btn = PushButton(FIF.SYNC, self.tr("重试失败译文"), self.failure_banner)
+        self.retry_rows_btn.clicked.connect(lambda: self.retranslate_selected_rows([
+            i for i in self.model.failed_row_indices() if self.model.row_error(i).get("stage") == "translate"
+        ]))
+        recovery.addWidget(self.retry_rows_btn)
+        self.error_log_btn = TransparentPushButton(FIF.DOCUMENT, self.tr("查看运行日志"), self.failure_banner)
+        self.error_log_btn.clicked.connect(lambda: self.window().open_log_page())
+        recovery.addWidget(self.error_log_btn)
+        recovery.addStretch()
+        banner_layout.addLayout(recovery)
 
         self.failure_banner.hide()
         self.main_layout.addWidget(self.failure_banner)
@@ -694,7 +706,7 @@ class SubtitleInterface(QWidget):
         for layout_name in ["译文在上", "原文在上", "仅译文", "仅原文"]:
             action = Action(text=layout_name)
             action.triggered.connect(
-                lambda checked, l=layout_name: signalBus.subtitle_layout_changed.emit(l)
+                lambda checked, l=layout_name: self._choose_layout(l)
             )
             self.layout_menu.addAction(action)
         self.layout_button.setMenu(self.layout_menu)
@@ -978,7 +990,7 @@ class SubtitleInterface(QWidget):
             summary_items.append("待确认：" + "、".join(pending_parts))
         else:
             summary_items.append(self.tr("全部字幕已就绪"))
-        summary_items.append(f"当前排布：{cfg.subtitle_layout.value}")
+        summary_items.append(f"当前排布：{self.project_service.delivery_layout}")
         if self._dirty:
             summary_items.append(self.tr("表格有未保存修改"))
         summary_items.append(action_hint)
@@ -1143,6 +1155,7 @@ class SubtitleInterface(QWidget):
         self.workspace.project_context_loaded.connect(self._apply_project_context)
         self.workspace.project_context_updated.connect(self._apply_project_context)
         self.workspace.dirty_changed.connect(lambda _flag: self._refresh_confirm_banner())
+        self.workspace.batch_layout_changed.connect(self._sync_delivery_layout)
         signalBus.subtitle_layout_changed.connect(self.on_subtitle_layout_changed)
         signalBus.target_language_changed.connect(self.on_target_language_changed)
         signalBus.subtitle_optimization_changed.connect(
@@ -1225,6 +1238,8 @@ class SubtitleInterface(QWidget):
     def focus_subtitle_row(self, row_index: int, *, term_label: str = "") -> None:
         if not (0 <= row_index < self.model.rowCount()):
             return
+        if self.subtitle_table.isRowHidden(row_index):
+            self._set_review_filter("all")
         index = self.model.index(row_index, 3)
         self.subtitle_table.setCurrentIndex(index)
         self.subtitle_table.selectRow(row_index)
@@ -1331,6 +1346,7 @@ class SubtitleInterface(QWidget):
         self.command_bar.setEnabled(not processing)
         self.review_bar.setEnabled(not processing)
         self.locate_failed_btn.setEnabled(not processing)
+        self.retry_rows_btn.setEnabled(not processing)
         self.skip_failed_btn.setEnabled(not processing)
         self.skip_all_failed_btn.setEnabled(not processing)
         self.confirm_adopt_btn.setEnabled(not processing)
@@ -1676,47 +1692,6 @@ class SubtitleInterface(QWidget):
                 parent=self,
             )
 
-    def _export_all_layouts_to_dir(self, asr_data: ASRData, directory: Path, stem: str, *, skip_path: Path | None = None):
-        return self.project_service.export_all_layouts_to_dir(asr_data, directory, stem, skip_path=skip_path)
-
-    def on_export_all_layouts_clicked(self):
-        """按需一次性导出 4 种排布的 SRT 字幕文件。"""
-        if self.is_processing:
-            return
-        self._commit_subtitle_editor()
-        if not self.model._data:
-            InfoBar.warning(self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self)
-            return
-        task_output = getattr(self.task, "output_path", None)
-        default_dir = str(
-            Path(task_output).parent
-            if task_output
-            else (Path(self.subtitle_path).parent if self.subtitle_path else Path.cwd())
-        )
-        folder = QFileDialog.getExistingDirectory(self, self.tr("选择导出文件夹"), default_dir)
-        if not folder or self.is_processing or not confirm_subtitle_output(self, all_layouts=True):
-            return
-        try:
-            asr_data = ASRData.from_json(self.model._data)
-            stem = clean_subtitle_stem(
-                self.subtitle_path or "subtitle.srt",
-                getattr(self.task, "video_path", None),
-            )
-            written = self._export_all_layouts_to_dir(asr_data, Path(folder), stem)
-            InfoBar.success(
-                self.tr("导出成功"),
-                self.tr(f"已导出 {len(written)} 种排布字幕至: ") + folder,
-                duration=3500,
-                parent=self,
-            )
-        except Exception as exc:
-            InfoBar.error(
-                self.tr("导出失败"),
-                self.tr("导出全部排布失败: ") + str(exc),
-                duration=5000,
-                parent=self,
-            )
-
     def _populate_failure_banner(self, error: str, detail: dict):
         stage = detail.get("stage") or ""
         stage_name = stage_display_name(stage) if stage else "字幕处理"
@@ -1771,6 +1746,8 @@ class SubtitleInterface(QWidget):
         self.toggle_error_detail_btn.setText(self.tr("查看详情"))
         self.toggle_error_detail_btn.setVisible(has_detail)
 
+        self.error_log_btn.setVisible(hasattr(self.window(), "open_log_page"))
+        self.retry_rows_btn.setVisible(any(self.model.row_error(i).get("stage") == "translate" for i in failed_indices))
         self.locate_failed_btn.setVisible(bool(failed_indices))
         if len(failed_indices) == 1:
             self.locate_failed_btn.setText(self.tr(f"定位第 {failed_indices[0] + 1} 行"))
@@ -1850,55 +1827,8 @@ class SubtitleInterface(QWidget):
         if file_path:
             self.load_subtitle_file(file_path, layout=layouts.get(selected))
 
-    def on_save_format_clicked(self, format: str):
-        """处理保存格式的选择"""
-        if self.is_processing:
-            return
-        self._commit_subtitle_editor()
-        if not self.subtitle_path:
-            InfoBar.warning(
-                self.tr("警告"), self.tr("请先加载字幕文件"), duration=3000, parent=self
-            )
-            return
-
-        # 获取保存路径（定位到当前输出/字幕目录，并使用去噪后的干净文件名）
-        task_output = getattr(self.task, "output_path", None)
-        default_dir = (
-            Path(task_output).parent
-            if task_output
-            else Path(self.subtitle_path).parent
-        )
-        default_stem = clean_subtitle_stem(
-            self.subtitle_path,
-            getattr(self.task, "video_path", None),
-        )
-        default_path = str(default_dir / f"{default_stem}.{format}")
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            self.tr("保存字幕文件"),
-            default_path,
-            f"{self.tr('字幕文件')} (*.{format})",
-        )
-        if not file_path or self.is_processing or (format != "json" and not confirm_subtitle_output(self)):
-            return
-
-        try:
-            self.project_service.export_subtitle_to_path(file_path)
-            self._refresh_confirm_banner()
-            InfoBar.success(
-                self.tr("保存成功"),
-                self.tr(f"字幕已保存至:") + file_path,
-                duration=3000,
-                parent=self,
-            )
-        except Exception as e:
-            self._refresh_confirm_banner()
-            InfoBar.error(
-                self.tr("保存失败"),
-                self.tr("保存字幕文件失败: ") + str(e),
-                duration=5000,
-                parent=self,
-            )
+    def _refresh_after_export(self):
+        self._refresh_confirm_banner()
 
     def on_open_folder_clicked(self):
         """打开文件夹按钮点击事件"""
@@ -1931,6 +1861,8 @@ class SubtitleInterface(QWidget):
                 self._clear_failure_state(clear_skips=True)
             else:
                 self.project_service.load_subtitle_project(file_path, layout=layout, task=task)
+        except ProjectSwitchCancelled:
+            return False
         except Exception as error:
             title = self.tr("无法启动任务") if task is not None else self.tr("导入失败")
             InfoBar.error(title, str(error), duration=5000, parent=self)
@@ -1980,6 +1912,7 @@ class SubtitleInterface(QWidget):
         event.accept()
 
     def closeEvent(self, event):
+        self.dialog_coordinator.close()
         for cfg_item, slot in (
             (cfg.need_translate, self._sync_translation_controls),
             (cfg.translator_service, self._update_optimize_hint),
@@ -2044,10 +1977,8 @@ class SubtitleInterface(QWidget):
 
     def open_shadow_verifier_dialog(self):
         """Open read-only Shadow ASRVerifier dialog (never mutates official subtitles)."""
-        self.dialog_coordinator.open_shadow_verifier_dialog(
-            on_locate=self.locate_subtitle_at,
-            refresh_if_missing=True,
-        )
+        if not self.is_processing:
+            self.dialog_coordinator.open_shadow_verifier_dialog(on_locate=self.locate_subtitle_at)
 
     def review_speech_gaps(self):
         if self.is_processing:
@@ -2076,7 +2007,7 @@ class SubtitleInterface(QWidget):
             asr_data = ASRData.from_json(self.model._data)
             asr_data.save(
                 temp_srt_path,
-                layout=cfg.subtitle_layout.value,
+                layout=self.project_service.delivery_layout,
                 ass_style=subtitle_style_srt,
             )
             signalBus.add_subtitle(temp_srt_path)
@@ -2229,6 +2160,7 @@ class SubtitleInterface(QWidget):
         retranslate_action.setShortcut("Ctrl+R")
         retranslate_action.triggered.connect(lambda: self.retranslate_selected_rows(rows))
         menu.addAction(retranslate_action)
+        self._add_reopen_action(menu, rows)
 
         adopt_action = Action(FIF.ACCEPT, self.tr("采用校正原文"))
         adopt_action.setEnabled(has_corrected)
@@ -2417,7 +2349,7 @@ class SubtitleInterface(QWidget):
         if self.is_processing or not self.model._data:
             return
         self._commit_subtitle_editor()
-        rows = sorted(set(r for r in rows if 0 <= r < self.model.rowCount()))
+        rows = self._retranslation_targets(rows)
         if not rows:
             return
         self.set_processing(True)
@@ -2631,10 +2563,19 @@ class SubtitleInterface(QWidget):
         """处理字幕翻译开关变更"""
         cfg.set(cfg.need_translate, checked)
 
+    def _choose_layout(self, layout):
+        if self.workspace.batch_review_file_path:
+            self.workspace.batch_review_layout = layout
+            self.workspace.batch_layout_changed.emit()
+        else:
+            signalBus.subtitle_layout_changed.emit(layout)
+
     def on_subtitle_layout_changed(self, layout: str):
-        """处理字幕排布变更"""
         cfg.set(cfg.subtitle_layout, layout)
-        self.layout_button.setText(layout)
+        self._sync_delivery_layout()
+
+    def _sync_delivery_layout(self):
+        self.layout_button.setText(self.project_service.delivery_layout)
         if self._pending_synthesis is not None:
             self._dirty = True
             self._refresh_confirm_banner()

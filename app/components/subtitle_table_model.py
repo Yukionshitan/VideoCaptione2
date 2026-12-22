@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 import re
 from uuid import uuid4
 
@@ -481,7 +482,7 @@ class SubtitleTableModel(QAbstractTableModel):
                 return QBrush(DesignTokens.text_muted())
         elif role == Qt.ToolTipRole:
             if col == 3 and segment.get("review_status") == "ignored":
-                return self.tr("免译行会从成品字幕中隐去。双击填写译文，或按 Ctrl+R 补翻。")
+                return self.tr("免译行不进入成品。右键取消免译后可按 Ctrl+R 补翻。")
             if col in (0, 1):
                 if row_err:
                     return self.tr(
@@ -500,6 +501,8 @@ class SubtitleTableModel(QAbstractTableModel):
                 return "\n".join(tip_lines)
             if col == 2 and segment.get("corrected_text"):
                 return self.tr("翻译采用的校正原文\n") + segment["corrected_text"]
+            if col == 3 and segment.get("review_status") == "frozen":
+                return self.tr("已冻结，右键解冻后可重译。") + (segment.get("translation_note") or "")
             if col == 3 and segment.get("translation_note"):
                 return self.tr("请复核这行译文\n") + segment["translation_note"]
             if col == 3 and segment.get("source_gap_id") and not (segment.get("translated_subtitle") or "").strip():
@@ -571,6 +574,16 @@ class SubtitleTableModel(QAbstractTableModel):
             self._workspace.source_revisions_changed.emit()
             self._workspace.revisions_changed.emit()
         self.dataChanged.emit(self.index(first_row, 0), self.index(last_row, 1), [Qt.DisplayRole, Qt.EditRole])
+
+    @contextmanager
+    def batch_text_changes(self):
+        self._text_changes = []
+        try:
+            yield
+        finally:
+            rows, self._text_changes = self._text_changes, None
+            if rows:
+                self.dataChanged.emit(self.index(min(rows), 0), self.index(max(rows), 3))
 
     def setData(self, index, value, role=Qt.EditRole):
         if self._workspace is not None and role == Qt.EditRole and index.isValid():
@@ -669,6 +682,9 @@ class SubtitleTableModel(QAbstractTableModel):
             else:
                 return False
 
+            if getattr(self, "_text_changes", None) is not None:
+                self._text_changes.append(row)
+                return True
             self.dataChanged.emit(
                 self.index(row, 0),
                 self.index(row, 3),
