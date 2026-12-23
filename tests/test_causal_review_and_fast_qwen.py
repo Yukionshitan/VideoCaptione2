@@ -256,7 +256,7 @@ class RefinerAndGlossaryNoiseTests(unittest.TestCase):
         self.assertEqual([c.text for c in refined], ["すごい反応ですね", "ちょっと、ゆっくり動かして"])
 
     def test_auto_glossary_v7_rejects_okurigana_surname_alias_and_isolated_moan_names(self):
-        self.assertEqual(ag.AUTO_GLOSSARY_CACHE_VERSION, "auto-glossary-v7")
+        self.assertEqual(ag.AUTO_GLOSSARY_CACHE_VERSION, "auto-glossary-v8")
         corpus = [
             "高橋くん、ごめん!",
             "た、高橋くん!",

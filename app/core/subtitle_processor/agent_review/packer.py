@@ -388,6 +388,11 @@ def _build_prompt_markdown(
 4. `mark_ignored`：纯拟声词/叹词/背景杂声，应标为免译（成品字幕中自动隐去）。
 5. `insert_gap`：仅适用于 `source == "gap"` 的漏句候选；确认该空档有真实重要对白，必须提供 `new_original`（强烈建议同时提供 `new_translation`）。若空档实为幻觉或噪音，对 gap 项返回 `keep`（忽略该漏句）即可。
 6. `needs_human`：即使结合音频和上下文仍无法把握，留给用户手动确认。
+   对需要编辑时间轴的项目，仍用 needs_human，并在该条裁决中另加 suggestion 对象。
+   拆句用 {{"kind":"split","cues":[[1000,1800,"原文一"],[1900,2500,"原文二"]]}}。
+   缩短单行用 retime，空档补句用 insert，cues 均为视频绝对毫秒和源语言原文，严禁用切片相对时间。仅在听清且有明确边界时提议。
+   若 verification_region 与同批一条字幕时间完全一致且只有这句，听完确认该行裁决已完整解决区间疑点，可用
+   {{"kind":"linked","item_id":"对应单行的实际 item_id"}}，不要根据重叠猜测。其他不确定情形不附 suggestion。
 
 ## 3. 置信度分级规则（重要！）
 VideoCaptioner 将根据你标注的 `confidence` 决定是否自动落表：

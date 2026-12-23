@@ -468,6 +468,9 @@ def parse_agent_decisions_dict(payload: Any, *, raw_source: str = "") -> AgentDe
         if not item_id or item_id in seen_ids:
             raise ValueError("裁决包含空白或重复的 item_id，请检查后重新导入。")
         action = str(entry.get("action") or "needs_human").strip().lower()
+        suggestion = entry.get("suggestion") if action == "needs_human" else None
+        if not isinstance(suggestion, dict) or suggestion.get("kind") not in ("linked", "split", "retime", "insert"):
+            suggestion = {}
         if action not in VALID_ACTIONS:
             action = "needs_human"
         confidence = str(entry.get("confidence") or "medium").strip().lower()
@@ -477,6 +480,7 @@ def parse_agent_decisions_dict(payload: Any, *, raw_source: str = "") -> AgentDe
             AgentDecision(
                 item_id=item_id,
                 action=action,
+                suggestion=suggestion,
                 confidence=confidence,
                 new_original=str(entry.get("new_original") or "").strip(),
                 new_translation=str(entry.get("new_translation") or "").strip(),

@@ -109,9 +109,13 @@ def apply_agent_decisions_to_model_data(
             or dec.item_id in summary.dismissed_item_ids
         ):
             summary.skipped_stale += 1
+            summary.already_handled += 1
             continue
+        export_index = m_item.get("row_index")
         if current_alert_keys is not None and not agent_alerts_match(m_item, current_alert_keys):
             summary.skipped_stale += 1
+            if type(export_index) is int and export_index >= 0:
+                summary.changed_export_rows.append(export_index + 1)
             continue
 
         is_gap = m_item.get("source") == "gap"
@@ -146,6 +150,8 @@ def apply_agent_decisions_to_model_data(
             live_key = agent_live_row_key(working_data, key_by_sid, m_item)
             if live_key is None or live_key in deleted_keys:
                 summary.skipped_stale += 1
+                if type(export_index) is int and export_index >= 0:
+                    summary.changed_export_rows.append(export_index + 1)
                 continue
             protected = is_row_protected_from_agent(working_data[live_key])
             if (protected and not semantic) or (semantic and working_data[live_key].get("review_status") == "ignored"):
@@ -254,6 +260,12 @@ def apply_agent_decisions_to_model_data(
         seg = working_data[live_key]
         if dec.action == "keep" and semantic:
             # A cleared semantic suspicion says nothing about an unrelated pending rewrite.
+            note_id = f"tr-note:{seg.get('segment_id') or live_key}"
+            if (audio_review and note_id in alert_ids and not seg.get("corrected_text")
+                    and seg.get("translation_basis") != "proposed_correction"
+                    and (current_alert_keys or {}).get(note_id) == dismissal_keys[note_id]):
+                # Export also checks the row note directly, independently of the queue.
+                seg.pop("translation_note", None)
             summary.dismissed_item_ids.update(
                 iid for iid in alert_ids if iid.startswith("semantic:")
                 or (audio_review and not iid.startswith(("tr-fail:", "tr-empty:", "tr-corr:")))
@@ -317,6 +329,8 @@ def apply_agent_decisions_to_model_data(
                 _align_reviewed_translation(seg)
                 seg.pop("translation_note", None)
                 summary.dismissed_item_ids.add(dec.item_id)
+                if semantic and listened and seg.get("segment_id"):
+                    summary.audio_reviewed_segments.add(seg["segment_id"])
             else:
                 seg["translated_subtitle"] = ""
                 for field_name in ("translation_language", "translation_basis", "basis_text", "basis_text_hash"):
@@ -339,6 +353,10 @@ def apply_agent_decisions_to_model_data(
             summary.resolved_error_keys.add(live_key)
         if dec.item_id in summary.dismissed_item_ids:
             summary.dismissed_item_ids.update(alert_ids)
+            if listened and m_item.get("audio_clip") and seg.get("segment_id") and dec.action in ("replace", "delete"):
+                for iid in alert_ids:
+                    if iid.startswith("verifier:") and (current_alert_keys or {}).get(iid) == dismissal_keys[iid]:
+                        summary.reviewed_verifiers[iid] = seg["segment_id"]
 
     summary.dismissal_keys.update(dismissal_keys[iid] for iid in summary.dismissed_item_ids)
     ordered = [(k, row) for k, row in working_data.items() if k not in deleted_keys]

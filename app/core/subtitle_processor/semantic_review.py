@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import re
@@ -34,7 +34,7 @@ from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v5"
+SEMANTIC_REVIEW_VERSION = "semantic-v6"
 RARE_HITS = 3
 BATCH_ROWS = 100
 BATCH_CHARS = 8000
@@ -87,15 +87,71 @@ def semantic_coverage(report, rows, language, context=None):
     return sum(done.get(r.get("segment_id")) == row_stamp(r) for r in active), len(active)
 
 
+def reconcile_audio_review(report, before, after, reviewed_ids, dismissed_ids, language, context):
+    """Transfer existing coverage only through a validated, fully applied audio edit."""
+    if not report or report.language != language or report.context_hash != review_context_hash(context):
+        return report
+    previous = {r["segment_id"]: row_stamp(r) for r in before.values()
+                if r.get("segment_id") in reviewed_ids and r.get("review_status") != "ignored"}
+    current = {r.get("segment_id"): row_stamp(r) for r in after.values()
+               if r.get("review_status") != "ignored"}
+    # An unrelated edit must not turn an outstanding semantic finding into a clean row.
+    unresolved = {f.segment_id for f in report.findings if f.stamp == previous.get(f.segment_id)
+                  and f"semantic:{f.segment_id}" not in dismissed_ids}
+    results = []
+    for result in report.results:
+        sid, stamp, _, _ = result
+        if current.get(sid) == stamp:
+            results.append(result)
+        elif sid in current and previous.get(sid) == stamp and sid not in unresolved:
+            results.append((sid, current[sid], "", ""))
+    findings = tuple(f for f in report.findings if current.get(f.segment_id) == f.stamp)
+    return replace(report, findings=findings, total=len(current), scanned=len(results), results=tuple(results))
+
+
+def serialize_semantic_report(report):
+    if report is None:
+        return {}
+    return {
+        "version": SEMANTIC_REVIEW_VERSION, "language": report.language,
+        "context_hash": report.context_hash, "signature": report.signature,
+        "results": list(report.results), "findings": [asdict(f) for f in report.findings],
+    }
+
+
+def restore_semantic_report(payload, rows, language, context):
+    """A saved report is advisory. Ignore corrupt, stale or foreign records on load."""
+    if (not isinstance(payload, dict) or payload.get("version") != SEMANTIC_REVIEW_VERSION
+            or payload.get("language") != language or payload.get("context_hash") != review_context_hash(context)
+            or not isinstance(payload.get("signature"), str)):
+        return None
+    stamps = {r.get("segment_id"): row_stamp(r) for r in rows if r.get("review_status") != "ignored"}
+    try:
+        results = tuple(tuple(v) for v in payload["results"]
+                        if _valid_result(v) and stamps.get(v[0]) == v[1])
+        findings = tuple(Finding(**f) for f in payload["findings"]
+                         if isinstance(f, dict) and all(isinstance(v, str) for v in f.values())
+                         and stamps.get(f["segment_id"]) == f["stamp"])
+    except (KeyError, TypeError):
+        return None
+    if len({v[0] for v in results}) != len(results):
+        return None
+    return SemanticReport(language, findings, len(stamps), len(results), context_hash=payload["context_hash"],
+                          signature=payload["signature"], results=results)
+
+
+def _valid_result(v):
+    return (isinstance(v, (list, tuple)) and len(v) == 4 and all(isinstance(s, str) for s in v)
+            and ((v[2] in _LABELS and v[3].strip()) or not (v[2] or v[3])))
+
+
 def _load_results(path):
     if path is None:
         return ()
     try:
         values = json.loads(path.read_text("utf-8"))
         if isinstance(values, list):
-            return [v for v in values if isinstance(v, list) and len(v) == 4
-                    and all(isinstance(s, str) for s in v)
-                    and ((v[2] in _LABELS and v[3].strip()) or not (v[2] or v[3]))]
+            return [v for v in values if _valid_result(v)]
     except FileNotFoundError:
         pass
     except (OSError, ValueError):

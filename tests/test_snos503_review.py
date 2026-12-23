@@ -254,7 +254,7 @@ class ScreeningTests(unittest.TestCase):
         self.assertEqual(next(i for i in pack if i.row_index < 0).audio_span, (0, 2000))
         view._all_items = items
         view._semantic_incomplete = lambda: False
-        self.assertEqual(SubtitleReviewInterface._agent_queue_selection(view, semantic_only=True), ("semantic:s1",))
+        self.assertEqual(SubtitleReviewInterface._agent_queue_selection(view, semantic_only=True), ids)
 
     def test_partial_ui_export_includes_source_tab_and_keeps_protected_advice(self):
         ui = SubtitleReviewInterface(review_scope="translation")

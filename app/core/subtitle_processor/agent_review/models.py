@@ -349,11 +349,13 @@ class AgentDecision:
     new_original: str = ""
     new_translation: str = ""
     reason: str = ""
+    suggestion: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
             "item_id": self.item_id,
             "action": self.action,
+            **({"suggestion": self.suggestion} if self.suggestion else {}),
             "confidence": self.confidence,
             "new_original": self.new_original,
             "new_translation": self.new_translation,
@@ -388,6 +390,14 @@ class AgentApplySummary:
     row_key_map: Dict[str, str] = field(default_factory=dict)
     advisories: Dict[str, dict] = field(default_factory=dict)
     details: List[str] = field(default_factory=list)
+    audio_reviewed_segments: Set[str] = field(default_factory=set)
+    reviewed_verifiers: Dict[str, str] = field(default_factory=dict)
+    already_handled: int = 0
+    changed_export_rows: List[int] = field(default_factory=list)
+
+    @property
+    def changed_count(self) -> int:
+        return self.skipped_stale - self.already_handled
 
     @property
     def total_applied(self) -> int:
@@ -413,12 +423,20 @@ class AgentApplySummary:
             parts.append(f"确认保留 {self.applied_keep} 行")
         applied_str = "、".join(parts) if parts else "未自动改动"
         tail = []
-        if self.deferred_for_human:
-            tail.append(f"留待人工复核 {self.deferred_for_human} 项")
+        human = sum(adv.get("action") == "needs_human" for adv in self.advisories.values())
+        if human:
+            tail.append(f"明确需人工核查 {human} 项")
+        if self.deferred_for_human > human:
+            tail.append(f"待确认建议 {self.deferred_for_human - human} 项")
         if self.skipped_protected:
             tail.append(f"保护跳过 {self.skipped_protected} 项")
-        if self.skipped_stale:
-            tail.append(f"内容已变跳过 {self.skipped_stale} 项")
+        if self.already_handled:
+            tail.append(f"原提示已处理 {self.already_handled} 项")
+        if self.changed_count:
+            rows = "、".join(str(n) for n in self.changed_export_rows[:5])
+            suffix = "等" if len(self.changed_export_rows) > 5 else ""
+            example = f"（导出时第 {rows} 行{suffix}）" if rows else ""
+            tail.append(f"核查依据已变，跳过 {self.changed_count} 项{example}")
         if self.skipped_invalid:
             tail.append(f"无效裁决 {self.skipped_invalid} 项")
         return f"高置信自动处理：{applied_str}" + (f"；{'，'.join(tail)}" if tail else "")

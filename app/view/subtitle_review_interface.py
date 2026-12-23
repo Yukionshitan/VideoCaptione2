@@ -184,7 +184,7 @@ _CURRENT_AUDIO = object()
 
 def _semantic_agent_ids(items, incomplete):
     return tuple(dict.fromkeys(it.item_id for it in items if not it.is_dismissed
-                               and (it.source == "semantic" or incomplete and it.priority == PRIORITY_HIGH)))
+                               and (it.source == "semantic" or it.priority == PRIORITY_HIGH)))
 
 
 def _fmt_ms_short(ms: int) -> str:
@@ -376,6 +376,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.guide_step1_label = CaptionLabel(self.tr("① 源文清理：待加载"), self.workflow_guide_bar)
         self.guide_step2_label = CaptionLabel(self.tr("② 语义体检与原声裁决：先体检再导包或千问快听"), self.workflow_guide_bar)
         self.guide_step3_label = CaptionLabel(self.tr("③ 补翻交付：待确认"), self.workflow_guide_bar)
+        self.guide_step2_label.setWordWrap(True)
+        self.guide_step2_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         for lbl in (self.guide_step1_label, self.guide_step2_label, self.guide_step3_label):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.guide_arrow_1 = CaptionLabel("→", self.workflow_guide_bar)
@@ -402,9 +404,20 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         guide_layout.addWidget(self.guide_step2_label, 1)
         guide_layout.addWidget(self.guide_arrow_2)
         guide_layout.addWidget(self.guide_step3_label)
+        self.delivery_button = TransparentPushButton(FIF.DOCUMENT, self.tr("交付检查"), self.workflow_guide_bar)
+        self.delivery_button.setFixedHeight(24)
+        self.delivery_button.clicked.connect(self._show_delivery)
+        guide_layout.addWidget(self.delivery_button)
         self.main_layout.addWidget(self.workflow_guide_bar)
 
-    def _refresh_workflow_guide(self, *, semantic_count: int = 0, unlockable_count: int = 0, untranslated_count: int = 0) -> None:
+    def _show_delivery(self):
+        from app.components.review_delivery_dialog import show_delivery
+        show_delivery(self)
+
+    def _refresh_workflow_guide(
+        self, *, semantic_count: int = 0, unlockable_count: int = 0, untranslated_count: int = 0,
+        incomplete: bool = False, pending_high: int = 0,
+    ) -> None:
         if not hasattr(self, "workflow_guide_bar"):
             return
         if self.model.rowCount() == 0:
@@ -440,10 +453,20 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             self.guide_step2_label.setText(
                 self.tr(f"② 原声裁决：另有 {unlockable_count} 条受保护行高把握建议 → 可点「解锁采纳」一键应用")
             )
+        elif self.workspace.agent_advisories:
+            pending = self.workspace.agent_advisories.values()
+            human = sum(adv.get("action") == "needs_human" for adv in pending)
+            self.guide_step2_label.setText(
+                self.tr(f"② 有效建议中需人工核查 {human} 项，待确认 {len(pending) - human} 项。当前列表另按证据统计高风险 {pending_high} 项")
+            )
         elif has_scan and semantic_count > 0:
             self.guide_step2_label.setText(
                 self.tr(f"② 原声裁决：发现 {semantic_count} 项语义疑点 → 推荐「导出 Agent 复核包」（离线可点「批量重听」）")
             )
+        elif incomplete:
+            self.guide_step2_label.setText(self.tr("② 语义体检：仍有未覆盖的字幕，可继续体检"))
+        elif has_scan and pending_high:
+            self.guide_step2_label.setText(self.tr(f"② 语义疑点已处理，仍有 {pending_high} 项高风险提示待核查"))
         elif has_scan:
             self.guide_step2_label.setText(self.tr("② 语义体检与原声裁决：疑点已清空 ✓"))
         else:
@@ -454,7 +477,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if untranslated_count > 0:
             self.guide_step3_label.setText(self.tr(f"③ 补翻交付：待补翻 {untranslated_count} 行"))
         else:
-            self.guide_step3_label.setText(self.tr("③ 补翻交付：已就绪 ✓"))
+            self.guide_step3_label.setText(self.tr("③ 翻译已齐 · 待检查"))
 
     def _setup_command_bar(self) -> None:
         self.command_bar = SurfaceCard(self, subtle=True, radius=RADIUS_MD)
@@ -500,7 +523,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.semantic_export_btn = SoftToggleButton(
             FIF.DOWNLOAD, self.tr("导出 Agent 复核包"), self.command_bar, tone="info", compact=True, checkable=False
         )
-        self.semantic_export_btn.setToolTip(self.tr("打包语义疑点和 WAV 原声。体检未覆盖全片时一并打包高优先级提示，冻结行仍受保护"))
+        self.semantic_export_btn.setToolTip(self.tr("合并全片语义疑点和高风险提示，附带原声。冻结行仍受保护"))
         self.semantic_export_btn.clicked.connect(lambda: self.export_agent_review_pack(semantic_only=True))
         self.semantic_export_btn.hide()
         bar_layout.addWidget(self.semantic_export_btn)
@@ -1362,7 +1385,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self._selected_item = None
         self._queue_render_keys = []
         self.queue_table.clearSelection()
-        self.semantic_import_btn.hide()
+        self.semantic_import_btn.setVisible(bool(self.workspace.pending_audio_review))
         self._notify_shadow = False
         self._clear_persistent_error()
         self._stop_comparison()
@@ -1647,6 +1670,9 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             entry = advice["manifest_item"]
             item = present.get(iid)
             exported_key = entry.get("alert_keys", {}).get(iid)
+            if (self.workspace.shadow_report is None and any(
+                    key.startswith("verifier:") and key not in present for key in entry.get("alert_ids", ()))):
+                continue  # Project rows can load before the audio evidence.
             if ((item is not None and item.is_dismissed) or not agent_alerts_match(entry, current_keys)
                     or (requires_review_audio(entry) and entry.get("review_context_hash") != context_hash)):
                 advisories.pop(iid)
@@ -1713,7 +1739,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         active_items = [it for it in dedup_items if not it.is_dismissed]
         raw_active = [it for it in raw_items if not it.is_dismissed]
         semantic_count = sum(it.source == "semantic" for it in raw_active)
-        can_export = semantic_count > 0 or self._semantic_incomplete()
+        incomplete = self._semantic_incomplete()
+        can_export = semantic_count > 0 or incomplete or any(it.priority == PRIORITY_HIGH for it in raw_active)
         self.semantic_export_btn.setVisible(can_export)
         self.semantic_cli_action.setEnabled(can_export)
         unlockable_count = len(self._unlockable_agent_advisory_ids())
@@ -1723,6 +1750,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self._refresh_workflow_guide(
             semantic_count=semantic_count,
             unlockable_count=unlockable_count,
+            incomplete=incomplete,
+            pending_high=sum(it.priority == PRIORITY_HIGH for it in raw_active),
             untranslated_count=self.model.review_counts().get("untranslated", 0),
         )
         self.filter_semantic_btn.setText(self.tr(f"语义疑点 ({semantic_count})"))
@@ -2215,6 +2244,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         advisory = self.workspace.agent_advisories.get(item.item_id)
         details = [item.plain_reason]
         if advisory:
+            if advisory.get("suggestion", {}).get("kind") in ("split", "retime", "insert"):
+                details.append(self.tr("可在更多操作中预览时间轴建议"))
             author = advisory.get("agent_name") or "Agent"
             action = advisory.get("action_label") or advisory.get("action", "")
             confidence = advisory.get("confidence_label") or "待核对"
@@ -2362,6 +2393,12 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         # RoundMenu.clear removes actions, but addSeparator inserts plain view items.
         menu.view.clear()
         added = 0
+        adv = self.workspace.agent_advisories.get(item.item_id, {})
+        if adv.get("suggestion", {}).get("kind") in ("split", "retime", "insert"):
+            preview = Action(FIF.CUT, self.tr("预览时间轴建议"), menu)
+            preview.triggered.connect(lambda: self._preview_timed_advice(item.item_id))
+            menu.addAction(preview)
+            added += 1
         if item.region_members:
             for idx in item.live_region_rows(self.model._data, include_frozen=True):
                 locate = Action(FIF.LINK, self.tr(f"定位到第 {idx + 1} 行"))
@@ -3160,6 +3197,49 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         self.task_progress.finish(self.tr(f"重听完成：{note}"))
         self._update_inspector(self._selected_item, keep_gap_text=True)
 
+    def _preview_timed_advice(self, iid):
+        from app.core.subtitle_processor.review_delivery import timed_suggestion
+        advice = self.workspace.agent_advisories.get(iid)
+        if not advice or self.is_processing:
+            return
+        def validate():
+            self._check_agent_scope(advice["project_id"], advice["target_language"])
+            entry = deepcopy(advice["manifest_item"])
+            validate_agent_manifest_items([entry], pack_dir=Path(advice["pack_dir"]))
+            keys = {it.item_id: it.dismissal_key for it in self.review_service.build_queue() if not it.is_dismissed}
+            if (not advice.get("audio_listened") or not entry.get("audio_clip") or not entry.get("review_with_audio")
+                    or not agent_alerts_match(entry, keys)
+                    or entry.get("review_context_hash") != review_context_hash(self.workspace.active_project_context)):
+                raise ValueError("原声或核查依据已变化，请重新导出复核包")
+            data = self.model._data
+            key = agent_live_row_key(data, agent_row_keys(data), entry)
+            if advice["suggestion"]["kind"] != "insert" and (
+                    not key or is_row_protected_from_agent(data[key]) or data[key].get("review_status") == "ignored"):
+                raise ValueError("原字幕已变化或受保护")
+            return key, timed_suggestion(entry, advice["suggestion"], data.values())
+        try:
+            key, cues = validate()
+            preview = "\n".join(f"{s/1000:.3f}–{e/1000:.3f} 秒　{text}" for s, e, text in cues)
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle(self.tr("预览时间轴建议"))
+            prompt.setTextFormat(Qt.PlainText)
+            target = f"替换第 {key} 行" if key else "在空档插入字幕"
+            prompt.setText(f"{target}，新字幕需补翻。可撤销。\n\n{preview}")
+            prompt.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+            prompt.setDefaultButton(QMessageBox.No)
+            if prompt.exec_() != QMessageBox.Yes or self.is_processing or self.workspace.agent_advisories.get(iid) != advice:
+                return
+            if validate() != (key, cues):
+                raise ValueError("字幕已变化，请重新预览")
+            with self.edit_service.record_edit(structural=True, advisory_id=iid):
+                if key:
+                    self.edit_service.replace_row_with_split_cues(int(key) - 1, cues, allow_retime=True)
+                else:
+                    self.edit_service.insert_reviewed_cues(cues)
+            self._refresh_queue()
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            self._report_local_error(self.tr("时间轴建议未应用"), str(exc))
+
     def start_auto_split_selected_cue(self) -> None:
         """Auto-split the selected overlong cue along pauses and transcribe sub-cues with local ASR."""
         item = self._selected_item
@@ -3459,7 +3539,6 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         from app.core.subtitle_processor.review_policy import has_relisten_evidence, relisten_skip_reason
 
         audio_rows = set()
-        hide_dismissed = self.hide_dismissed_checkbox.isChecked()
         by_row: dict[int, RelistenCandidateRow] = {}
         audio_signature = self.project_service.relisten_audio_signature(self.workspace.audition_media_path)
 
@@ -3489,7 +3568,11 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             return cand
 
         for item in self._all_items:
-            if hide_dismissed and item.is_dismissed:
+            if item.is_dismissed:
+                continue
+            advice = self.workspace.agent_advisories.get(item.item_id, {})
+            if advice.get("audio_listened") and (advice.get("action") != "needs_human"
+                    or advice.get("suggestion", {}).get("kind") in ("insert", "retime", "split")):
                 continue
             if item.region_members:
                 for idx in item.live_region_rows(self.model._data):
@@ -3549,6 +3632,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             candidate.skip_reason = relisten_skip_reason(
                 self.model._data[candidate.row_key], has_evidence=idx in audio_rows
             )
+            if self.model._data[candidate.row_key].get("segment_id") in self.workspace.pending_audio_review:
+                candidate.skip_reason = "已导出，等待原声裁决"
         return list(by_row.values()), bool(preselected)
 
     def open_batch_relisten_picker(self) -> None:
@@ -3700,7 +3785,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         keys: List[str] = []
         gaps = []
         for item in items:
-            adv = self.workspace.agent_advisories.pop(item.item_id, None)
+            adv = self.review_service.dismiss_advisory(item.item_id)
             batch_id = str(adv.get("batch_id") or "") if adv else ""
             dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
             keys.append(dismiss_key)
@@ -3905,15 +3990,16 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             self.task_progress.fail(self.tr("字幕、目标语言或项目语境已改变，请重新体检。"))
             return
         self.workspace.semantic_report = report
+        self.workspace.review_metadata_dirty = True
         self.semantic_import_btn.hide()
         with QSignalBlocker(self.high_priority_only_checkbox):
             self.high_priority_only_checkbox.setChecked(False)
         self._refresh_queue()
-        has_active_semantic = any(it.source == "semantic" and not it.is_dismissed for it in self._all_items)
-        desired_filter = "semantic" if has_active_semantic else "all"
+        pending = sum(it.source == "semantic" and not it.is_dismissed for it in self._all_items)
+        desired_filter = "semantic" if pending else "all"
         if self._queue_filter != desired_filter:
             self._set_queue_filter(desired_filter)
-        brief = self.tr(f"AI 已扫描 {report.scanned}/{report.total} 行，本地检查已完成，共 {len(report.findings)} 行存疑")
+        brief = self.tr(f"AI 已扫描 {report.scanned}/{report.total} 行，本地检查已完成，仍有 {pending} 行语义疑点")
         if report.warning:
             brief += self.tr("。可再次体检补扫，导出复核包时将包含高优先级提示")
             self.task_progress.fail(brief)
@@ -3944,7 +4030,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if semantic_only:
             self._refresh_queue()
             incomplete = self._semantic_incomplete()
-            items = self.review_service.build_queue(scope="all") if incomplete else self._all_items
+            items = self.review_service.build_queue(scope="all")
             return _semantic_agent_ids(items, incomplete)
         items = self._selected_queue_items()
         if queue_only or len(items) >= 2:
@@ -3966,13 +4052,13 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
         # Select and package from one live queue. Do not reuse this snapshot across edits.
         incomplete = semantic_only and self._semantic_incomplete()
-        all_items = self.review_service.build_queue(scope="all") if incomplete else list(self._all_items)
+        all_items = self.review_service.build_queue(scope="all") if semantic_only else list(self._all_items)
         if semantic_only and selected_item_ids is None:
             selected_item_ids = _semantic_agent_ids(all_items, incomplete)
         if selected_item_ids is not None:
             wanted = set(selected_item_ids)
             all_items = [it for it in all_items if it.item_id in wanted and not it.is_dismissed]
-            if incomplete:
+            if semantic_only:
                 context_hash = review_context_hash(self.workspace.active_project_context)
                 for it in all_items:
                     it.review_with_audio = True
@@ -4136,7 +4222,13 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if not self._finish_local_worker():
             return
         self.workspace.last_agent_pack_dir = str(pack_info.pack_dir)
+        self.workspace.pending_audio_review.update({
+            it.segment_id: dict(it.to_manifest_dict(), batch_id=pack_info.batch_id)
+            for it in pack_info.items if it.review_with_audio and it.segment_id
+        })
+        self.workspace.review_metadata_dirty = True
         self.semantic_import_btn.setVisible(any(it.review_with_audio for it in pack_info.items))
+        self._refresh_queue()
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(pack_info.clipboard_prompt)
@@ -4250,7 +4342,8 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
             self._report_local_error(self.tr("Agent 裁决未应用"), str(exc))
             return False
         self.workspace.last_agent_pack_dir = str(chosen.parent)
-        self.semantic_import_btn.hide()
+        self.semantic_import_btn.setVisible(bool(self.workspace.pending_audio_review))
+        self._refresh_queue()
         return True
 
     def _apply_agent_decision_bundle(
@@ -4298,14 +4391,16 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
 
         self._sync_agent_undo_controls()
         brief = summary.format_brief()
-        if summary.skipped_stale and any(requires_review_audio(it) for it in manifest_items):
-            brief += self.tr("。请重新体检，按当前疑点重新导出复核包。")
+        if summary.changed_count and any(requires_review_audio(it) for it in manifest_items):
+            brief += self.tr("。变更行保留当前版本，请核对差异。")
         if summary.rows_needing_retranslate:
             brief += f"；另有 {len(summary.rows_needing_retranslate)} 行需补翻，可点上方「补翻未译行」"
         self.task_progress.finish(brief)
-        skipped_only = bool(summary.skipped_stale and not summary.total_applied and not summary.advisories)
-        notify = InfoBar.warning if skipped_only else InfoBar.success
+        skipped_only = bool(summary.changed_count and not summary.total_applied and not summary.advisories)
+        notify = InfoBar.warning if summary.changed_count or summary.skipped_invalid else InfoBar.success
         title = "Agent 裁决已应用（支持一键撤销）" if summary.total_applied > 0 else "Agent 建议已加载"
+        if summary.already_handled == len(bundle.decisions):
+            title = "这批提示已处理，无需重复导入"
         notify(
             self.tr("核查依据已变化，未应用裁决" if skipped_only else title),
             brief,
@@ -4463,6 +4558,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if not self.review_service.undo_last_agent_bundle():
             self._sync_agent_undo_controls()
             return False
+        self.semantic_import_btn.setVisible(bool(self.workspace.pending_audio_review))
         self._refresh_queue()
         self._sync_agent_undo_controls()
         self.task_progress.finish(self.tr("已撤销上次 Agent 批改"))
@@ -4500,7 +4596,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         item = self._selected_item
         if item is None:
             return
-        adv = self.workspace.agent_advisories.pop(item.item_id, None)
+        adv = self.review_service.dismiss_advisory(item.item_id)
         batch_id = str(adv.get("batch_id") or "") if adv else ""
         dismiss_key = agent_dismissal_key(item.dismissal_key or item.item_id, batch_id)
         rep_key = self._same_cause_repetition_dismissals.get(item.item_id)
@@ -4517,7 +4613,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         if updated and skipped:
             InfoBar.warning(
                 self.tr("已采用安全校正原文"),
-                self.tr(f"已更新 {updated} 行字幕原文，已跳过 {skipped} 行高风险或受保护校正，请逐行试听后确认"),
+                self.tr(f"已更新 {updated} 行，跳过 {skipped} 行待裁决、高风险或受保护的校正"),
                 duration=3500,
                 parent=self,
             )
@@ -4526,7 +4622,7 @@ class SubtitleReviewInterface(QWidget, SubtitleExportMixin):
         elif skipped:
             InfoBar.warning(
                 self.tr("高风险校正已跳过"),
-                self.tr(f"当前 {skipped} 行校正存在高风险或受保护状态，批量采纳已自动跳过，请逐行试听后确认"),
+                self.tr(f"已跳过 {skipped} 行待裁决、高风险或受保护的校正，可导入裁决或逐行确认"),
                 duration=3500,
                 parent=self,
             )

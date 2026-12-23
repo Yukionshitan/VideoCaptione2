@@ -51,6 +51,7 @@ from app.core.subtitle_processor.translation_context import (
     ProjectTranslationContext,
     normalize_glossary_language,
 )
+from app.core.subtitle_processor.semantic_review import restore_semantic_report, serialize_semantic_report
 from app.core.subtitle_processor.translation_state import (
     ProjectTranslationState,
     StateConflictError,
@@ -200,6 +201,8 @@ class ProjectService:
             "rows": self.model._data,
             "gaps": workspace.gap_records,
             "dismissed": sorted(workspace.dismissed_review_ids),
+            "semantic_review": serialize_semantic_report(workspace.semantic_report),
+            "audio_review": workspace.review_service.review_snapshot(),
             "table_dirty": workspace.dirty,
             "review_metadata_dirty": workspace.review_metadata_dirty,
             "editing_source_subtitle": workspace.editing_source_subtitle,
@@ -803,6 +806,13 @@ class ProjectService:
                 dismissed_ids=draft["dismissed"] if draft is not None else state.agent_review_dismissals,
             )
             self.model.update_all(draft["rows"] if draft is not None else data.to_json())
+            self.workspace.semantic_report = restore_semantic_report(
+                draft.get("semantic_review", state.semantic_review) if draft is not None else state.semantic_review,
+                self.model._data.values(), self.workspace.effective_target_language() or "简体中文", ctx,
+            )
+            self.workspace.review_service.restore_review_snapshot(
+                draft.get("audio_review", state.audio_review) if draft is not None else state.audio_review
+            )
         finally:
             self.workspace.replacing_project_rows = False
         if draft is not None:
@@ -947,6 +957,8 @@ class ProjectService:
                     proj_state.target_language = resolved_lang
                     self.workspace.target_language = resolved_lang
             proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
+            proj_state.semantic_review = serialize_semantic_report(self.workspace.semantic_report)
+            proj_state.audio_review = self.workspace.review_service.review_snapshot()
             is_working_copy = bool(
                 self.workspace.batch_review_file_path
                 or (publish_target and not publishing)
@@ -1088,6 +1100,8 @@ class ProjectService:
                 action="asr_review",
             )
         proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
+        proj_state.semantic_review = serialize_semantic_report(self.workspace.semantic_report)
+        proj_state.audio_review = self.workspace.review_service.review_snapshot()
         reviewed_output = self._reviewed_output_inputs if not self.workspace.editing_source_subtitle else None
         review_path = reviewed_output[0] if reviewed_output is not None else state_source
         with proj_state.saving(state_path):

@@ -39,7 +39,7 @@ from app.core.utils.logger import setup_logger
 
 logger = setup_logger("auto_glossary")
 
-AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v7"
+AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v8"
 _CONFIRMED_GLOSSARY_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)(?:（([^）]+)）)?(?:\s*(?:->|→)\s*\S+)?$")
 _PERSON_NOTE_RE = re.compile(r"人名|角色|人物|姓名|称呼")
 _SUGGESTED_SECTION_RE = re.compile(r"全片高频|统一参考")
@@ -798,9 +798,15 @@ def format_auto_glossary_prompt(entries: Sequence[Tuple[str, str, str]]) -> str:
         lines.append(f"{src_s} -> {tgt_s}{suffix}")
     if not lines:
         return ""
+    from app.core.subtitle_processor.review_delivery import name_groups
+    names = [name for src, _, note in entries if "人名" in str(note) for name in str(src).split("/")]
+    for group in name_groups(names):
+        lines.append("疑似同一人物，结合语境核对：" + " / ".join(sorted(group)))
     return (
         "【全片高频人名与术语统一参考（请跨批次严格保持译名一致；如与人工确认术语冲突则以人工确认为准）】\n"
         + "\n".join(lines)
+        + "\n遇到同音或近音人名，先结合自我介绍、相邻对话和已确认人物表判断是否同一人。"
+          "不要仅凭「さん」推断性别，称呼不确定时保留姓名，不擅自补先生或小姐。"
     )
 
 

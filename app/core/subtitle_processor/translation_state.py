@@ -312,6 +312,8 @@ class ProjectTranslationState:
     segments: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     recovered_from_backup: bool = False
     agent_review_dismissals: Set[str] = field(default_factory=set)
+    semantic_review: Dict[str, Any] = field(default_factory=dict)
+    audio_review: Dict[str, Any] = field(default_factory=dict)
     reviewed_subtitle: Dict[str, Any] = field(default_factory=dict)
     target_language: str = ""
     auto_glossary_prompt: str = ""
@@ -337,6 +339,10 @@ class ProjectTranslationState:
             payload["audio_sha256"] = self.audio_sha256
         if self.agent_review_dismissals:
             payload["agent_review_dismissals"] = sorted(self.agent_review_dismissals)
+        if self.semantic_review:
+            payload["semantic_review"] = self.semantic_review
+        if self.audio_review:
+            payload["audio_review"] = self.audio_review
         if self.reviewed_subtitle:
             payload["reviewed_subtitle"] = self.reviewed_subtitle
         if self.target_language:
@@ -405,6 +411,8 @@ class ProjectTranslationState:
             segments=migrated_segments,
             recovered_from_backup=recovered_from_backup,
             agent_review_dismissals={key for key in dismissals if isinstance(key, str)} if isinstance(dismissals, list) else set(),
+            semantic_review=data["semantic_review"] if isinstance(data.get("semantic_review"), dict) else {},
+            audio_review=data["audio_review"] if isinstance(data.get("audio_review"), dict) else {},
             reviewed_subtitle=reviewed_subtitle if isinstance(reviewed_subtitle, dict) else {},
             target_language=target_language,
             auto_glossary_prompt=str(data.get("auto_glossary_prompt") or "").strip(),

@@ -2306,7 +2306,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         if updated and skipped:
             InfoBar.warning(
                 self.tr("已采用安全校正原文"),
-                self.tr(f"已更新 {updated} 行字幕原文，已跳过 {skipped} 行高风险或受保护校正，请逐行试听后确认"),
+                self.tr(f"已更新 {updated} 行，跳过 {skipped} 行待裁决、高风险或受保护的校正"),
                 duration=3500,
                 parent=self,
             )
@@ -2320,7 +2320,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         elif skipped:
             InfoBar.warning(
                 self.tr("高风险校正已跳过"),
-                self.tr(f"当前 {skipped} 行校正存在高风险或受保护状态，批量采纳已自动跳过，请逐行试听后确认"),
+                self.tr(f"已跳过 {skipped} 行待裁决、高风险或受保护的校正，可导入裁决或逐行确认"),
                 duration=3500,
                 parent=self,
             )

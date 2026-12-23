@@ -52,7 +52,7 @@ class SubtitleEditService:
         return hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode()).digest()
 
     @contextmanager
-    def record_edit(self, *, structural=False, dismissals=()):
+    def record_edit(self, *, structural=False, dismissals=(), advisory_id=None):
         if self._recording or self.model is None or self.workspace.is_processing:
             yield
             return
@@ -65,6 +65,10 @@ class SubtitleEditService:
         }
         if dismissals:
             saved["dismissals"] = set(dismissals) - self.workspace.dismissed_review_ids
+        if advisory_id:
+            advice = self.workspace.agent_advisories[advisory_id]
+            receipt_id = f"{advice['batch_id']}/{advisory_id}"
+            saved["advice"] = (advisory_id, advice, receipt_id, self.workspace.review_receipts.get(receipt_id))
         if structural:
             saved["processing"] = deepcopy(self.workspace.snapshot_processing_rows())
             saved["gaps"] = deepcopy(self.workspace.gap_records)
@@ -76,6 +80,11 @@ class SubtitleEditService:
             after = self._row_signature()
             if before != after:
                 saved["after"] = after
+                if advisory_id:
+                    self.workspace.agent_advisories.pop(advisory_id, None)
+                    receipt = saved["advice"][3]
+                    if receipt:
+                        self.workspace.review_receipts[receipt_id] = dict(receipt, status="已采纳时间轴")
                 if structural:
                     saved["gap_after"] = deepcopy(self.workspace.gap_records)
                     saved["scan_after"] = deepcopy(self.workspace.gap_scan_rows)
@@ -92,6 +101,11 @@ class SubtitleEditService:
             self._undo.clear()
             return False
         self._undo.pop()
+        if "advice" in saved:
+            iid, advice, receipt_id, receipt = saved["advice"]
+            self.workspace.agent_advisories.setdefault(iid, advice)
+            if receipt:
+                self.workspace.review_receipts[receipt_id] = receipt
         rows = json.loads(zlib.decompress(saved["rows"]))
         previous = {row.get("segment_id"): row for row in self.model._data.values()}
         if saved.get("dismissals"):
@@ -226,6 +240,7 @@ class SubtitleEditService:
         row: int,
         split_cues: Sequence[Tuple[int, int, str]],
         *,
+        allow_retime: bool = False,
         write_guards: Optional[Dict[str, AsyncWriteGuard]] = None,
     ) -> List[int]:
         """Replace one overlong row with multiple timed split cues, with full structural undo."""
@@ -240,7 +255,7 @@ class SubtitleEditService:
             if not live_key:
                 return []
             row = int(live_key) - 1
-        if not 0 <= row < self.model.rowCount() or len(split_cues or ()) < 2:
+        if not 0 <= row < self.model.rowCount() or len(split_cues or ()) < (1 if allow_retime else 2):
             return []
         data_list = list(self.model._data.values())
         old_item = data_list[row]
@@ -286,6 +301,23 @@ class SubtitleEditService:
             self._replace_structural_rows(new_data, mapping)
             self._sync_gap_records_if_present()
         return list(range(row, row + len(new_items)))
+
+    def insert_reviewed_cues(self, cues):
+        if self.workspace.is_processing or not cues:
+            return
+        entries = list(self.model._data.items())
+        for start, end, text in cues:
+            row = dict(start_time=start, end_time=end, original_subtitle=text, translated_subtitle="",
+                       edit_origin="user_edited", review_status="pending")
+            self.workspace.ensure_row_segment_id(row)
+            entries.append((None, row))
+        entries.sort(key=lambda pair: pair[1]["start_time"])
+        with self.record_edit(structural=True):
+            self._replace_structural_rows(
+                {str(i): row for i, (_, row) in enumerate(entries, 1)},
+                {key: str(i) for i, (key, _) in enumerate(entries, 1) if key is not None},
+            )
+            self._sync_gap_records_if_present()
 
     def insert_timed_row(self, row_dict: dict) -> Tuple[int, Dict[str, str]]:
         """Insert a timed subtitle row sorted by `start_time` and broadcast row-key remapping."""

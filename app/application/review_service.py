@@ -21,6 +21,7 @@ from app.application.subtitle_edit_service import SubtitleEditService
 from app.core.bk_asr.asr_data import ASRData, ASRDataSeg
 from app.core.bk_asr.gap_review import sync_gap_records
 from app.core.bk_asr.gap_verifier import GapReviewCue
+from app.core.subtitle_processor.agent_review.models import agent_live_row_key
 from app.core.subtitle_processor.agent_reviewer import (
     AgentApplySummary,
     AgentDecisionBundle,
@@ -35,8 +36,9 @@ from app.core.subtitle_processor.review_policy import (
     review_sort_key,
 )
 from app.core.subtitle_processor.review_queue import build_review_queue
-from app.core.subtitle_processor.semantic_review import semantic_items
+from app.core.subtitle_processor.semantic_review import reconcile_audio_review, semantic_items
 from app.core.subtitle_processor.segment_identity import new_segment_id
+from app.core.subtitle_processor.translation_context import review_context_hash
 from app.core.subtitle_workspace import SubtitleWorkspace
 
 SOURCE_REVIEW_CATEGORIES = frozenset({CATEGORY_MISSING, CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT})
@@ -119,9 +121,90 @@ class ReviewService:
             ]
         return items
 
+    def review_snapshot(self):
+        ws = self.workspace
+        if not (ws.pending_audio_review or ws.agent_advisories or ws.review_receipts):
+            return {}
+        return {
+            "language": ws.effective_target_language() or "简体中文",
+            "context": review_context_hash(ws.active_project_context),
+            "pack": str(ws.last_agent_pack_dir or ""),
+            "pending": ws.pending_audio_review.copy(),
+            "receipts": ws.review_receipts.copy(),
+            "advice": {k: dict(v, pack_dir=str(v.get("pack_dir") or ""))
+                       for k, v in ws.agent_advisories.items() if v.get("manifest_item")},
+        }
+
+    def restore_review_snapshot(self, data):
+        ws = self.workspace
+        if (not isinstance(data, dict) or data.get("language") != (ws.effective_target_language() or "简体中文")
+                or data.get("context") != review_context_hash(ws.active_project_context)):
+            return
+
+        def records(name):
+            entries = data.get(name)
+            if not isinstance(entries, dict):
+                return {}
+            return {k: v for k, v in entries.items() if isinstance(k, str) and isinstance(v, dict)}
+
+        ws.review_receipts = records("receipts")
+        ws.pending_audio_review = {k: v for k, v in records("pending").items()
+                                   if v.get("batch_id") and v.get("item_id") and v.get("segment_id") == k}
+        if isinstance(data.get("pack"), str) and data["pack"]:
+            ws.last_agent_pack_dir = data["pack"]
+        for iid, adv in records("advice").items():
+            entry = adv.get("manifest_item")
+            if (isinstance(entry, dict) and entry.get("item_id") == iid and adv.get("batch_id")
+                    and adv.get("project_id") and "adoptable" in adv
+                    and isinstance(adv.get("suggestion", {}), dict)
+                    and isinstance(entry.get("alert_keys"), dict)
+                    and isinstance(entry.get("alert_ids"), list)
+                    and all(isinstance(key, str) for key in entry["alert_ids"])
+                    and all(k in entry for k in ("source", "start_ms", "end_ms", "category", "title",
+                                                  "segment_id", "current_original", "current_translation"))):
+                if adv.get("pack_dir"):
+                    ws.agent_advisories[iid] = dict(adv, pack_dir=Path(str(adv["pack_dir"])))
+                else:
+                    ws.agent_advisories[iid] = dict(adv, adoptable=False, can_unlock_adopt=False)
+
+    def dismiss_advisory(self, iid):
+        advice = self.workspace.agent_advisories.pop(iid, None)
+        if advice:
+            key = f"{advice.get('batch_id')}/{iid}"
+            if key in self.workspace.review_receipts:
+                self.workspace.review_receipts[key] = dict(self.workspace.review_receipts[key], status="已忽略")
+            self.workspace.review_metadata_dirty = True
+        return advice
+
+    def _bulk_rows(self, rows: Sequence[int]) -> Tuple[List[int], int]:
+        """Bulk adoption must not invalidate a pending audio verdict on the same proposal."""
+        pending = dict(self.workspace.pending_audio_review)
+        for advice in self.workspace.agent_advisories.values():
+            entry = advice.get("manifest_item") or {}
+            if entry.get("review_with_audio") and entry.get("segment_id"):
+                pending.setdefault(entry["segment_id"], entry)
+        if not pending:
+            return list(rows), 0
+        context_hash = review_context_hash(self.workspace.active_project_context)
+        allowed = []
+        skipped = 0
+        for index in sorted(set(rows)):
+            key = str(index + 1)
+            row = self.model._data.get(key, {})
+            sid = row.get("segment_id")
+            entry = pending.get(sid)
+            if (entry and row.get("corrected_text") and entry.get("review_context_hash") == context_hash
+                    and agent_live_row_key(self.model._data, {sid: key}, entry) == key):
+                skipped += 1
+            else:
+                allowed.append(index)
+        return allowed, skipped
+
     def adopt_corrected_rows(self, rows: Sequence[int], *, skip_high_risk: bool = False) -> int:
         if self.workspace.is_processing or self.model is None:
             return 0
+        if skip_high_risk:
+            rows, _ = self._bulk_rows(rows)
         updated = int(self.model.adopt_corrected_text(rows, skip_high_risk=skip_high_risk))
         if updated:
             self.workspace.dirty = True
@@ -130,7 +213,8 @@ class ReviewService:
     def count_bulk_adopt_skipped(self, rows: Sequence[int]) -> int:
         if self.model is None:
             return 0
-        return int(self.model.count_bulk_adopt_skipped(rows))
+        allowed, pending = self._bulk_rows(rows)
+        return pending + int(self.model.count_bulk_adopt_skipped(allowed))
 
     def reject_corrected_rows(self, rows: Sequence[int]) -> Tuple[int, int]:
         if self.workspace.is_processing or self.model is None:
@@ -263,6 +347,7 @@ class ReviewService:
         if protected_batch_ids is not None and summary.total_applied != len(protected_batch_ids):
             raise ValueError("部分建议已过期或未通过校验，整批均未修改，请重新核对")
 
+        self._resolve_linked_regions(manifest_items, bundle, summary, new_data)
         for advice in summary.advisories.values():
             advice["project_id"] = project_id
             if pack_dir is not None:
@@ -273,6 +358,27 @@ class ReviewService:
         )
         pre_snapshot = None
         if summary.total_applied:
+            mapping = summary.row_key_map
+            errors = {
+                mapping[key]: {**error, "row_key": mapping[key]}
+                for key, error in self.model._row_errors.items()
+                if key in mapping and key not in summary.resolved_error_keys
+            }
+            # A replaced row has a new evidence key. A deleted row may leave the
+            # very same verifier evidence unbound. Never clear another row by time.
+            if summary.reviewed_verifiers and self.workspace.shadow_report is not None:
+                for item in build_review_queue(
+                    new_data, row_errors=errors, shadow_report=self.workspace.shadow_report,
+                    verification_regions=self.workspace.project_service.verification_regions() or (),
+                    gap_scan_rows=remaining_gaps,
+                ):
+                    if (item.source == "verifier" and item.segment_id
+                            and summary.reviewed_verifiers.get(item.item_id) == item.segment_id):
+                        summary.dismissal_keys.add(item.dismissal_key)
+            report = reconcile_audio_review(
+                self.workspace.semantic_report, self.model._data, new_data, summary.audio_reviewed_segments,
+                summary.dismissed_item_ids, target_language, self.workspace.active_project_context,
+            )
             pre_snapshot = {
                 "project_generation": self.workspace.project_generation,
                 "model_data": deepcopy(self.model._data),
@@ -281,6 +387,10 @@ class ReviewService:
                 "gap_scan_rows": deepcopy(self.workspace.gap_scan_rows),
                 "gap_records": deepcopy(self.workspace.gap_records),
                 "dismissed_review_ids": set(self.workspace.dismissed_review_ids),
+                "semantic_report": self.workspace.semantic_report,
+                "pending_audio_review": self.workspace.pending_audio_review.copy(),
+                "review_receipts": self.workspace.review_receipts.copy(),
+                "metadata_dirty": self.workspace.review_metadata_dirty,
                 "agent_advisories": deepcopy(self.workspace.agent_advisories),
                 "dirty": self.workspace.dirty,
                 "after_rows": deepcopy(new_data),
@@ -292,14 +402,32 @@ class ReviewService:
         for iid in summary.dismissed_item_ids:
             self.workspace.agent_advisories.pop(iid, None)
 
+        answered = {d.item_id for d in bundle.decisions}
+        pending = self.workspace.pending_audio_review
+        for sid, entry in list(pending.items()):
+            if entry.get("batch_id") == bundle.batch_id and entry.get("item_id") in answered:
+                pending.pop(sid)
+                self.workspace.review_metadata_dirty = True
+        if advisories_changed:
+            self.workspace.review_metadata_dirty = True
+        entries = {m.get("item_id"): m for m in manifest_items if isinstance(m, dict)}
+        for decision in bundle.decisions:
+            iid = decision.item_id
+            if iid not in summary.dismissed_item_ids and iid not in summary.advisories:
+                continue
+            batch = (protected_batch_ids or {}).get(iid, bundle.batch_id)
+            entry = entries.get(iid, {})
+            status = "已应用" if iid in summary.dismissed_item_ids else "导入时待确认"
+            if status == "已应用" and decision.suggestion.get("kind") == "linked":
+                status = "关联已核查"
+            self.workspace.review_receipts[f"{batch}/{iid}"] = dict(
+                decision.to_dict(), batch_id=batch, audio_listened=bundle.audio_listened,
+                status=status, segment_id=entry.get("segment_id"), title=entry.get("title", iid),
+            )
+
         if summary.total_applied > 0:
+            self.workspace.semantic_report = report
             self.workspace.dismissed_review_ids.update(summary.dismissal_keys)
-            mapping = summary.row_key_map
-            errors = {
-                mapping[key]: {**error, "row_key": mapping[key]}
-                for key, error in self.model._row_errors.items()
-                if key in mapping and key not in summary.resolved_error_keys
-            }
             self.model.replace_review_rows(new_data, errors)
             self.workspace.processing_rows_remapped.emit(mapping)
             self.workspace.dirty = True
@@ -313,6 +441,39 @@ class ReviewService:
             applied_changes=summary.total_applied > 0,
             advisories_changed=advisories_changed,
         )
+
+    def _resolve_linked_regions(self, entries, bundle, summary, new_data):
+        """Only an explicit link to one verified, time-identical row can close a region."""
+        links = {d.item_id: d.suggestion.get("item_id") for d in bundle.decisions
+                 if d.confidence == "high" and d.suggestion.get("kind") == "linked"}
+        if not links or not bundle.audio_listened or not summary.total_applied:
+            return
+        targets = {d.item_id for d in bundle.decisions if d.confidence == "high"
+                   and d.action in ("replace", "keep") and d.item_id in summary.dismissed_item_ids}
+        rows = {e["item_id"]: e for e in entries if isinstance(e, dict) and e.get("item_id") in targets}
+        regions = self.workspace.project_service.verification_regions() or ()
+        before = {it.item_id: it for it in self.build_queue() if it.is_verification_region}
+        for it in build_review_queue(new_data, verification_regions=regions):
+            iid = it.item_id
+            key = links.get(iid)
+            adv = summary.advisories.get(iid)
+            if not (it.is_verification_region and isinstance(key, str) and key in rows and adv
+                    and adv.get("audio_listened") and iid in before):
+                continue
+            source = adv["manifest_item"]
+            target = rows[key]
+            if (source.get("source") != "verification_region" or not source.get("review_with_audio")
+                    or not target.get("review_with_audio") or not target.get("audio_clip")
+                    or source["alert_keys"].get(iid) != before[iid].dismissal_key):
+                continue
+            span = (target["segment_id"], it.start_ms, it.end_ms)
+            if not all(len(r.region_members) == 1 and r.region_members[0][1:4] == span for r in (before[iid], it)):
+                continue
+            summary.dismissed_item_ids.add(iid)
+            summary.dismissal_keys.update((it.dismissal_key, before[iid].dismissal_key))
+            summary.advisories.pop(iid)
+            summary.deferred_for_human -= 1
+            summary.applied_keep += 1
 
     def has_valid_agent_undo(self) -> bool:
         snap = self.workspace.agent_undo_snapshot
@@ -332,10 +493,14 @@ class ReviewService:
         snap = self.workspace.agent_undo_snapshot
         self.workspace.agent_undo_snapshot = None
         self.workspace.dismissed_review_ids = set(snap["dismissed_review_ids"])
+        self.workspace.semantic_report = snap["semantic_report"]
+        self.workspace.pending_audio_review = snap["pending_audio_review"]
+        self.workspace.review_receipts = snap["review_receipts"]
+        self.workspace.review_metadata_dirty = snap["metadata_dirty"]
+        self.workspace.agent_advisories = snap["agent_advisories"]
         self.model.replace_review_rows(snap["model_data"], snap["row_errors"])
         if snap.get("processing_rows") is not None:
             self.workspace.processing_rows_restored.emit(snap["processing_rows"])
         self.workspace.set_gap_review_state(snap["gap_records"], scan_rows=snap["gap_scan_rows"])
-        self.workspace.agent_advisories = snap["agent_advisories"]
         self.workspace.dirty = snap["dirty"]
         return True

@@ -123,6 +123,8 @@ class SubtitleWorkspace(QObject):
         self.target_language: str = ""
         self.active_project_context: Any = None
         self.last_agent_pack_dir: Optional[str] = None
+        self.pending_audio_review: dict[str, dict] = {}
+        self.review_receipts: dict[str, dict] = {}
         self.agent_session_id = uuid4().hex
         self.agent_advisories: dict[str, dict] = {}
         self.semantic_report = None
@@ -518,6 +520,8 @@ class SubtitleWorkspace(QObject):
         self.shadow_report = None
         self.dismissed_review_ids = set(dismissed_ids)
         self.last_agent_pack_dir = None
+        self.pending_audio_review.clear()
+        self.review_receipts.clear()
         self.agent_session_id = uuid4().hex
         self.agent_advisories.clear()
         self.semantic_report = None
@@ -558,7 +562,8 @@ class SubtitleWorkspace(QObject):
 
     @property
     def persistent_review_dismissals(self) -> Set[str]:
-        return {key for key in self.dismissed_review_ids if key.startswith(("heur-", "verifier:")) and "@" in key}
+        return {key for key in self.dismissed_review_ids
+                if key.startswith(("heur-", "verifier:", "semantic:", "tr-note:")) and "@" in key}
 
     def dismiss_review_item(self, item_id: str) -> None:
         if item_id and item_id not in self.dismissed_review_ids:
