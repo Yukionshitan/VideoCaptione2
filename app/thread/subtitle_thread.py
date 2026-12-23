@@ -109,6 +109,13 @@ class SubtitleThread(CancellableThread):
 
     def _set_processor(self, processor) -> None:
         self.processor = processor
+        if hasattr(processor, "set_retry_callback"):
+            processor.set_retry_callback(self._report_retry)
+
+    def _report_retry(self, message: str) -> None:
+        with self._progress_lock:
+            if not self._stopping:
+                self.progress.emit(self._last_progress, message)
 
     def _set_switching_language(self, switching: bool) -> None:
         self._switching_language = bool(switching)
@@ -190,7 +197,8 @@ class SubtitleThread(CancellableThread):
     def _begin_stage(self, asr_data, status):
         self.cancel_token.check()
         with self._progress_lock:
-            self.subtitle_length = len(asr_data.segments)
+            # Ignored rows never reach the translation/optimization callbacks.
+            self.subtitle_length = sum(seg.review_status != "ignored" for seg in asr_data.segments)
             self.finished_subtitle_length = 0
             self._completed_keys.clear()
             self._progress_status = status

@@ -7,6 +7,7 @@ Extracted from `app/core/subtitle_processor/` so core modules stay decoupled fro
 from __future__ import annotations
 
 import threading
+from time import perf_counter
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -203,15 +204,17 @@ _FIT_LABELS = {"good": "契合剧情", "possible": "可能", "unlikely": "不太
 
 def relisten_scoring_request(item, subtitle_rows: Optional[dict], idx: int = 0) -> Optional[dict]:
     """Build the context-scoring request for one relisten result from the current table rows."""
-    from app.core.bk_asr.row_retranscriber import MultiPassRowResult
+    from app.core.bk_asr.row_retranscriber import MultiPassRowResult, _is_spelling_variant_same_reading
 
     if isinstance(item, MultiPassRowResult):
         candidates = item.texts_for_context()
+        if not any(not c.matches_rejected and not c.is_looping for c in item.candidates):
+            return None
     else:
         candidates = [
             t for t in dict.fromkeys((item.whisper_text, item.qwen_text, item.recommended_text)) if t and t.strip()
         ]
-    if not candidates:
+    if not candidates or all(_is_spelling_variant_same_reading(item.current_text, t) for t in candidates):
         return None
     target_rows = list(item.source_rows) or ([item.row_index] if item.row_index >= 0 else [])
     context = review_assistant.relisten_context_for_rows(dict(subtitle_rows or {}), target_rows)
@@ -228,6 +231,7 @@ def score_relisten_results(
     stop_event: Optional[threading.Event] = None,
     progress=None,
     gloss_fn=None,
+    skip_agreed: bool = False,
 ) -> list:
     """Attach context scores (fit and Chinese gloss) to relisten results and sign them.
 
@@ -247,6 +251,13 @@ def score_relisten_results(
     results = list(results)
     requests, signatures = [], {}
     for idx, item in enumerate(results):
+        if (
+            skip_agreed
+            and isinstance(item, MultiPassRowResult)
+            and item.candidates
+            and all(c.matches_rejected for c in item.candidates)
+        ):
+            continue
         request = relisten_scoring_request(item, subtitle_rows, idx)
         if not request:
             continue
@@ -264,6 +275,7 @@ def score_relisten_results(
     if progress:
         progress(88, f"正在为 {len(requests)} 项重听候选生成中文语境参考…")
     gloss = gloss_fn or review_assistant.gloss_candidates_batch_in_chinese
+    started = perf_counter()
     gloss_by_id = gloss(
         requests,
         subtitle_config=subtitle_config,
@@ -277,6 +289,7 @@ def score_relisten_results(
         ),
     )
     by_id = {req["id"]: req for req in requests}
+    logger.info("中文参考 rows=%d elapsed=%.2fs", len(requests), perf_counter() - started)
     scored = []
     for idx, item in enumerate(results):
         request = by_id.get(str(idx))
@@ -376,7 +389,7 @@ class RelistenRescoreThread(CancellableThread):
 
 
 class MultiPassRetranscribeThread(CancellableThread):
-    """Run local multi-pass re-transcription + automatic read-only Chinese gloss in one background task."""
+    """Run local re-listening, scoring online only when explicitly requested."""
 
     progress = pyqtSignal(int, str)
     finished = pyqtSignal(list)
@@ -394,8 +407,9 @@ class MultiPassRetranscribeThread(CancellableThread):
         include_merged: bool = True,
         include_wide: bool = True,
         targets_override=None,
-        auto_chinese_gloss: bool = True,
+        auto_chinese_gloss: bool = False,
         target_language: str = "",
+        qwen_only: bool = True,
     ):
         super().__init__()
         self.media_path = media_path
@@ -405,10 +419,11 @@ class MultiPassRetranscribeThread(CancellableThread):
         self.subtitle_config = subtitle_config
         self.custom_prompt = str(custom_prompt or "")
         self.include_merged = bool(include_merged)
-        self.include_wide = bool(include_wide)
+        self.include_wide = bool(include_wide and not qwen_only)
         self.targets_override = targets_override
         self.auto_chinese_gloss = bool(auto_chinese_gloss)
         self.target_language = str(target_language or "")
+        self.qwen_only = bool(qwen_only)
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -433,21 +448,30 @@ class MultiPassRetranscribeThread(CancellableThread):
 
         try:
             logger.info(
-                "开始多路重听 rows=%d merged=%s wide=%s gloss=%s",
+                "开始%s rows=%d merged=%s wide=%s gloss=%s qwen_only=%s",
+                "千问快听" if self.qwen_only else "多路重听",
                 len(self.rows_payload),
                 self.include_merged,
                 self.include_wide,
                 self.auto_chinese_gloss,
+                self.qwen_only,
             )
             protected_terms = extract_glossary_source_terms(self.custom_prompt)
+            mp_kwargs = {
+                "progress": lambda pct, msg: self.progress.emit(
+                    min(85, int(pct * 0.85)) if self.auto_chinese_gloss else pct, msg
+                ),
+                "include_merged": self.include_merged,
+                "include_wide": self.include_wide,
+                "qwen_only": self.qwen_only,
+            }
+            if self.targets_override is not None:
+                mp_kwargs["targets_override"] = self.targets_override
             mp_results = multipass_retranscribe_rows(
                 self.media_path,
                 self.rows_payload,
                 self.transcribe_config,
-                progress=lambda pct, msg: self.progress.emit(min(85, int(pct * 0.85)), msg),
-                include_merged=self.include_merged,
-                include_wide=self.include_wide,
-                **({"targets_override": self.targets_override} if self.targets_override is not None else {}),
+                **mp_kwargs,
             )
             check_cancelled()
             if self.auto_chinese_gloss and mp_results and self.subtitle_config is not None:
@@ -459,6 +483,7 @@ class MultiPassRetranscribeThread(CancellableThread):
                     target_language=self.target_language,
                     stop_event=self._stop_event,
                     progress=self.progress.emit,
+                    skip_agreed=self.qwen_only,
                 )
             check_cancelled()
             ranked_results = [
@@ -466,13 +491,56 @@ class MultiPassRetranscribeThread(CancellableThread):
                 for item in mp_results
             ]
             logger.info(
-                "完成多路重听 items=%d decoded=%d needs_audition=%d",
+                "完成%s items=%d decoded=%d needs_audition=%d",
+                "千问快听" if self.qwen_only else "多路重听",
                 len(ranked_results),
                 sum(1 for item in ranked_results if item.decode_succeeded),
                 sum(1 for item in ranked_results if item.needs_audition),
             )
-            self.progress.emit(100, f"多路重听完成（共 {len(ranked_results)} 项）")
+            label = "千问快听完成" if self.qwen_only else "多路重听完成"
+            self.progress.emit(100, f"{label}（共 {len(ranked_results)} 项）")
             self.finished.emit(ranked_results)
+        except Exception as exc:
+            check_cancelled()
+            self.error.emit(str(exc))
+
+
+class AutoSplitCueThread(CancellableThread):
+    """Background worker that detects pauses inside one overlong cue and splits it via local ASR."""
+
+    progress = pyqtSignal(int, str)
+    finished = pyqtSignal(int, list)  # (row_index, list[(start_ms, end_ms, text)])
+    error = pyqtSignal(str)
+
+    def __init__(
+        self,
+        media_path: str,
+        row_index: int,
+        start_ms: int,
+        end_ms: int,
+        transcribe_config,
+    ):
+        super().__init__()
+        self.media_path = media_path
+        self.row_index = int(row_index)
+        self.start_ms = int(start_ms)
+        self.end_ms = int(end_ms)
+        self.transcribe_config = transcribe_config
+
+    @cancellable_run
+    def run(self):
+        from app.core.bk_asr.cue_splitter import split_overlong_cue_audio
+
+        try:
+            cues = split_overlong_cue_audio(
+                self.media_path,
+                self.start_ms,
+                self.end_ms,
+                self.transcribe_config,
+                progress=self.progress.emit,
+            )
+            check_cancelled()
+            self.finished.emit(self.row_index, cues)
         except Exception as exc:
             check_cancelled()
             self.error.emit(str(exc))

@@ -672,8 +672,8 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
             patch.object(rr, "resolve_qwen_model_dir", return_value=None),
             patch.object(rr, "_whisper_clips", side_effect=decode) as whisper,
         ):
-            rr.retranscribe_subtitle_rows(str(video), rows)
-            rr.multipass_retranscribe_rows(str(video), rows)
+            rr.retranscribe_subtitle_rows(str(video), rows, qwen_only=False)
+            rr.multipass_retranscribe_rows(str(video), rows, qwen_only=False)
         self.assertEqual(engine.call_count, 2)
         self.assertEqual(whisper.call_count, 2)
 
@@ -700,11 +700,11 @@ class FreezeAndPerformanceFixTests(unittest.TestCase):
             patch.object(rr, "resolve_qwen_model_dir", return_value=None),
         ):
             with self.assertRaisesRegex(RuntimeError, "未检测到可用的本地重听模型"):
-                rr.retranscribe_subtitle_rows(str(video), rows)
+                rr.retranscribe_subtitle_rows(str(video), rows, qwen_only=False)
             self.assertEqual(len(extracted), 1)
             extracted.clear()
             with self.assertRaisesRegex(RuntimeError, "未检测到可用的本地重听模型"):
-                rr.multipass_retranscribe_rows(str(video), rows)
+                rr.multipass_retranscribe_rows(str(video), rows, qwen_only=False)
             self.assertEqual(len(extracted), 1)
 
     def test_probe_agent_cli_runs_version_once_and_failure_hint_keeps_path_and_detail(self):

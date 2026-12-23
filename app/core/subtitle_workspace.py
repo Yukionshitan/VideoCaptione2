@@ -9,6 +9,7 @@ from uuid import uuid4
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from app.core.bk_asr.asr_data import compute_row_content_hash
+from app.core.entities import SubtitleConfig
 from app.core.subtitle_processor.segment_identity import new_segment_id
 from app.core.subtitle_processor.translation_context import with_auto_glossary
 
@@ -116,6 +117,7 @@ class SubtitleWorkspace(QObject):
         self.publish_output_path: Optional[str] = None
         self.batch_review_layout: Optional[str] = None
         self.batch_review_file_path: Optional[str] = None
+        self.batch_review_config: Optional[SubtitleConfig] = None
         self.base_prompt_text: str = ""
         self.auto_glossary_prompt: str = ""
         self.target_language: str = ""

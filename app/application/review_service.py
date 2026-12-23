@@ -241,6 +241,7 @@ class ReviewService:
         auto_apply_confidences: Sequence[str] = ("high",),
         allow_destructive_on_user_edited: bool = False,
         allow_protected_semantic: bool = False,
+        protected_batch_ids: Optional[Dict[str, str]] = None,
     ) -> AgentApplyOutcome:
         """Apply an `AgentDecisionBundle` through `SubtitleWorkspace` with full undo snapshot."""
         new_data, remaining_gaps, updated_gap_records, summary = apply_agent_decisions_to_model_data(
@@ -256,7 +257,11 @@ class ReviewService:
             auto_apply_confidences=auto_apply_confidences,
             allow_destructive_on_user_edited=allow_destructive_on_user_edited,
             allow_protected_semantic=allow_protected_semantic,
+            **({"batch_ids": protected_batch_ids} if protected_batch_ids is not None else {}),
         )
+        # Stage all protected decisions on the same copy. No partial commit or lost undo.
+        if protected_batch_ids is not None and summary.total_applied != len(protected_batch_ids):
+            raise ValueError("部分建议已过期或未通过校验，整批均未修改，请重新核对")
 
         for advice in summary.advisories.values():
             advice["project_id"] = project_id

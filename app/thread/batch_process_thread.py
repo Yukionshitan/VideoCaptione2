@@ -420,6 +420,9 @@ class BatchProcessThread(QThread):
         self._release_task_lane(batch_task, generation=generation)
         if result and isinstance(result[0], TranscribeTask):
             batch_task.subtitle_output_path = result[0].output_path
+        elif batch_task.task_type == BatchTaskType.SUBTITLE and len(result) == 2:
+            # SubtitleThread returns the actual path chosen under the project lock.
+            batch_task.subtitle_output_path = result[1]
         elif result and isinstance(result[0], SynthesisTask):
             batch_task.video_output_path = result[0].output_path
         batch_task.status = BatchTaskStatus.COMPLETED
@@ -586,12 +589,14 @@ class BatchProcessThread(QThread):
             self._release_task_lane(batch_task, generation=generation)
             return
         batch_task.subtitle_output_path = subtitle_path
-        stale = self._find_remaining_untranslated_rows(batch_task, subtitle_path, include_missing=False)
-        if stale:
+        remaining = self._find_remaining_untranslated_rows(
+            batch_task, subtitle_path, include_missing=self._review_before_synthesis(batch_task),
+        )
+        if remaining:
             prev_thread = batch_task.current_thread
             if self._accept_stage_end(batch_task, generation):
                 self._merge_skipped_rows(batch_task, getattr(prev_thread, "skipped_items", ()) or ())
-                self._pause_for_translation_review(batch_task, stale, generation=generation)
+                self._pause_for_translation_review(batch_task, remaining, generation=generation)
             return
         self._publish_staged_soft_subtitle(
             batch_task, video_path, subtitle_path, subtitle_config=batch_task.subtitle_config,
@@ -763,6 +768,7 @@ class BatchProcessThread(QThread):
                     logger.exception("恢复已发布字幕文件失败：%s", path)
 
         def write_outputs():
+            state.check_reviewed_source(source, src)
             asr_data = ASRData.from_subtitle_file(str(src), include_ignored=True)
             if src.suffix.lower() == ".srt" and asr_data.file_layout is None:
                 _restore_srt_orientation(asr_data, state)
@@ -779,6 +785,7 @@ class BatchProcessThread(QThread):
                         snapshots[path] = snapshot_file(path)
                 asr_data.save(save_path=str(output), ass_style=style_str, layout=output_layout)
                 published.append(output)
+            state.check_reviewed_source(source, src)
             return asr_data
 
         if include_primary:
@@ -837,13 +844,14 @@ class BatchProcessThread(QThread):
             else bool(cfg.need_translate.value)
         )
         batch_task.stale_rows = []
+        source = batch_task.source_subtitle_path or subtitle_path
+        state, _ = ProjectTranslationState.load(source, batch_task.file_path)
+        state.check_reviewed_source(Path(source), Path(subtitle_path))
         if not BatchProcessThread._exports_translated_output(batch_task, sub_cfg):
             return []
         asr_data = ASRData.from_subtitle_file(subtitle_path, include_ignored=True)
         if not asr_data.segments and batch_task.untranslated_rows:
             raise ValueError(f"待补翻字幕中没有可识别的字幕行：{subtitle_path}")
-        source = batch_task.source_subtitle_path or subtitle_path
-        state, _ = ProjectTranslationState.load(source, batch_task.file_path)
         if Path(subtitle_path).suffix.lower() == ".srt" and asr_data.file_layout is None:
             _restore_srt_orientation(asr_data, state)
         state.restore_into_segments(asr_data.segments)
@@ -1056,18 +1064,15 @@ class BatchProcessThread(QThread):
             batch_task.subtitle_config = subtitle_config
 
         exports_translated = self._exports_translated_output(batch_task, subtitle_config)
-        stale_keys = (
-            self._find_remaining_untranslated_rows(batch_task, subtitle_path, include_missing=False)
-            if exports_translated and subtitle_path and Path(subtitle_path).is_file()
+        review_missing = self._review_before_synthesis(batch_task) and exports_translated
+        remaining = (
+            self._find_remaining_untranslated_rows(batch_task, subtitle_path, include_missing=review_missing)
+            if subtitle_path and Path(subtitle_path).is_file()
             else []
         )
-        blocking_missing = (
-            missing_keys
-            if self._review_before_synthesis(batch_task) and exports_translated
-            else []
-        )
+        blocking_missing = missing_keys if review_missing else []
         blocking_rows = sorted(
-            set(blocking_missing) | set(stale_keys),
+            set(blocking_missing) | set(remaining),
             key=lambda k: (int(k) if k.isdigit() else 0, k),
         )
         if blocking_rows:

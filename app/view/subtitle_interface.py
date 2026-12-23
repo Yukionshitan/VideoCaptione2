@@ -734,7 +734,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
         self.retranscribe_button = TransparentPushButton(FIF.MICROPHONE, self.tr("重听"), self.command_bar)
         self.retranscribe_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.retranscribe_button, 12)
-        self.retranscribe_button.setToolTip(self.tr("使用本地双模型（Whisper + Qwen3-ASR）重新识别选中行原声"))
+        self.retranscribe_button.setToolTip(self.tr("默认只用千问重听选中行，可手动切换 Whisper 或深度双模"))
         self.retranscribe_button.clicked.connect(lambda: self.retranscribe_selected_rows())
         if self._delegate_review_to_parent:
             self.retranscribe_button.hide()
@@ -1288,6 +1288,11 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
             )
             return
         self._commit_subtitle_editor()
+        try:
+            self.project_service.check_loaded_subtitle_inputs(self.subtitle_path)
+        except (StateConflictError, OSError) as error:
+            InfoBar.error(self.tr("无法开始处理"), str(error), duration=5000, parent=self)
+            return
         self.workspace.editing_source_subtitle = False
         self._clear_confirm_state()
         self._clear_failure_state(clear_skips=False)
@@ -1520,7 +1525,10 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
             self._update_prompt_button_style()
         if output_path:
             self.workspace.work_output_path = output_path
-            self.workspace.publish_output_path = self.project_service.resolve_save_target(publish=True) or output_path
+            if not getattr(self.task, "stage_for_review", False) and Path(output_path).suffix.lower() == ".srt":
+                self.workspace.publish_output_path = output_path
+            else:
+                self.workspace.publish_output_path = self.project_service.resolve_save_target(publish=True) or output_path
         task_cfg = getattr(self.task, "subtitle_config", None)
         if task_cfg is not None and getattr(task_cfg, "need_translate", False) and getattr(task_cfg, "target_language", None):
             lang_val = task_cfg.target_language
@@ -2264,7 +2272,7 @@ class SubtitleInterface(QWidget, SubtitleExportMixin):
             self.retranscribe_selected_rows([row])
 
     def retranscribe_selected_rows(self, rows=None):
-        """使用本地双模型（Faster-Whisper + Qwen3-ASR）重听并对比替换选中行原文"""
+        """使用本地千问快听，按需对比和替换选中行原文"""
         if self.is_processing or not self.model._data:
             return
         self._commit_subtitle_editor()

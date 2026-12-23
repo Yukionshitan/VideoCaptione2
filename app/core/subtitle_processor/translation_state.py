@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -24,6 +25,7 @@ from app.core.bk_asr.asr_data import (
     compute_basis_status,
     compute_basis_text_hash,
     compute_row_content_hash,
+    reserve_srt_output,
     translation_review_note,
 )
 from app.core.subtitle_processor.segment_identity import (
@@ -32,7 +34,7 @@ from app.core.subtitle_processor.segment_identity import (
     apply_recovered_identities,
     ensure_segment_ids,
 )
-from app.core.utils.atomic_io import atomic_write_json as _atomic_write_json
+from app.core.utils.atomic_io import atomic_write_json as _atomic_write_json, snapshot_file
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("translation_state")
@@ -490,6 +492,46 @@ class ProjectTranslationState:
             if saved == target and target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() != digest:
                 raise StateConflictError(f"字幕已被外部修改，请打开该文件核对，或另存到其他位置：{target}")
 
+    def check_reviewed_source(self, source: Path, output: Path) -> None:
+        """Do not resume a saved draft against a different version of its original."""
+        digest = self.reviewed_subtitle.get("source_sha256")
+        if not digest or source.resolve() == output.resolve():
+            return
+        if output.resolve() in {path for path, _ in self.recorded_outputs().values()}:
+            if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                raise StateConflictError("源字幕已被修改，请重新打开字幕并核对后再继续")
+
+    def prepare_subtitle_output(
+        self, requested: Path, source: Path, canonical: Path, snapshots: dict, *, draft: bool,
+        explicit_export: bool = False,
+    ) -> Path:
+        """Under the project lock, claim a new SRT or validate a previously owned one."""
+        target = requested.parent.resolve() / requested.name
+        if target != source and target.suffix.lower() == ".srt" and not explicit_export:
+            outputs = self.recorded_outputs()
+            owned = {path for path, _ in outputs.values()}
+            # A fresh task starts from the default name even after a collision
+            # previously sent this project's output to a numbered sibling.
+            saved = outputs.get("draft" if draft else "published")
+            if saved:
+                previous = saved[0]
+                if (previous.parent == target.parent and previous.suffix.lower() == ".srt"
+                        and re.fullmatch(re.escape(target.stem) + r" \(\d+\)", previous.stem, re.IGNORECASE)
+                        and canonical.is_file() and self.reviewed_subtitle.get("source_sha256")
+                        == hashlib.sha256(canonical.read_bytes()).hexdigest()):
+                    target = previous
+            if (target not in owned or target in (source, canonical) or target.is_symlink()
+                    or not target.is_file() or Path(str(target) + ".layout.json").is_symlink()):
+                target = reserve_srt_output(target, (source, canonical))
+                # Record the reservation before another snapshot operation can fail.
+                snapshots[target] = None
+        if target != source and target not in snapshots:
+            self.check_output_unchanged(target)
+        for path in ASRData.output_files(target):
+            if path not in snapshots:
+                snapshots[path] = snapshot_file(path)
+        return target
+
     def output_status(self, path) -> str:
         if not path:
             return ""
@@ -881,11 +923,11 @@ class ProjectTranslationState:
                     basis_text_hash=basis_hash,
                     corrected_text=seg.corrected_text,
                 )
-                if seg.basis_status == BASIS_STATUS_MISMATCH and computed_basis_status in (
-                    BASIS_STATUS_SOURCE_CHANGED,
-                    BASIS_STATUS_MISMATCH,
+                if (seg.translated_text or "").strip() and seg.basis_status in (
+                    BASIS_STATUS_SOURCE_CHANGED, BASIS_STATUS_MISMATCH,
                 ):
-                    basis_status = BASIS_STATUS_MISMATCH
+                    # A metadata save cannot validate a retained historical translation.
+                    basis_status = seg.basis_status
                 else:
                     basis_status = computed_basis_status
 

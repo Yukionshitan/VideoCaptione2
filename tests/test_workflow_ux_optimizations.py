@@ -316,7 +316,7 @@ class ChecklistMultiSelectTests(_IsolatedUXCase):
         self.assertEqual(export_kwargs["selected_rows"], [0, 1])
         with patch.object(review, "retranscribe_selected_rows") as mock_relisten:
             review.batch_retranscribe_rows()
-            mock_relisten.assert_called_once_with([0, 1], multipass_mode=True, auto_chinese_gloss=True)
+            mock_relisten.assert_called_once_with([0, 1], multipass_mode=True, auto_chinese_gloss=False)
 
         # Batch adopt ONLY the 2 selected corrections -> row 3's correction remains untouched!
         with patch("app.view.subtitle_review_interface.InfoBar.success"):
@@ -362,7 +362,7 @@ class ChecklistMultiSelectTests(_IsolatedUXCase):
             self.assertEqual({item.gap_id for item in pack.items if item.gap_id}, {gaps[0].gap_id})
             with patch.object(review, "retranscribe_selected_rows") as relisten:
                 review.batch_retranscribe_rows()
-                relisten.assert_called_once_with([0], multipass_mode=True, auto_chinese_gloss=True)
+                relisten.assert_called_once_with([0], multipass_mode=True, auto_chinese_gloss=False)
 
             self._select_queue_rows(review.queue_table, gap_rows)
             export = review._build_agent_export_kwargs()
@@ -708,7 +708,7 @@ class BatchRelistenPersistenceTests(_IsolatedUXCase):
             mp0 = self._make_mp(0, 1000, 2500, "雨の刃", "破滅の刃", "破灭之刃")
             mp1 = self._make_mp(1, 3000, 4500, "前回", "全巻", "全卷")
             # Seed cache with row 0 only
-            self.assertEqual(review.project_service.save_relisten_results([mp0], mode="multipass", media_path=str(video)), 1)
+            self.assertEqual(review.project_service.save_relisten_results([mp0], mode="qwen_fast_v1", media_path=str(video)), 1)
 
             seen_payloads = []
 
@@ -890,11 +890,11 @@ class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
             self.assertFalse(dlg.prio_medium_cb.isChecked())
             observed["initial"] = dlg.selected_rows()
 
-            # Row 0 is cached, row 1 is uncached -> toggling "仅选未缓存行" keeps only [1]
-            dlg.skip_cached_cb.setChecked(True)
-            observed["uncached_only"] = dlg.selected_rows()
+            # Both are text-only issues. Manual selection still overrides the default.
+            self.assertTrue(dlg.skip_cached_cb.isChecked())
+            self.assertEqual(dlg.selected_rows(), [])
             dlg.skip_cached_cb.setChecked(False)
-            self.assertEqual(dlg.selected_rows(), [0, 1])
+            self.assertEqual(dlg.selected_rows(), [])
 
             # Cross-category check: switching to ASR + 高优先 yields [2, 4] (row 2 IS ASR high)
             dlg.cat_translation_cb.setChecked(False)
@@ -905,15 +905,14 @@ class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
             dlg.cat_translation_cb.setChecked(True)
             observed["both_high"] = dlg.selected_rows()
 
-            # Switch back to 译文与校正 + 高优先 + 中优先, then manually uncheck row 3
             dlg.cat_asr_cb.setChecked(False)
             dlg.prio_medium_cb.setChecked(True)
+            self.assertEqual(dlg.selected_rows(), [2])
+            dlg._select_all_visible()
             self.assertEqual(dlg.selected_rows(), [0, 1, 2, 3])
             vis_idx_of_3 = next(i for i, c in enumerate(dlg._visible_rows) if c.row_index == 3)
             dlg.table.item(vis_idx_of_3, 0).setCheckState(Qt.Unchecked)
             observed["after_manual_uncheck"] = dlg.selected_rows()
-
-            # Narrow back to 译文与校正 + 高优先 -> returns [0, 1]
             dlg.prio_medium_cb.setChecked(False)
             return 1  # QDialog.Accepted
 
@@ -922,12 +921,11 @@ class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
             patch.object(review, "retranscribe_selected_rows") as mock_relisten,
         ):
             review.batch_relisten_button.click()
-            mock_relisten.assert_called_once_with([0, 1], multipass_mode=True, auto_chinese_gloss=True)
+            mock_relisten.assert_called_once_with([0, 1], multipass_mode=True, auto_chinese_gloss=False)
 
-        self.assertEqual(observed["initial"], [0, 1])
-        self.assertEqual(observed["uncached_only"], [1])
-        self.assertEqual(observed["asr_high"], [2, 4])
-        self.assertEqual(observed["both_high"], [0, 1, 2, 4])
+        self.assertEqual(observed["initial"], [])
+        self.assertEqual(observed["asr_high"], [2])
+        self.assertEqual(observed["both_high"], [2])
         self.assertEqual(observed["after_manual_uncheck"], [0, 1, 2])
 
     def test_batch_relisten_removes_15_row_cap_and_honors_preselection_mode(self):
@@ -955,7 +953,7 @@ class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
         self.assertEqual(review.batch_relisten_queue_btn.text(), "批量重听 (20)")
         with patch.object(review, "retranscribe_selected_rows") as mock_relisten:
             review.retranscribe_selected_queue_items()
-            mock_relisten.assert_called_once_with(list(range(20)), multipass_mode=True, auto_chinese_gloss=True)
+            mock_relisten.assert_called_once_with(list(range(20)), multipass_mode=True, auto_chinese_gloss=False)
 
         # 2. Multi-selecting 3 specific rows and clicking top "批量重听" defaults to preselected-only mode
         sel_model = review.queue_table.selectionModel()
@@ -972,6 +970,8 @@ class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
             seen["preselected"] = dlg.selected_rows()
             # Unchecking preselected-only unlocks full 20-row scope
             dlg.preselected_only_cb.setChecked(False)
+            self.assertEqual(dlg.selected_rows(), [])
+            dlg._select_all_visible()
             seen["full_scope"] = dlg.selected_rows()
             return 1
 
@@ -980,7 +980,7 @@ class BatchRelistenScopeSelectionTests(_IsolatedUXCase):
             patch.object(review, "retranscribe_selected_rows") as mock_relisten,
         ):
             review.batch_relisten_button.click()
-            mock_relisten.assert_called_once_with(list(range(20)), multipass_mode=True, auto_chinese_gloss=True)
+            mock_relisten.assert_called_once_with(list(range(20)), multipass_mode=True, auto_chinese_gloss=False)
 
         self.assertEqual(seen["preselected"], [2, 7, 18])
         self.assertEqual(seen["full_scope"], list(range(20)))
@@ -1233,8 +1233,8 @@ class ChineseGlossReuseTests(unittest.TestCase):
             mp0 = BatchRelistenPersistenceTests._make_mp(0, 1000, 2000, "雨の刃", "破滅の刃", "破灭之刃")
             mp1 = BatchRelistenPersistenceTests._make_mp(1, 3000, 4000, "旧文", "新候補", "新候选")
             cache = {
-                f"multipass|{relisten_span_key(1000, 2000, '雨の刃')}": mp0,
-                f"multipass|{relisten_span_key(3000, 4000, '旧文')}": mp1,
+                f"qwen_fast_v1|{relisten_span_key(1000, 2000, '雨の刃')}": mp0,
+                f"qwen_fast_v1|{relisten_span_key(3000, 4000, '旧文')}": mp1,
             }
 
             def _drive_dialog_partial(dlg: RowRetranscribeDialog):
@@ -1467,7 +1467,8 @@ class ChineseGlossReuseTests(unittest.TestCase):
         scope_dlg = BatchRelistenScopeDialog(cands, initial_filter="translation", initial_high_only=True)
         self._widgets.append(scope_dlg)
         self.assertEqual(scope_dlg.findChildren(PrimaryPushButton), [scope_dlg.start_btn])
-        self.assertEqual(scope_dlg.selected_rows(), [0])
+        self.assertTrue(scope_dlg.skip_cached_cb.isChecked())
+        self.assertEqual(scope_dlg.selected_rows(), [])
         self.assertTrue(scope_dlg.select_all_scope_btn.isEnabled())
         scope_dlg.select_all_scope_btn.click()
         self.assertEqual(scope_dlg.selected_rows(), [0, 1, 2])

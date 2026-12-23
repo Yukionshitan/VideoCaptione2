@@ -135,8 +135,9 @@ class ReviewDialogCoordinator(QObject):
         self,
         rows: Sequence[int],
         *,
-        multipass_mode: bool = False,
-        auto_chinese_gloss: bool = True,
+        multipass_mode: bool = True,
+        auto_chinese_gloss: bool = False,
+        deep_whisper: bool = False,
     ) -> RetranscribeDialogOutcome:
         """Run `RowRetranscribeDialog` and apply accepted replacements via `SubtitleEditService`."""
         model = self.workspace.model
@@ -206,6 +207,7 @@ class ReviewDialogCoordinator(QObject):
             custom_prompt=self.workspace.custom_prompt_text or cfg.custom_prompt_text.value,
             multipass_mode=multipass_mode,
             auto_chinese_gloss=auto_chinese_gloss,
+            deep_whisper=deep_whisper,
             target_language=target_lang,
             cached_results=cached_results,
             verification_spans=verification_spans,

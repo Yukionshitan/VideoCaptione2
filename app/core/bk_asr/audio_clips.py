@@ -90,6 +90,31 @@ def normalize_pcm16_bounded(
     return pcm
 
 
+def boost_pcm16_in_memory(
+    pcm: array,
+    *,
+    target_rms_db: float = -20.0,
+    max_gain: float = 10.0,
+    peak_ceiling: int = 28000,
+    min_gain_to_apply: float = 1.15,
+) -> array:
+    """Fast in-memory loudness boost for quiet PCM16 clips without spawning FFmpeg."""
+    if not pcm:
+        return pcm
+    energy = sum(map(mul, pcm, pcm))
+    if energy <= 0:
+        return pcm
+    rms = math.sqrt(energy / len(pcm))
+    target_rms = 32768.0 * (10.0 ** (target_rms_db / 20.0))
+    peak = max(map(abs, pcm))
+    if peak <= 0 or rms <= 0:
+        return pcm
+    gain = min(max_gain, target_rms / rms, peak_ceiling / peak)
+    if gain <= min_gain_to_apply:
+        return pcm
+    return array("h", (max(-32768, min(32767, round(x * gain))) for x in pcm))
+
+
 def voiced_frame_ratio(sorted_energies, sample_rate=16000, *, floor_db=None):
     if not sorted_energies:
         return 0.0

@@ -59,6 +59,7 @@ def apply_agent_decisions_to_model_data(
     auto_apply_confidences: Sequence[str] = ("high",),
     allow_destructive_on_user_edited: bool = False,
     allow_protected_semantic: bool = False,
+    batch_ids: Optional[Dict[str, str]] = None,
 ) -> Tuple[dict, List[Any], List[dict], AgentApplySummary]:
     """Apply only decisions whose original evidence still matches the live model."""
     working_data = deepcopy(model_data)
@@ -90,7 +91,7 @@ def apply_agent_decisions_to_model_data(
     dismissal_keys = {
         iid: agent_dismissal_key(
             entry.get("alert_keys", {}).get(iid) or (current_alert_keys or {}).get(iid) or iid,
-            decision_bundle.batch_id,
+            (batch_ids or {}).get(entry['item_id'], decision_bundle.batch_id),
         )
         for entry in manifest_by_id.values()
         for iid in {entry["item_id"], *(entry.get("alert_ids") or ())}
@@ -104,7 +105,7 @@ def apply_agent_decisions_to_model_data(
 
         if (
             dismissal_keys[dec.item_id] in dismissed
-            or agent_dismissal_key(dec.item_id, decision_bundle.batch_id) in dismissed
+            or agent_dismissal_key(dec.item_id, (batch_ids or {}).get(dec.item_id, decision_bundle.batch_id)) in dismissed
             or dec.item_id in summary.dismissed_item_ids
         ):
             summary.skipped_stale += 1

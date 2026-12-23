@@ -16,6 +16,7 @@ from app.core.utils.atomic_io import atomic_write_json
 from openai import OpenAI
 
 from app.core.bk_asr.gap_verifier import is_non_dialogue_stage_tag
+from app.core.bk_asr.row_retranscriber import RELISTEN_DISPLAY_MODES
 from app.core.bk_asr.row_retranscriber import MultiPassRowResult, long_span_dialogue, relisten_span_key
 from app.core.subtitle_processor.agent_review.models import is_row_protected_from_agent
 from app.core.subtitle_processor.rate_limit import (
@@ -33,7 +34,7 @@ from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 
 logger = setup_logger("semantic_review")
-SEMANTIC_REVIEW_VERSION = "semantic-v4"
+SEMANTIC_REVIEW_VERSION = "semantic-v5"
 RARE_HITS = 3
 BATCH_ROWS = 100
 BATCH_CHARS = 8000
@@ -119,7 +120,7 @@ def original_dialogue(row, cache):
         return ""
     start, end = row["start_time"], row["end_time"]
     key = relisten_span_key(start, end, original)
-    for mode in ("multipass", "single_boost", "single"):
+    for mode in RELISTEN_DISPLAY_MODES:
         hit = cache.get(f"{mode}|{key}")
         if not hit:
             continue
@@ -154,6 +155,7 @@ def semantic_items(report, model_data, language, dismissed, *, context=...):
             official_text=row.get("original_subtitle") or "", translated_text=row.get("translated_subtitle") or "",
             candidate_a_label="重听候选，需核对原声", candidate_a_text=f.reading,
             review_context_hash=report.context_hash,
+            text_only_issue=set(f.title.split(" / ")) <= {_LABELS["translation"], _LABELS["kana"]},
             dismissal_key=key, is_dismissed=key in dismissed or item_id in dismissed,
         ))
     return result

@@ -20,8 +20,8 @@ from typing import Any
 from .asr_data import ASRDataSeg
 from .hallucination_phrases import normalize
 
-# v8: rebalance attached kana tails and extend short cues into free time.
-REFINER_VERSION = "ja-refiner-v8"
+# v9: heal mid-word kanji compound chops (関|係, 反|応) and geminate adverb chops (ゆっく|り).
+REFINER_VERSION = "ja-refiner-v9"
 
 _TERMINAL_PUNCT = re.compile(r"(?:[。！？?!…]|\.{2,})$")
 _COMMA_PUNCT = re.compile(r"[、，,]$")
@@ -102,6 +102,10 @@ _KANJI_ONLY_FRAGMENT_RE = re.compile(r"^[一-龥々]{2,4}$")
 _RENYOKEI_SURU_FRAGMENT_RE = re.compile(r"^[一-龥々ァ-ヺ]{2,3}し$")
 _INCOMPLETE_CASE_PARTICLE_END_RE = re.compile(r"[一-龥々ァ-ヺぁ-ゖー][をのがにへ]$")
 _RENYOKEI_SURU_END_RE = re.compile(r"[一-龥々]{2,4}し$")
+_MIDWORD_KANJI_LEFT_RE = re.compile(r"[ぁ-ゖ][一-龥々]$")
+_MIDWORD_KANJI_RIGHT_RE = re.compile(r"^[一-龥々](?:です|ます|ない|な|だ|し|て|た|れ|る|が|を|に|は|で|の|と|も|か)")
+_STANDALONE_SINGLE_KANJI = frozenset("私僕俺君誰何今前上下中外内方時日年皆気事物所訳為話見来行出手目口顔声心音人")
+_MIDWORD_GEMINATE_LEFT_RE = re.compile(r"[ぁ-ゖ]っ[くかきこち]$")
 _INTERJECTION_START_RE = re.compile(
     r"^(?:あ[、。！？?!\s]|え[、。！？?!\s]|う[、。！？?!\s]|お[、。！？?!\s]|はい[、。！？?!\s]|いや[、。！？?!\s])"
 )
@@ -199,6 +203,28 @@ def _map_cues_to_words(
     return mapped
 
 
+def _is_midword_chop(prev_text: str, cur_text: str) -> bool:
+    """True when ASR chopped a katakana/ASCII word, 2-kanji compound, or geminate adverb mid-word."""
+    p = prev_text.strip()
+    c = cur_text.strip()
+    if not p or not c:
+        return False
+    if (
+        (re.search(r"[ァ-ヺー]$", p) and re.match(r"^[ァ-ヺー]", c))
+        or (re.search(r"[A-Za-z0-9]$", p) and re.match(r"^[A-Za-z0-9]", c))
+    ):
+        return True
+    if _MIDWORD_GEMINATE_LEFT_RE.search(p) and c.startswith("り"):
+        return True
+    if (
+        _MIDWORD_KANJI_LEFT_RE.search(p)
+        and p[-1] not in _STANDALONE_SINGLE_KANJI
+        and _MIDWORD_KANJI_RIGHT_RE.match(c)
+    ):
+        return True
+    return False
+
+
 def _attached_tail(text: str) -> bool:
     return bool(re.fullmatch(r"(?:る(?:ので|の|から)?|か|ので|ね)[。！？?!…]?", text.strip()))
 
@@ -262,11 +288,26 @@ def _is_orphaned_fragment(
     ):
         return True
     cur_dur = cur.end_time - cur.start_time
-    # Heal mid-word Katakana/ASCII chops (e.g. `...さんとのコ` | `ラボ` -> `...コラボ`).
+    # Heal mid-word Katakana/ASCII chops (e.g. `...さんとのコ` | `ラボ` -> `...コラボ`),
+    # geminate adverb chops (`ゆっく` | `り動かして`), and split 2-Kanji compounds (`すごい反` | `応ですね`, `...は関` | `係ないしなあ`).
     if (
         (re.search(r"[ァ-ヺー]$", prev_text) and re.match(r"^[ァ-ヺー]", cur_text))
         or (re.search(r"[A-Za-z0-9]$", prev_text) and re.match(r"^[A-Za-z0-9]", cur_text))
     ) and len(cur_norm) <= 4:
+        return True
+    word_gap_ms = (
+        (cur_words[0].start_ms - prev_words[-1].end_ms)
+        if (prev_words and cur_words)
+        else gap_ms
+    )
+    if word_gap_ms <= 150 and (
+        (_MIDWORD_GEMINATE_LEFT_RE.search(prev_text) and cur_text.startswith("り"))
+        or (
+            _MIDWORD_KANJI_LEFT_RE.search(prev_text)
+            and prev_text[-1] not in _STANDALONE_SINGLE_KANJI
+            and _MIDWORD_KANJI_RIGHT_RE.match(cur_text)
+        )
+    ):
         return True
     if len(cur_norm) <= 3 and cur_dur < 500:
         return True
@@ -276,11 +317,6 @@ def _is_orphaned_fragment(
     combined_dur_ms = cur.end_time - (group_start_ms if group_start_ms is not None else prev.start_time)
     if group_len >= 3 or combined_norm_len > max_chars or combined_dur_ms > 6000:
         return False
-    word_gap_ms = (
-        (cur_words[0].start_ms - prev_words[-1].end_ms)
-        if (prev_words and cur_words)
-        else gap_ms
-    )
     # 1. Single-Kanji orphaned tail (e.g. 京都デベル | 京)
     if (
         len(cur_norm) == 1
@@ -744,8 +780,7 @@ class JapaneseSegmentRefiner:
                     flags.append("rebalance_attached_tail")
             new_cues = _render_original_parts(original_text, parts)
             has_midword_chop = len(orig_cues) > 1 and any(
-                (re.search(r"[ァ-ヺー]$", a.text.strip()) and re.match(r"^[ァ-ヺー]", b.text.strip()))
-                or (re.search(r"[A-Za-z0-9]$", a.text.strip()) and re.match(r"^[A-Za-z0-9]", b.text.strip()))
+                _is_midword_chop(a.text, b.text)
                 for a, b in zip(orig_cues, orig_cues[1:])
             )
             width_limit = max(self.max_chars, max(len(normalize(c.text)) for c in orig_cues)) + (

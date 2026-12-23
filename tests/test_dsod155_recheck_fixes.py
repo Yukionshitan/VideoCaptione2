@@ -408,7 +408,7 @@ class RelistenDialogRescoreTests(unittest.TestCase):
         seen = []
         active_rows = self.ROWS if rows is None else rows
         first = active_rows["1"]
-        key = "multipass|" + relisten_span_key(first["start_time"], first["end_time"], first["original_subtitle"])
+        key = "qwen_fast_v1|" + relisten_span_key(first["start_time"], first["end_time"], first["original_subtitle"])
         with patch("app.core.bk_asr.row_retranscriber.multipass_retranscribe_rows") as decode, patch(
             "app.core.subtitle_processor.review_assistant.gloss_candidates_batch_in_chinese", side_effect=gloss,
         ):

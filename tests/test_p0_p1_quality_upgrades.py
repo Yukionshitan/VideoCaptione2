@@ -692,7 +692,7 @@ class P1APhoneticGuardL3AndAdoptTests(unittest.TestCase):
 
 class P1BJapaneseFragmentRefinerTests(unittest.TestCase):
     def test_merges_start_target_fragments_and_preserves_exact_word_lineage(self):
-        self.assertEqual(REFINER_VERSION, "ja-refiner-v8")
+        self.assertEqual(REFINER_VERSION, "ja-refiner-v9")
         refiner = JapaneseSegmentRefiner(max_chars=30)
         cues = [
             ASRDataSeg("京都デベル", 482680, 484720),

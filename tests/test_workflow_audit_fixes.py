@@ -211,7 +211,11 @@ class SoftSubtitlePublishTimingTests(_IsolatedAuditCase):
                 # Only clicking "确认字幕并完成" publishes the reviewed SRT beside the video
                 with patch("app.view.subtitle_review_interface.InfoBar.success"):
                     review.confirm_and_proceed_to_synthesis()
-                published_text = existing_srt.read_text(encoding="utf-8")
+                self.assertIn("原有的正式字幕", existing_srt.read_text(encoding="utf-8"))
+                published = video_dir / "demo (2).srt"
+                self.assertEqual(Path(review.workspace.publish_output_path), published)
+                self.assertEqual(Path(sub_task.output_path), published)
+                published_text = published.read_text(encoding="utf-8")
                 self.assertIn("早安", published_text)
                 self.assertIn("谢谢", published_text)
 

@@ -425,7 +425,7 @@ class ReviewAssistantUnitTests(unittest.TestCase):
                     str(media),
                     [(0, "1", 1000, 2500, "雨の刃"), (2, "3", 5000, 6500, "旧文")],
                     include_merged=False,
-                    include_wide=True,
+                    include_wide=True, qwen_only=False,
                 )
             self.assertEqual(w_mock.call_count, 1)
             self.assertEqual(q_mock.call_count, 1)
@@ -530,20 +530,20 @@ class ReviewAssistantUnitTests(unittest.TestCase):
                 process.side_effect = subprocess.CalledProcessError(1, "whisper")
                 qwen.return_value = {}
                 with self.assertRaisesRegex(RuntimeError, "未完成重听"):
-                    multipass_retranscribe_rows(str(media), rows)
+                    multipass_retranscribe_rows(str(media), rows, qwen_only=False)
 
                 qwen.return_value = {2: {"text": next_line}}
                 with self.assertRaisesRegex(RuntimeError, "未完成重听"):
-                    multipass_retranscribe_rows(str(media), rows)
+                    multipass_retranscribe_rows(str(media), rows, qwen_only=False)
 
                 qwen.return_value = {0: {"text": ""}}
-                no_candidate = multipass_retranscribe_rows(str(media), rows)[0]
+                no_candidate = multipass_retranscribe_rows(str(media), rows, qwen_only=False)[0]
                 self.assertEqual(no_candidate.candidates, [])
                 self.assertIn("试听", no_candidate.status_note)
 
                 process.side_effect = write_asr_output
                 qwen.return_value = {0: {"text": current}, 1: {"text": current}, 2: {"text": current + next_line}}
-                result = multipass_retranscribe_rows(str(media), rows)[0]
+                result = multipass_retranscribe_rows(str(media), rows, qwen_only=False)[0]
                 self.assertEqual(result.recommended_text, "")
                 self.assertEqual([candidate.text for candidate in result.candidates], [current])
                 self.assertIn("扩窗±1s·Whisper", result.candidates[0].sources)
@@ -563,7 +563,7 @@ class ReviewAssistantUnitTests(unittest.TestCase):
 
                 process.side_effect = crossing_srt
                 qwen.return_value = {}
-                result = multipass_retranscribe_rows(str(media), rows)[0]
+                result = multipass_retranscribe_rows(str(media), rows, qwen_only=False)[0]
                 self.assertTrue(result.decode_succeeded)
                 self.assertEqual([candidate.text for candidate in result.candidates], [current])
 
@@ -1065,10 +1065,10 @@ class FiveStepWorkflowUITests(_IsolatedCase):
             self.assertEqual(review.queue_table.rowCount(), 1)
             self.assertEqual(review._visible_items[0].priority, PRIORITY_HIGH)
 
-            # 4. Batch re-listen collects active anomalous rows in multi-pass + auto-Chinese mode
+            # 4. A manual review flag alone does not trigger automatic audio decoding.
             with patch.object(review, "retranscribe_selected_rows") as mock_retrans:
                 review.batch_retranscribe_rows()
-                mock_retrans.assert_called_once_with([1], multipass_mode=True, auto_chinese_gloss=True)
+                mock_retrans.assert_not_called()
 
             # 5. Marking a row ignored keeps the translation for undo and excludes it from output.
             with patch("app.view.subtitle_review_interface.InfoBar.success"):

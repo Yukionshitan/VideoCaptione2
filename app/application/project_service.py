@@ -153,7 +153,12 @@ def _subtitle_inputs(file_path: str) -> tuple:
     cached_stamp = _file_stamp(exported_gap_store_path(file_path))
     if cached_stamp is not None:
         gap_stamp = (gap_stamp, cached_stamp)
-    return source.resolve(), _file_stamp(source), gap_stamp
+    inputs = source.resolve(), _file_stamp(source), gap_stamp
+    if source.suffix.lower() == ".srt":
+        layout = _file_stamp(Path(str(source) + ".layout.json"))
+        if layout is not None:
+            return (*inputs, layout)
+    return inputs
 
 
 def _draft_source_key(source_path: Path) -> str:
@@ -666,10 +671,10 @@ class ProjectService:
         workspace.project_context_loaded.emit(context)
         return True
 
-    def _check_loaded_subtitle_inputs(self, file_path: str) -> None:
+    def check_loaded_subtitle_inputs(self, file_path: str) -> None:
         expected = self._loaded_subtitle_inputs
         if expected is not None and expected != _subtitle_inputs(file_path):
-            raise StateConflictError("字幕或漏句记录已被修改，请重新打开字幕并核对后保存")
+            raise StateConflictError("字幕或漏句记录已被修改，请重新打开字幕并核对后继续")
 
     def _check_reviewed_output_inputs(self, file_path) -> None:
         expected = self._reviewed_output_inputs
@@ -733,6 +738,7 @@ class ProjectService:
         self.workspace.pending_synthesis = None
         self.workspace.batch_review_file_path = None
         self.workspace.batch_review_layout = None
+        self.workspace.batch_review_config = None
         self.workspace.batch_layout_changed.emit()
         task_out = getattr(task, "output_path", None)
         resolved_work = (
@@ -761,6 +767,8 @@ class ProjectService:
                     resolved_work = str(saved_work)
                 if not publish_output_path or Path(publish_output_path).resolve() == saved_work:
                     resolved_publish = str(saved_publish)
+            elif not publish_output_path and state.output_status(reviewed_output) == "published":
+                resolved_publish = str(reviewed_output)
         self.workspace.output_status = opened_role or state.output_status(reviewed_output or resolved_work)
         self.workspace.work_output_path = resolved_work
         self.workspace.publish_output_path = resolved_publish
@@ -862,6 +870,7 @@ class ProjectService:
         default_language: Optional[str] = None,
         layout: Optional[str] = None,
         require_unchanged_source: bool = False,
+        explicit_export: bool = False,
     ) -> SaveProjectResult:
         """Persist current subtitle table and `ProjectTranslationState` atomically."""
         resolved_target = target_path or self.resolve_save_target()
@@ -938,15 +947,26 @@ class ProjectService:
                     proj_state.target_language = resolved_lang
                     self.workspace.target_language = resolved_lang
             proj_state.agent_review_dismissals = self.workspace.persistent_review_dismissals
+            is_working_copy = bool(
+                self.workspace.batch_review_file_path
+                or (publish_target and not publishing)
+                or (not self.workspace.publish_output_path and not freeze_all
+                    and is_main_output and getattr(task, "stage_for_review", False))
+            )
+            requested_path = Path(resolved_target)
             with proj_state.saving(state_path, on_rollback=rollback_output):
                 if require_unchanged_source or is_main_output or publishing:
-                    self._check_loaded_subtitle_inputs(state_source)
+                    self.check_loaded_subtitle_inputs(state_source)
                 self._check_reviewed_output_inputs(resolved_target)
-                if not saving_source:
-                    proj_state.check_output_unchanged(output_path)
+                output_path = proj_state.prepare_subtitle_output(
+                    requested_path, Path(state_source).resolve(), canonical_source, snapshots,
+                    draft=is_working_copy, explicit_export=explicit_export,
+                )
+                saving_source = output_path == Path(state_source).resolve()
+                resolved_target = str(output_path)
                 gap_file = gap_store_path(resolved_target)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
-                snapshots = {path: snapshot_file(path) for path in (*ASRData.output_files(output_path), gap_file)}
+                snapshots[gap_file] = snapshot_file(gap_file)
                 subtitle_written = True
                 if resolved_target.lower().endswith(".ass"):
                     asr_data.to_ass(style_str, resolved_layout, resolved_target)
@@ -954,13 +974,9 @@ class ProjectService:
                     asr_data.save(resolved_target, ass_style=style_str, layout=resolved_layout)
                 if not asr_data.segments or self.workspace.gap_records or gap_file.exists():
                     save_gap_store(resolved_target, self.workspace.gap_records, subtitles=asr_data.segments)
+                if not saving_source and (require_unchanged_source or is_main_output or publishing):
+                    self.check_loaded_subtitle_inputs(state_source)
                 if (is_main_output or publishing) and output_path != canonical_source and canonical_source.is_file():
-                    is_working_copy = bool(
-                        self.workspace.batch_review_file_path
-                        or (publish_target and not publishing)
-                        or (not self.workspace.publish_output_path and not freeze_all
-                            and is_main_output and getattr(task, "stage_for_review", False))
-                    )
                     incomplete = (
                         (getattr(sub_cfg, "need_translate", False) or any(s.translated_text for s in asr_data.segments))
                         and (resolved_layout != "仅原文" or export_all)
@@ -975,6 +991,11 @@ class ProjectService:
                     saved_source_inputs = _subtitle_inputs(state_source)
 
             self.workspace.state_snapshot = (state_path, proj_state.state_revision)
+            if output_path != requested_path.absolute():
+                if publishing:
+                    self.workspace.publish_output_path = resolved_target
+                if is_main_output and (not publishing or self.workspace.work_output_path == str(requested_path)):
+                    self.workspace.work_output_path = resolved_target
             if saving_source:
                 self._loaded_subtitle_inputs = saved_source_inputs
                 self.workspace.output_status = ""
@@ -1070,7 +1091,7 @@ class ProjectService:
         reviewed_output = self._reviewed_output_inputs if not self.workspace.editing_source_subtitle else None
         review_path = reviewed_output[0] if reviewed_output is not None else state_source
         with proj_state.saving(state_path):
-            self._check_loaded_subtitle_inputs(state_source)
+            self.check_loaded_subtitle_inputs(state_source)
             self._check_reviewed_output_inputs(review_path)
             if asr_data is not None and (
                 self.workspace.gap_records or gap_store_path(review_path).exists()
@@ -1100,6 +1121,7 @@ class ProjectService:
                 file_path,
                 freeze_all=False,
                 is_main_output=bool(main_path and resolved == Path(main_path).resolve()),
+                explicit_export=True,
             )
         asr_data = ASRData.from_json(self.model._data)
         layout = self.delivery_layout

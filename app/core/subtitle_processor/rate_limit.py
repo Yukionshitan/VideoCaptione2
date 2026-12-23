@@ -14,7 +14,7 @@ import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
-from openai import APIConnectionError, RateLimitError
+from openai import APIConnectionError, APITimeoutError, RateLimitError
 
 
 OVERLOAD_STATUSES = (429, 503)
@@ -710,7 +710,15 @@ class LLMRequestRunner:
         self.cancel_message = cancel_message
         self.max_retry_after = float(max_retry_after)
         self.fatal_error = None
+        self.on_retry = None
         self.start_pass()
+
+    def _report_retry(self, message: str) -> None:
+        if self.on_retry is not None and not self.stop_event.is_set():
+            try:
+                self.on_retry(message)
+            except Exception:
+                self.logger.warning("无法更新请求重试进度")
 
     def _wait_delay(self, seconds: float) -> bool:
         """Wait up to `seconds`, waking early on either runner abort or caller cancellation."""
@@ -758,6 +766,8 @@ class LLMRequestRunner:
                 return max(0.0, remaining - (now - started))
             if ready - started > remaining:
                 return None
+            status = f" {self._overload_status}" if self._overload_status else ""
+            self._report_retry(f"服务受限{status}，约 {math.ceil(ready - now)} 秒后试发一批")
             if self._wait_delay(ready - now):
                 self.check_running()
 
@@ -790,9 +800,10 @@ class LLMRequestRunner:
 
     def invoke(
         self, send, *, metrics=None, metric_field="batch_requests",
-        max_rate_limit_retries=4, max_transient_retries=3,
+        max_rate_limit_retries=4, max_transient_retries=3, max_timeout_retries=None,
     ):
-        rate_retries = transient_retries = 0
+        rate_retries = transient_retries = timeout_retries = 0
+        retry_status = None
         while True:
             self._check_admission()
             try:
@@ -804,6 +815,10 @@ class LLMRequestRunner:
                     abort_event=self._abort_event,
                 ) as permit:
                     self._check_admission()
+                    if retry_status:
+                        self._report_retry(retry_status)
+                    elif self._replay:
+                        self._report_retry("正在试发一批字幕")
                     if metrics is not None:
                         metrics.inc("total_requests")
                         metrics.inc(metric_field)
@@ -823,12 +838,23 @@ class LLMRequestRunner:
                             # Provider exceptions can echo credentials or the submitted text.
                             # Do not let logger.exception reattach them to the safe message.
                             raise fatal from None
-                        if status not in (408, 409, 429, 500, 502, 503, 504) and not isinstance(error, APIConnectionError):
+                        timed_out = isinstance(error, (TimeoutError, APITimeoutError))
+                        if status not in (408, 409, 429, 500, 502, 503, 504) and not (
+                            timed_out or isinstance(error, APIConnectionError)
+                        ):
                             raise
+                        if timed_out and metrics is not None:
+                            metrics.inc("request_timeouts")
                         rate_limited = status == 429
                         is_overload = status in OVERLOAD_STATUSES
                         attempts = rate_retries if rate_limited else transient_retries
                         budget = max_rate_limit_retries if rate_limited else max_transient_retries
+                        # A timeout also consumes a transient retry. Alternating 5xx
+                        # and timeouts must not create a second independent budget.
+                        if timed_out and max_timeout_retries is not None:
+                            remaining = max_transient_retries - transient_retries
+                            attempts = timeout_retries
+                            budget = min(max_timeout_retries, attempts + remaining)
                         raw_retry_after = parse_retry_after(error, max_delay=threading.TIMEOUT_MAX - 1)
                         has_retry_after = raw_retry_after is not None
                         if raw_retry_after is not None and raw_retry_after > self.max_retry_after:
@@ -880,7 +906,7 @@ class LLMRequestRunner:
                                     "LLM 暂停待发请求 stage=%s kind=%s status=%d cooldown=%.2fs replay=%s circuit=%s",
                                     self.stage, metric_field, status, delay, self._replay, self.bucket.circuit_state,
                                 )
-                            reason = f"HTTP {status}" if status else type(error).__name__
+                            reason = "请求超时" if timed_out else (f"HTTP {status}" if status else type(error).__name__)
                             raise BatchTransportError(
                                 f"LLM 服务暂不可用（{reason}，已重试 {attempts} 次）", status_code=status,
                             ) from None
@@ -898,13 +924,24 @@ class LLMRequestRunner:
                 rate_retries += 1
             else:
                 transient_retries += 1
+                if timed_out:
+                    timeout_retries += 1
             if metrics is not None:
                 metrics.inc("rate_limit_retries" if rate_limited else "transient_retries")
             self.logger.info(
                 "LLM 请求重试 stage=%s kind=%s status=%s attempt=%d/%d delay=%.2fs shared=%s concurrency=%s interval=%.2fs circuit=%s",
-                self.stage, metric_field, status or "connection", attempts + 1, budget,
+                self.stage, metric_field, status or ("timeout" if timed_out else "connection"), attempts + 1, budget,
                 delay, shared_cooldown, limit, self.bucket.request_interval, self.bucket.circuit_state,
             )
+            if timed_out:
+                reason = "请求超时"
+            elif is_overload:
+                reason = "服务限流 429" if rate_limited else "服务繁忙 503"
+            else:
+                reason = f"服务异常 {status}" if status else "连接失败"
+            retry_status = f"{reason}，正在重试 {attempts + 1}/{budget}"
+            if delay > 0:
+                self._report_retry(f"{reason}，约 {math.ceil(delay)} 秒后重试")
             if not shared_cooldown and self._wait_delay(delay):
                 self.check_running()
 
@@ -952,6 +989,7 @@ class TranslationMetrics:
     bisect_splits: int = 0
     rate_limit_retries: int = 0
     transient_retries: int = 0
+    request_timeouts: int = 0
     format_downgrades: int = 0
     replayed_batches: int = 0
     recovery_probes: int = 0

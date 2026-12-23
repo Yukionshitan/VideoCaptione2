@@ -987,7 +987,7 @@ class ASRReviewInterface(QWidget):
         outcome = self.dialog_coordinator.open_row_retranscribe_dialog(
             rows,
             multipass_mode=True,
-            auto_chinese_gloss=True,
+            auto_chinese_gloss=False,
         )
         if outcome.applied_rows:
             self._refresh_queue()

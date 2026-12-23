@@ -267,6 +267,7 @@ class MainWindow(FluentWindow):
             video_path,
             work_output_path=work_out,
             batch_review=True,
+            batch_config=getattr(task, "subtitle_config", None),
         ):
             review = self.homeInterface.subtitle_review_interface
             layout = getattr(getattr(task, "subtitle_config", None), "subtitle_layout", None)
@@ -277,14 +278,30 @@ class MainWindow(FluentWindow):
     def _on_batch_review_confirmed(self, batch_file_path: str):
         task = self.batchProcessInterface.batch_thread.current_tasks.get(batch_file_path)
         workspace = self.homeInterface.subtitle_workspace
-        if task is not None and task.subtitle_config is not None:
-            task.subtitle_config.subtitle_layout = workspace.batch_review_layout or cfg.subtitle_layout.value
-        if not self.batchProcessInterface.resume_synthesis_task(batch_file_path, force=True):
+        if task is None or workspace.batch_review_file_path != batch_file_path:
+            return
+        layout = workspace.batch_review_layout or cfg.subtitle_layout.value
+        config = task.subtitle_config
+        if config is not None:
+            config.subtitle_layout = layout
+        # The review page emits this signal only after the export check was accepted.
+        # A complete table must still get the ordinary missing-row check on dequeue.
+        needs_translation = getattr(config, "need_translate", cfg.need_translate.value) and (
+            layout != "仅原文" or getattr(config, "export_all_layouts", cfg.export_all_layouts.value)
+        )
+        allow_missing = needs_translation and any(
+            row.get("review_status") != "ignored" and (row.get("original_subtitle") or "").strip()
+            and not (row.get("translated_subtitle") or "").strip()
+            for row in workspace.model._data.values()
+        )
+        if not self.batchProcessInterface.resume_synthesis_task(
+                batch_file_path, force=allow_missing, from_review=True):
             return
         self.homeInterface.subtitle_review_interface.review_completed.emit(workspace.subtitle_path or "")
         workspace.pending_synthesis = None
         workspace.batch_review_file_path = None
         workspace.batch_review_layout = None
+        workspace.batch_review_config = None
         workspace.batch_layout_changed.emit()
         self.homeInterface.subtitle_review_interface._refresh_confirm_action_text()
         self.switchTo(self.batchProcessInterface)

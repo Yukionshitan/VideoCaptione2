@@ -89,6 +89,11 @@ class RetranslateRowsThread(CancellableThread):
         self.project_generation = project_generation
         self.write_guards: dict[str, AsyncWriteGuard] = dict(write_guards or {})
         self.translator = None
+        self._last_progress = 0
+
+    def _report_retry(self, message: str) -> None:
+        if not self.cancel_token.event.is_set():
+            self.progress.emit(self._last_progress, message)
 
     @classmethod
     def for_workspace(cls, workspace: SubtitleWorkspace, rows: list[int], media_path: str | None, *, resume_keys=()):
@@ -220,6 +225,8 @@ class RetranslateRowsThread(CancellableThread):
                 self.cancel_token.check()
                 self.translator = self._make_translator(service, recovering)
                 try:
+                    if hasattr(self.translator, "set_retry_callback"):
+                        self.translator.set_retry_callback(self._report_retry)
                     self._translate_group(
                         keys, sources, group, service, recovering, total, published_ids, failure_notes,
                     )
@@ -332,7 +339,8 @@ class RetranslateRowsThread(CancellableThread):
                         self._publish_translation(key, text)
                         published.add(key)
                 count = offset + len(completed)
-                self.progress.emit(min(99, count * 100 // total), f"已处理 {count}/{total} 条")
+                self._last_progress = min(99, count * 100 // total)
+                self.progress.emit(self._last_progress, f"已处理 {count}/{total} 条")
 
             self.translator.row_result_callback = publish_batch
             translated = self.translator.translate_subtitle(segments, selected_keys=keys_by_row)

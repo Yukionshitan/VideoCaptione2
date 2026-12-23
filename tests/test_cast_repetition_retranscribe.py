@@ -326,6 +326,7 @@ class RowRetranscriberAndUITests(unittest.TestCase):
                         (113, "114", 1225880, 1227130, "明日も夜中。"),
                         (114, "115", 1227130, 1229020, "明日も夜中。"),
                     ],
+                    qwen_only=False,
                 )
             self.assertEqual(len(results), 3)
             self.assertTrue(results[0].is_merged)

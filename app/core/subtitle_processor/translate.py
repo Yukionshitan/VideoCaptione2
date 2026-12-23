@@ -10,7 +10,7 @@ import retry
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from abc import ABC, abstractmethod
 from enum import Enum
-from openai import APIStatusError, OpenAI
+from openai import APIStatusError
 import json
 from dataclasses import dataclass
 from functools import lru_cache
@@ -60,6 +60,7 @@ from app.core.subtitle_processor.translation_chunker import (
     TranslationChunk,
     chunk_subtitle_rows,
 )
+from app.core.subtitle_processor.translation_client import TranslationClient as OpenAI
 from app.core.subtitle_processor.cast_validator import (
     CastPair,
     resolve_cast_pairs,
@@ -668,8 +669,16 @@ class BaseTranslator(ABC):
             try:
                 value = translated_dict[key]
                 if isinstance(value, TranslationRow):
-                    if value.translation or not value.review_note:
-                        seg.translated_text = value.translation
+                    if not (value.translation or "").strip() and value.review_note:
+                        # A skipped row carries diagnostics, not a new translation.
+                        # Keep the old text, source basis and proposal decision together.
+                        notes = (seg.translation_note or "").splitlines() + value.review_note.splitlines()
+                        seg.translation_note = "\n".join(dict.fromkeys(notes))
+                        continue
+                    if value.review_status == "frozen" and seg.review_status == "frozen":
+                        # The translator passed through the protected row unchanged.
+                        continue
+                    seg.translated_text = value.translation
                     proposed = (
                         value.corrected_text
                         if value.corrected_text and value.corrected_text != seg.text
@@ -756,6 +765,7 @@ class OpenAITranslator(BaseTranslator):
     context_lines = 2
     max_rate_limit_retries = 4
     max_transient_retries = 3
+    max_timeout_retries = 2
     max_bisect_depth = 4
 
     def __init__(
@@ -767,7 +777,7 @@ class OpenAITranslator(BaseTranslator):
         custom_prompt: str = "",
         is_reflect: bool = False,
         temperature: float = 0.3,
-        timeout: int = 60,
+        timeout: float = 30,
         retry_times: int = 1,
         update_callback: Optional[Callable] = None,
         skip_keys: Optional[Iterable[str]] = None,
@@ -905,6 +915,9 @@ class OpenAITranslator(BaseTranslator):
         """初始化OpenAI客户端"""
         self._base_url, self._api_key = normalize_llm_credentials(self._base_url, self._api_key)
         self.client = OpenAI(base_url=self._base_url, api_key=self._api_key, max_retries=0)
+
+    def set_retry_callback(self, callback: Callable[[str], None]) -> None:
+        self._request_runner.on_retry = callback
 
     def _check_running(self):
         self._request_runner.check_running()
@@ -1145,6 +1158,7 @@ class OpenAITranslator(BaseTranslator):
                 metric_field=metric_field,
                 max_rate_limit_retries=self.max_rate_limit_retries,
                 max_transient_retries=self.max_transient_retries,
+                max_timeout_retries=self.max_timeout_retries,
             )
 
         response = request() if target_ids is None else self._request_structured(request)

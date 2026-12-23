@@ -263,6 +263,7 @@ class ReviewQueueItem:
     region_members: tuple = ()
     review_with_audio: bool = False
     review_context_hash: str | None = None
+    text_only_issue: bool = False
 
     @property
     def acoustic_gap(self) -> bool:
@@ -319,6 +320,49 @@ def review_sort_key(item):
             item.start_ms, item.end_ms, item.item_id)
 
 
+def has_relisten_evidence(item: ReviewQueueItem, row=None) -> bool:
+    """Only unresolved source or audio doubts justify automatic decoding."""
+    if item.is_dismissed or item.priority == PRIORITY_LOW:
+        return False
+    if item.source in ("manual", "agent", "gap"):
+        return False
+    if item.source == "semantic":
+        return item.priority == PRIORITY_HIGH and not item.text_only_issue
+    if item.category == CATEGORY_TRANSLATION:
+        from app.core.subtitle_processor.translation_alignment import is_high_risk_correction_note
+        # A source-locked correction may have only a note, without a surviving candidate.
+        return bool(item.priority == PRIORITY_HIGH and (
+            (item.candidate_b_text.strip() and not _same_subtitle_text(item.official_text, item.candidate_b_text))
+            or is_high_risk_correction_note((row or {}).get("translation_note"))
+        ))
+    if item.category == CATEGORY_ALIGNMENT:
+        return item.priority == PRIORITY_HIGH
+    if item.category != CATEGORY_RECOGNITION:
+        return False
+    if getattr(item.raw_ref, "suspect_type", "") == "repetition" and item.priority != PRIORITY_HIGH:
+        return False
+    return True
+
+
+def relisten_skip_reason(row: dict, *, has_evidence: bool) -> str:
+    from app.core.subtitle_processor.subtitle_cleaner import is_nonverbal
+
+    if row.get("review_status") in ("ignored", "reviewed", "frozen"):
+        return "已复核、冻结或免译"
+    if row.get("edit_origin") == "agent_reviewed":
+        return "已由 Agent 复核"
+    duration = int(row.get("end_time", 0)) - int(row.get("start_time", 0))
+    if duration < 300:
+        return "极短行，建议试听"
+    if duration >= 10000:
+        return "超长行，优先拆句"
+    if is_nonverbal(row.get("original_subtitle") or "") and duration < 1500:
+        return "短促拟声"
+    if not has_evidence:
+        return "无明确原声疑点"
+    return ""
+
+
 def merge_repetition_alerts(items, model_data):
     repetitions = {}
     for item in items:
@@ -347,6 +391,91 @@ def merge_repetition_alerts(items, model_data):
         dismissals[primary.item_id] = item.dismissal_key or item.item_id
         merged[primary.item_id] = replace(primary, plain_reason=f"{primary.plain_reason}\n译文扫描：{note}")
     return [merged.get(item.item_id, item) for item in items if item.item_id not in duplicates], dismissals
+
+
+_SOURCE_DEDUP_RANK = {
+    "semantic": 0,
+    "translation": 1,
+    "verifier": 2,
+    "agent": 3,
+}
+
+
+def deduplicate_row_alerts(
+    items: Sequence[ReviewQueueItem],
+    model_data: dict,
+) -> Tuple[List[ReviewQueueItem], dict[str, Tuple[str, ...]]]:
+    """Fold multiple active alerts pointing to the same subtitle row into one unified card.
+
+    Preserves gaps and verification regions separately, retains highest priority and candidate
+    readings, combines non-duplicate plain reasons, and returns all absorbed dismissal keys
+    per primary `item_id` for inspection only. Dismissing one issue leaves the others active.
+    """
+    base_items, rep_dismissals = merge_repetition_alerts(items, model_data)
+    extra_dismissals: dict[str, List[str]] = {
+        iid: [dkey] for iid, dkey in rep_dismissals.items() if dkey
+    }
+
+    by_row: dict[int, List[ReviewQueueItem]] = {}
+    for item in base_items:
+        if item.is_dismissed or item.row_index < 0 or item.source in ("gap", "verification_region", "manual", "agent"):
+            continue
+        by_row.setdefault(item.row_index, []).append(item)
+
+    merged_by_id: dict[str, ReviewQueueItem] = {}
+    absorbed_ids: set[str] = set()
+    for _row_idx, group in by_row.items():
+        if len(group) <= 1:
+            continue
+        ordered = sorted(
+            group,
+            key=lambda it: (
+                PRIORITY_ORDER.get(it.priority, 2),
+                _SOURCE_DEDUP_RANK.get(it.source, 9),
+                it.item_id,
+            ),
+        )
+        primary = ordered[0]
+        best_priority = min(group, key=lambda it: PRIORITY_ORDER.get(it.priority, 2)).priority
+        reasons: List[str] = [primary.plain_reason] if primary.plain_reason else []
+        cand_a_label, cand_a_text = primary.candidate_a_label, primary.candidate_a_text
+        cand_b_label, cand_b_text = primary.candidate_b_label, primary.candidate_b_text
+        badges = list(primary.meta_badges)
+        bucket = extra_dismissals.setdefault(primary.item_id, [])
+
+        for other in ordered[1:]:
+            absorbed_ids.add(other.item_id)
+            dkey = other.dismissal_key or other.item_id
+            if dkey and dkey not in bucket:
+                bucket.append(dkey)
+            if other.item_id in extra_dismissals:
+                for sub_key in extra_dismissals.pop(other.item_id):
+                    if sub_key and sub_key not in bucket:
+                        bucket.append(sub_key)
+            if other.plain_reason and other.plain_reason not in reasons:
+                reasons.append(f"另含提示：{other.plain_reason}")
+            if not cand_a_text and other.candidate_a_text:
+                cand_a_label, cand_a_text = other.candidate_a_label, other.candidate_a_text
+            if not cand_b_text and other.candidate_b_text:
+                cand_b_label, cand_b_text = other.candidate_b_label, other.candidate_b_text
+            for badge in other.meta_badges:
+                if badge not in badges:
+                    badges.append(badge)
+
+        merged_by_id[primary.item_id] = replace(
+            primary,
+            priority=best_priority,
+            plain_reason="\n".join(reasons),
+            candidate_a_label=cand_a_label,
+            candidate_a_text=cand_a_text,
+            candidate_b_label=cand_b_label,
+            candidate_b_text=cand_b_text,
+            meta_badges=badges,
+        )
+
+    result = [merged_by_id.get(item.item_id, item) for item in base_items if item.item_id not in absorbed_ids]
+    result.sort(key=review_sort_key)
+    return result, {iid: tuple(keys) for iid, keys in extra_dismissals.items() if keys}
 
 
 def filter_review_items(

@@ -221,6 +221,72 @@ class SubtitleEditService:
             self._replace_structural_rows(new_data, mapping)
         return row + 1
 
+    def replace_row_with_split_cues(
+        self,
+        row: int,
+        split_cues: Sequence[Tuple[int, int, str]],
+        *,
+        write_guards: Optional[Dict[str, AsyncWriteGuard]] = None,
+    ) -> List[int]:
+        """Replace one overlong row with multiple timed split cues, with full structural undo."""
+        if self.workspace.is_processing or self.model is None:
+            return []
+        if write_guards is not None:
+            guard = write_guards.get(str(row + 1))
+            if guard is None or guard.snapshot_row_key != str(row + 1):
+                return []
+            self.workspace.sync_segment_index()
+            live_key, _ = self.workspace.validate_write_guard(guard, operation="auto_split")
+            if not live_key:
+                return []
+            row = int(live_key) - 1
+        if not 0 <= row < self.model.rowCount() or len(split_cues or ()) < 2:
+            return []
+        data_list = list(self.model._data.values())
+        old_item = data_list[row]
+        if old_item.get("review_status") in ("ignored", "frozen"):
+            return []
+        cursor = int(old_item["start_time"])
+        cleaned = []
+        for start, end, text in split_cues:
+            start, end, text = int(start), int(end), str(text or "").strip()
+            if not text or start < cursor or end <= start or end > int(old_item["end_time"]):
+                return []
+            cleaned.append((start, end, text))
+            cursor = end
+        lang = str(old_item.get("translation_language") or self.workspace.effective_target_language() or "")
+        new_items: List[dict] = []
+        for s_ms, e_ms, text in cleaned:
+            new_items.append(
+                {
+                    "start_time": s_ms,
+                    "end_time": e_ms,
+                    "original_subtitle": text,
+                    "translated_subtitle": "",
+                    "original_asr_text": text,
+                    "segment_id": new_segment_id(),
+                    "edit_origin": "user_edited",
+                    "review_status": "pending",
+                    "translation_language": lang,
+                    "timing_origin": "auto_split",
+                }
+            )
+
+        updated_list = data_list[:row] + new_items + data_list[row + 1 :]
+        new_data = {str(i): item for i, item in enumerate(updated_list, 1)}
+        shift = len(new_items) - 1
+        mapping: Dict[str, str] = {}
+        for old_idx in range(len(data_list)):
+            if old_idx < row:
+                mapping[str(old_idx + 1)] = str(old_idx + 1)
+            elif old_idx > row:
+                mapping[str(old_idx + 1)] = str(old_idx + 1 + shift)
+
+        with self.record_edit(structural=True):
+            self._replace_structural_rows(new_data, mapping)
+            self._sync_gap_records_if_present()
+        return list(range(row, row + len(new_items)))
+
     def insert_timed_row(self, row_dict: dict) -> Tuple[int, Dict[str, str]]:
         """Insert a timed subtitle row sorted by `start_time` and broadcast row-key remapping."""
         if self.workspace.is_processing or self.model is None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 import datetime
+import hashlib
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -58,12 +59,19 @@ from app.core.subtitle_processor.translation_state import (
     resolve_project_source,
 )
 from app.core.task_factory import clean_subtitle_stem
-from app.core.utils.atomic_io import restore_file, snapshot_file
+from app.core.utils.atomic_io import restore_file
 from app.core.utils.cancellation import check_cancelled, current_cancel_event
 from app.core.utils.logger import setup_logger
 from app.core.utils.performance import measure_stage
 
 logger = setup_logger("subtitle_pipeline_runner")
+
+
+def _input_digest(path: Path) -> Optional[bytes]:
+    try:
+        return hashlib.sha256(path.read_bytes()).digest()
+    except FileNotFoundError:
+        return None
 
 
 def _norm_resolved_path(path: Any) -> str:
@@ -81,6 +89,7 @@ class SubtitleStageCheckpoint:
     source_rows: tuple
     skipped: list
     auto_skip: bool
+    input_digests: Optional[Dict[Path, Optional[bytes]]] = None
 
     @staticmethod
     def row_signature(data):
@@ -222,6 +231,24 @@ class SubtitlePipelineRunner:
 
             subtitle_path = task.subtitle_path
             assert subtitle_path is not None, "字幕文件路径为空"
+            source = Path(subtitle_path).resolve()
+            raw_source = Path(resolve_project_source(subtitle_path, media_path)).resolve()
+            inputs = {source, raw_source}
+            layout_path = Path(str(source) + ".layout.json")
+            if source.suffix.lower() == ".srt":
+                inputs.add(layout_path)
+            input_digests = {path: _input_digest(path) for path in inputs}
+            if resume and resume.input_digests is not None and resume.input_digests != input_digests:
+                raise StateConflictError("源字幕已被修改，请重新打开字幕并核对后再处理")
+
+            def check_inputs(*, written: Optional[Path] = None) -> None:
+                # An intentional in-place save replaces the input and its layout together.
+                replaced = {source, layout_path} if written == source else set()
+                if (Path(subtitle_path).resolve() != source
+                        or Path(resolve_project_source(subtitle_path, media_path)).resolve() != raw_source
+                        or any(_input_digest(path) != input_digests[path] for path in inputs - replaced)):
+                    raise StateConflictError("处理期间源字幕已被修改，请重新打开字幕并核对后再处理")
+
             output_name = clean_subtitle_stem(subtitle_path, task.video_path)
 
             subtitle_config = task.subtitle_config
@@ -403,6 +430,28 @@ class SubtitlePipelineRunner:
                 need_translate = need_translate and has_targets
                 need_optimize = need_optimize and has_targets
 
+            if (need_translate and not resume and media_path and not switching_language
+                    and any(seg.end_time - seg.start_time >= 10000 for seg in asr_data.segments)):
+                from app.core.bk_asr.audio_clips import resolve_project_audio
+                from app.core.bk_asr.cue_splitter import split_before_translation
+                from app.core.bk_asr.qwen_runner import preferred_qwen_dir
+                from app.config import MODEL_PATH
+
+                audio = resolve_project_audio(subtitle_path, media_path)
+                if audio and preferred_qwen_dir(MODEL_PATH) is not None:
+                    with measure_stage(logger, "subtitle_long_cue_check"):
+                        checked = split_before_translation(
+                            asr_data.segments, audio.path,
+                            protected_ids | set(project_state.segments),
+                            logger=logger, progress=self._emit_progress,
+                        )
+                    if len(checked) != len(asr_data.segments):
+                        asr_data = ASRData(checked)
+                        classify_for_translation(
+                            asr_data.segments, subtitle_config.skip_nonverbal_translation,
+                            subtitle_config.target_language,
+                        )
+
             ensure_segment_ids(asr_data.segments)
             evidence_source_texts = {}
             if project_evidence_track is not None:
@@ -436,6 +485,7 @@ class SubtitlePipelineRunner:
                         SubtitleStageCheckpoint.row_signature(asr_data.to_json()),
                         [],
                         skip_failed_rows,
+                        input_digests,
                     )
                 )
                 self._begin_stage(asr_data, "正在校正字幕")
@@ -490,6 +540,7 @@ class SubtitlePipelineRunner:
                         SubtitleStageCheckpoint.row_signature(asr_data.to_json()),
                         list(skipped_items),
                         skip_failed_rows,
+                        input_digests,
                     )
                 )
                 self._begin_stage(asr_data, "正在翻译字幕")
@@ -685,14 +736,11 @@ class SubtitlePipelineRunner:
             self._emit_progress(99, "正在保存字幕")
             output_path = Path(task.output_path).resolve()
             staged = bool(getattr(task, "stage_for_review", False))
-            will_export_extra = bool(
-                subtitle_config.need_translate
-                and subtitle_config.export_all_layouts
-                and not staged
-            )
+            extra_layouts = bool(subtitle_config.need_translate and subtitle_config.export_all_layouts)
+            will_export_extra = extra_layouts and not staged
             exports_translations = (
                 (subtitle_config.subtitle_layout != "仅原文" and output_path.suffix.lower() != ".json")
-                or will_export_extra
+                or extra_layouts
             )
             stale_rows = [
                 i
@@ -774,21 +822,18 @@ class SubtitlePipelineRunner:
                 on_saved=save_bound_evidence,
                 on_rollback=rollback_output,
             ):
-                if output_path != Path(subtitle_path).resolve():
-                    project_state.check_output_unchanged(output_path)
-                output_snapshots = {
-                    path: snapshot_file(path) for path in ASRData.output_files(output_path)
-                }
+                check_inputs()
+                output_path = project_state.prepare_subtitle_output(
+                    Path(task.output_path), source, raw_source, output_snapshots, draft=draft,
+                )
                 asr_data.save(
-                    save_path=task.output_path,
+                    save_path=str(output_path),
                     ass_style=subtitle_config.subtitle_style,
                     layout=subtitle_config.subtitle_layout,
                 )
-                raw_source = Path(resolve_project_source(subtitle_path, media_path)).resolve()
-                output = output_path
-                if raw_source != output and raw_source.is_file():
+                if raw_source != output_path and raw_source.is_file():
                     project_state.record_reviewed_subtitle(
-                        raw_source, output, [seg.segment_id for seg in asr_data.segments], draft=draft,
+                        raw_source, output_path, [seg.segment_id for seg in asr_data.segments], draft=draft,
                     )
                 try:
                     evidence_track, ev_path = load_project_evidence(subtitle_path, media_path)
@@ -805,7 +850,9 @@ class SubtitlePipelineRunner:
                             bound_evidence = (evidence_track, ev_path)
                 except OSError as exc:
                     logger.warning("绑定 ASR 证据轨 segment_id 失败：%s", exc)
+                check_inputs(written=output_path)
 
+            task.output_path = str(output_path)
             saved_snapshot = (state_path, project_state.state_revision)
             if self.callbacks.on_state_saved is not None:
                 self.callbacks.on_state_saved(saved_snapshot)

@@ -478,8 +478,8 @@ class BatchProcessInterface(QWidget):
             InfoBar.info(self.tr("没有可启动的任务"), "", duration=2000, parent=self)
         return started
 
-    def resume_synthesis_task(self, file_path: str, *, force: bool = False, notify=True) -> bool:
-        if not force and not self._may_start(file_path, notify=notify):
+    def resume_synthesis_task(self, file_path: str, *, force: bool = False, notify=True, from_review=False) -> bool:
+        if not from_review and not self._may_start(file_path, notify=notify):
             return False
         if not self.batch_thread.resume_synthesis(file_path, force=force):
             task = self.batch_thread.current_tasks.get(file_path)

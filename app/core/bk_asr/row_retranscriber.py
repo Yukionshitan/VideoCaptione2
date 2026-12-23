@@ -1,4 +1,4 @@
-"""Targeted local dual-model re-transcription for selected subtitle rows."""
+"""Local Qwen re-listening with explicit Whisper and dual-model modes."""
 
 from __future__ import annotations
 
@@ -10,12 +10,21 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 import tempfile
+from time import perf_counter
 from typing import Callable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 import wave
 
 from app.config import MODEL_PATH
-from app.core.bk_asr.audio_clips import extract_pcm16_clip, normalize_pcm16_bounded, pcm16_metrics, read_pcm16, write_pcm16
+from app.core.bk_asr.audio_clips import (
+    boost_pcm16_in_memory,
+    extract_pcm16_clip,
+    normalize_pcm16_bounded,
+    pcm16_metrics,
+    read_mono16_clip,
+    read_pcm16,
+    write_pcm16,
+)
 from app.core.bk_asr.gpu_runtime import app_temp_dir
 from app.core.bk_asr.faster_whisper import FasterWhisperASR, clean_cjk_inline_spaces
 from app.core.bk_asr.gap_verifier import (
@@ -41,7 +50,14 @@ logger = setup_logger("row_retranscriber")
 # Cached relisten entries keep two layers. Model readings are acoustic evidence and
 # stay valid. Context scores (fit / Chinese gloss) depend on the scoring prompt and
 # on what context was sent, so they are reused only under the same signature.
-RELISTEN_SCORING_VERSION = "relisten-scoring-v5"
+RELISTEN_SCORING_VERSION = "relisten-scoring-v6"
+# Read legacy results for inspection only. Never satisfy a fast request with a dual-model result.
+QWEN_FAST_MODE = "qwen_fast_v1"
+QWEN_SINGLE_MODE = "qwen_single_v1"
+RELISTEN_DISPLAY_MODES = (
+    QWEN_FAST_MODE, QWEN_SINGLE_MODE, QWEN_SINGLE_MODE + "_boost", "multipass_dual",
+    "whisper_only", "whisper_only_boost", "multipass", "single_boost", "single",
+)
 
 
 def relisten_scoring_signature(
@@ -119,6 +135,8 @@ _JAPANESE_CHAR_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龥]")
 _KANJI_CHAR_RE = re.compile(r"[一-龥]")
 _NEAR_SILENT_RMS_DB = -48.0
 _NEAR_SILENT_VOICED_RATIO = 0.15
+_QUIET_AUTO_BOOST_RMS_DB = -34.0
+_QWEN_JA_LANGUAGES = frozenset({"", "auto", "自动", "ja", "jp", "jpn", "japanese", "日语", "日本語"})
 _KATA_TO_HIRA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
 _GLOSSARY_MAPPING_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)\s*(?:->|→)\s*\S+")
 
@@ -470,8 +488,77 @@ def _build_whisper_engine(clip_path: str, config: Optional[TranscribeConfig]) ->
         return None
 
 
-def _resolve_clip_engines(clip_path: str, config: Optional[TranscribeConfig]):
+def _is_qwen_language_supported(config: Optional[TranscribeConfig]) -> bool:
+    if config is None:
+        return True
+    lang = str(getattr(config, "transcribe_language", "") or "").strip().lower()
+    return lang in _QWEN_JA_LANGUAGES
+
+
+def _extract_fast_qwen_clip(
+    media_path: str,
+    start_ms: int,
+    end_ms: int,
+    output_wav: Path,
+    *,
+    pad_ms: int = 300,
+    force_boost: bool = False,
+) -> Tuple[dict, bool]:
+    """Slice one mono16 clip directly from WAV when possible, applying in-memory loudness boost if quiet."""
+    clip_start, clip_end = _row_clip_bounds(start_ms, end_ms, pad_ms)
+    pcm = read_mono16_clip(media_path, clip_start, clip_end)
+    if pcm is not None:
+        sample_rate = 16000
+        metrics = pcm16_metrics(pcm, sample_rate=sample_rate)
+        metrics["clip_duration_ms"] = len(pcm) * 1000 // sample_rate
+        near_silent = _is_near_silent_metrics(metrics)
+        should_boost = (not near_silent) and (
+            force_boost or float(metrics.get("rms_db", -99.0)) < _QUIET_AUTO_BOOST_RMS_DB
+        )
+        if should_boost:
+            out_pcm = boost_pcm16_in_memory(pcm)
+        elif not near_silent:
+            out_pcm = normalize_pcm16_bounded(pcm, target_peak=8192, max_gain=4, min_gain_to_apply=1)
+        else:
+            out_pcm = pcm
+        write_pcm16(output_wav, out_pcm, sample_rate=sample_rate)
+        return metrics, should_boost
+
+    metrics = _extract_row_clip(media_path, start_ms, end_ms, output_wav, pad_ms=pad_ms, boost_audio=False)
+    near_silent = _is_near_silent_metrics(metrics)
+    should_boost = (not near_silent) and (
+        force_boost or float(metrics.get("rms_db", -99.0)) < _QUIET_AUTO_BOOST_RMS_DB
+    )
+    if should_boost and output_wav.is_file():
+        with wave.open(str(output_wav), "rb") as clip:
+            raw_pcm = read_pcm16(clip)
+            sr = clip.getframerate()
+        boosted = boost_pcm16_in_memory(raw_pcm)
+        if boosted is not raw_pcm:
+            write_pcm16(output_wav, boosted, sample_rate=sr)
+    return metrics, should_boost
+
+
+def require_fast_qwen(config: Optional[TranscribeConfig]):
+    if not _is_qwen_language_supported(config):
+        raise RuntimeError("千问快听仅支持日语。请检查源语言，或手动选择 Whisper 补听")
+    model = resolve_qwen_model_dir(getattr(config, "faster_whisper_model_dir", None) or MODEL_PATH)
+    if model is None:
+        raise RuntimeError("未找到本地 Qwen3-ASR 模型。请安装千问，或手动选择 Whisper 补听")
+    return model
+
+
+def _resolve_clip_engines(
+    clip_path: str,
+    config: Optional[TranscribeConfig],
+    *,
+    whisper_only: bool = False,
+):
     engine = _build_whisper_engine(clip_path, config)
+    if whisper_only or not _is_qwen_language_supported(config):
+        if engine is None or not engine.repair_model:
+            raise RuntimeError("未找到可用的本地 Faster-Whisper 模型")
+        return engine, None
     model_dir = getattr(engine, "model_dir", None) or getattr(config, "faster_whisper_model_dir", None) or MODEL_PATH
     qwen_model = resolve_qwen_model_dir(model_dir)
     if engine is None and qwen_model is None:
@@ -532,8 +619,10 @@ def retranscribe_subtitle_rows(
     boost_audio: bool = False,
     include_merged: bool = True,
     targets_override=None,
+    qwen_only: bool = True,
+    whisper_only: bool = False,
 ) -> List[RowRetranscribeResult]:
-    """Re-transcribe selected subtitle rows locally using Faster-Whisper + Qwen3-ASR.
+    """Re-transcribe selected subtitle rows locally using Qwen3-ASR (fast default) or dual models.
 
     rows_payload items: (row_index, row_key, start_ms, end_ms, current_text)
     """
@@ -543,7 +632,7 @@ def retranscribe_subtitle_rows(
         return []
 
     check_cancelled()
-    planned = targets_override if targets_override is not None else relisten_targets(rows_payload, include_merged)
+    planned = targets_override if targets_override is not None else relisten_targets(rows_payload, include_merged, selective=qwen_only)
     targets = [t for t in planned if not t.get("audition_only")]
     deferred = [audition_placeholder(t, multipass=False)
                 for t in planned if t.get("audition_only")]
@@ -553,23 +642,36 @@ def retranscribe_subtitle_rows(
     results: List[RowRetranscribeResult] = []
     with tempfile.TemporaryDirectory(prefix="caption-row-relisten-", dir=app_temp_dir()) as tmp_dir:
         folder = Path(tmp_dir)
+        extraction_start = perf_counter()
         clips: List[dict] = []
         total = len(targets)
         engine = None
-        qwen_model = None
+        if whisper_only and qwen_only:
+            raise ValueError("请只选择一种重听模式")
+        qwen_model = require_fast_qwen(transcribe_config) if qwen_only else None
         for idx, target in enumerate(targets):
             check_cancelled()
             if progress:
                 progress(10 + int(25 * idx / max(1, total)), f"正在提取第 {idx + 1}/{total} 段原声音频")
             wav_path = folder / f"row-{idx:04d}.wav"
-            metrics = _extract_row_clip(
-                media_path,
-                target["start_ms"],
-                target["end_ms"],
-                wav_path,
-                pad_ms=pad_ms,
-                boost_audio=boost_audio,
-            )
+            if qwen_only:
+                metrics, _boosted = _extract_fast_qwen_clip(
+                    media_path,
+                    target["start_ms"],
+                    target["end_ms"],
+                    wav_path,
+                    pad_ms=pad_ms,
+                    force_boost=boost_audio,
+                )
+            else:
+                metrics = _extract_row_clip(
+                    media_path,
+                    target["start_ms"],
+                    target["end_ms"],
+                    wav_path,
+                    pad_ms=pad_ms,
+                    boost_audio=boost_audio,
+                )
             clips.append(
                 {
                     "index": idx,
@@ -578,19 +680,29 @@ def retranscribe_subtitle_rows(
                     "metrics": metrics,
                 }
             )
-            if idx == 0:
-                engine, qwen_model = _resolve_clip_engines(clips[0]["path"], transcribe_config)
+            if idx == 0 and not qwen_only:
+                engine, qwen_model = _resolve_clip_engines(
+                    clips[0]["path"], transcribe_config, whisper_only=whisper_only
+                )
 
+        decode_start = perf_counter()
         if engine is not None and engine.repair_model:
             if progress:
                 progress(40, f"Faster-Whisper ({engine.repair_model}) 正在重听 {total} 段原声…")
             _whisper_clips(engine, clips, progress)
 
+        qwen_start = perf_counter()
         qwen_map = {}
         if qwen_model is not None:
             if progress:
-                progress(70, f"Qwen3-ASR 正在独立复听 {total} 段原声…")
+                progress(70 if engine is not None else 45, f"Qwen3-ASR 正在独立复听 {total} 段原声…")
             qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
+        logger.info(
+            "重听统计 targets=%d clips=%d extract=%.2fs whisper_inputs=%d whisper=%.2fs qwen_inputs=%d qwen=%.2fs",
+            len(targets), len(clips), decode_start - extraction_start,
+            len(clips) if engine is not None and engine.repair_model else 0, qwen_start - decode_start,
+            len(clips) if qwen_model is not None else 0, perf_counter() - qwen_start,
+        )
 
         for idx, target in enumerate(targets):
             check_cancelled()
@@ -603,14 +715,23 @@ def retranscribe_subtitle_rows(
 
             score = None
             compare_reason = "第二模型未启用"
-            if q_decoded:
+            if q_decoded and engine is not None:
                 score, compare_reason = compare_readings(w_text, q_entry)
-            elif not engine:
-                compare_reason = "仅 Qwen3-ASR"
+            elif q_decoded and engine is None:
+                compare_reason = "千问快听（对照当前字幕）"
 
-            recommended, status_note = _choose_recommended(
-                w_text, q_text, compare_reason, target["current_text"]
-            )
+            if q_decoded and engine is None and q_text:
+                q_clean = _sanitize_trailing_kana_loop(q_text)
+                if _is_spelling_variant_same_reading(target["current_text"], q_clean):
+                    recommended, status_note = "", "千问复听与当前字幕一致，建议保留原文"
+                elif looks_looping(q_clean) or _is_hallucination_phrase(q_clean):
+                    recommended, status_note = "", "千问重听疑似复读或套话，请试听原声确认"
+                else:
+                    recommended, status_note = q_clean, "千问快听发现新候选（可对比原字幕或试听）"
+            else:
+                recommended, status_note = _choose_recommended(
+                    w_text, q_text, compare_reason, target["current_text"]
+                )
             results.append(
                 RowRetranscribeResult(
                     row_index=target["row_index"],
@@ -1247,9 +1368,13 @@ def multipass_retranscribe_rows(
     include_merged: bool = True,
     include_wide: bool = True,
     targets_override=None,
+    qwen_only: bool = True,
 ) -> List[MultiPassRowResult]:
-    """Run multi-pass local re-transcription (standard + speechnorm + widened window)
-    loading Faster-Whisper and Qwen3-ASR at most ONCE across all rows and passes.
+    """Run local re-transcription: fast single-pass warm Qwen3-ASR (`qwen_only=True`) or full dual-model multi-pass.
+
+    In `qwen_only=True` mode (recommended default for Japanese projects), only 1 clip per target is
+    sliced in-memory (auto-boosted when quiet) and decoded by warm persistent Qwen3-ASR without
+    loading Whisper. A missing or unsupported Qwen model never changes modes implicitly.
     """
     if not media_path or not Path(media_path).is_file():
         raise FileNotFoundError("找不到原音视频文件，请先右键「关联原音视频」")
@@ -1257,30 +1382,37 @@ def multipass_retranscribe_rows(
         return []
 
     check_cancelled()
-    planned = targets_override if targets_override is not None else relisten_targets(rows_payload, include_merged)
+    planned = targets_override if targets_override is not None else relisten_targets(rows_payload, include_merged, selective=qwen_only)
     targets = [t for t in planned if not t.get("audition_only")]
     deferred = [audition_placeholder(t, multipass=True)
                 for t in planned if t.get("audition_only")]
     if not targets:
         return deferred
 
-    pass_specs: List[Tuple[str, str, int, bool]] = [
-        ("std", "常规原声", 300, False),
-        ("boost", "轻声增强", 300, True),
-    ]
-    if include_wide:
-        pass_specs.append(("wide", "扩窗±1s", 1000, True))
+    use_qwen_fast = qwen_only
+    pre_qwen_model = require_fast_qwen(transcribe_config) if qwen_only else None
+
+    pass_specs: List[Tuple[str, str, int, bool]] = (
+        [("qwen_fast", "千问快听", 300, False)]
+        if use_qwen_fast
+        else [
+            ("std", "常规原声", 300, False),
+            ("boost", "轻声增强", 300, True),
+            *([("wide", "扩窗±1s", 1000, True)] if include_wide else []),
+        ]
+    )
 
     results: List[MultiPassRowResult] = []
     with tempfile.TemporaryDirectory(prefix="caption-multipass-", dir=app_temp_dir()) as tmp_dir:
         folder = Path(tmp_dir)
+        extraction_start = perf_counter()
         clips: List[dict] = []
         clip_meta: List[Tuple[int, str, str]] = []
         total_clips = len(targets) * len(pass_specs)
         clip_idx = 0
         row_metrics: dict[int, dict] = {}
         engine = None
-        qwen_model = None
+        qwen_model = pre_qwen_model if use_qwen_fast else None
 
         for t_idx, target in enumerate(targets):
             for pass_id, pass_label, pad_ms, boost in pass_specs:
@@ -1288,44 +1420,75 @@ def multipass_retranscribe_rows(
                 if progress:
                     progress(
                         5 + int(25 * clip_idx / max(1, total_clips)),
-                        f"正在提取多路原声片段 ({clip_idx + 1}/{total_clips})…",
+                        (
+                            f"正在提取原声片段 ({clip_idx + 1}/{total_clips})…"
+                            if use_qwen_fast
+                            else f"正在提取多路原声片段 ({clip_idx + 1}/{total_clips})…"
+                        ),
                     )
                 wav_path = folder / f"t{t_idx:03d}-{pass_id}.wav"
-                # Avoid running speechnorm boost on near-silent clips (amplifies breath/noise into hallucinations).
-                effective_boost = boost and not (
-                    pass_id == "boost" and _is_near_silent_metrics(row_metrics.get(t_idx))
-                )
-                metrics = _extract_row_clip(
-                    media_path,
-                    target["start_ms"],
-                    target["end_ms"],
-                    wav_path,
-                    pad_ms=pad_ms,
-                    boost_audio=effective_boost,
-                )
-                if pass_id == "std":
+                if use_qwen_fast:
+                    metrics, boosted = _extract_fast_qwen_clip(
+                        media_path,
+                        target["start_ms"],
+                        target["end_ms"],
+                        wav_path,
+                        pad_ms=pad_ms,
+                    )
                     row_metrics[t_idx] = metrics
+                    effective_label = "轻声增强" if boosted else "千问快听"
+                else:
+                    # Avoid running speechnorm boost on near-silent clips (amplifies breath/noise into hallucinations).
+                    effective_boost = boost and not (
+                        pass_id == "boost" and _is_near_silent_metrics(row_metrics.get(t_idx))
+                    )
+                    metrics = _extract_row_clip(
+                        media_path,
+                        target["start_ms"],
+                        target["end_ms"],
+                        wav_path,
+                        pad_ms=pad_ms,
+                        boost_audio=effective_boost,
+                    )
+                    if pass_id == "std":
+                        row_metrics[t_idx] = metrics
+                    effective_label = pass_label
                 clip = {"index": clip_idx, "path": str(wav_path), "whisper": ""}
                 if pass_id == "wide":
                     start_ms, end_ms = target["start_ms"], target["end_ms"]
                     clip_start, _ = _row_clip_bounds(start_ms, end_ms, pad_ms)
                     clip["target_bounds"] = (start_ms - clip_start, end_ms - clip_start)
                 clips.append(clip)
-                clip_meta.append((t_idx, pass_id, pass_label))
-                if clip_idx == 0:
+                clip_meta.append((t_idx, pass_id, effective_label))
+                if clip_idx == 0 and not use_qwen_fast:
                     engine, qwen_model = _resolve_clip_engines(clips[0]["path"], transcribe_config)
                 clip_idx += 1
 
+        decode_start = perf_counter()
         if engine is not None and engine.repair_model:
             if progress:
                 progress(35, f"Faster-Whisper ({engine.repair_model}) 正在批量多路重听 {len(targets)} 项…")
             _whisper_clips(engine, clips, progress)
 
+        qwen_start = perf_counter()
         qwen_map = {}
         if qwen_model is not None:
             if progress:
-                progress(68, f"Qwen3-ASR 正在独立批量多路复听 {len(targets)} 项…")
+                progress(
+                    35 if use_qwen_fast else 68,
+                    (
+                        f"Qwen3-ASR 正在快速重听 {len(targets)} 项…"
+                        if use_qwen_fast
+                        else f"Qwen3-ASR 正在独立批量多路复听 {len(targets)} 项…"
+                    ),
+                )
             qwen_map = _qwen_clips(SimpleNamespace(model_dir=qwen_model), clips, folder, progress)
+        logger.info(
+            "重听统计 targets=%d clips=%d extract=%.2fs whisper_inputs=%d whisper=%.2fs qwen_inputs=%d qwen=%.2fs",
+            len(targets), len(clips), decode_start - extraction_start,
+            len(clips) if engine is not None and engine.repair_model else 0, qwen_start - decode_start,
+            len(clips) if qwen_model is not None else 0, perf_counter() - qwen_start,
+        )
 
         per_target_entries: dict[int, List[Tuple[str, str]]] = {i: [] for i in range(len(targets))}
         decoded_targets = set()
@@ -1358,6 +1521,8 @@ def multipass_retranscribe_rows(
             )
             if t_idx not in decoded_targets:
                 note = "该行重听失败，请检查本地模型后重试"
+            elif use_qwen_fast and cands and all(c.matches_rejected for c in cands):
+                note = "千问复听与当前字幕一致，建议保留原文"
             results.append(apply_multipass_context_ranking(
                 MultiPassRowResult(
                     row_index=target["row_index"],
@@ -1377,5 +1542,8 @@ def multipass_retranscribe_rows(
             ))
 
     if progress:
-        progress(100, f"多路重听完成，共 {len(results)} 项")
+        progress(
+            100,
+            f"千问快速重听完成，共 {len(results)} 项" if use_qwen_fast else f"多路重听完成，共 {len(results)} 项",
+        )
     return results + deferred

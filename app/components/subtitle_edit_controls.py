@@ -293,8 +293,9 @@ def reveal_review_item(page, item_id):
         items = page._visible_items
         item = next((it for it in page._all_items if it.item_id == item_id), None)
         if item:
-            for primary, duplicate in page._merged_repetition_dismissals.items():
-                if duplicate == (item.dismissal_key or item_id):
+            for primary, duplicates in page._merged_repetition_dismissals.items():
+                keys = (duplicates,) if isinstance(duplicates, str) else duplicates
+                if (item.dismissal_key or item_id) in keys:
                     item_id = primary
                     break
     else:
@@ -427,15 +428,23 @@ def confirm_export_path(view, file_path, fmt):
 
 def confirm_subtitle_output(view, *, all_layouts=False, main_output=False, finalizing=False):
     layout = getattr(view.workspace, "batch_review_layout", None) or cfg.subtitle_layout.value
-    task_config = getattr(view.workspace.task, "subtitle_config", None)
-    if main_output and cfg.export_all_layouts.value and getattr(task_config, "need_translate", False):
+    batch = getattr(view.workspace, "batch_review_file_path", None)
+    if batch:
+        task_config = view.workspace.batch_review_config
+        need_translate = getattr(task_config, "need_translate", cfg.need_translate.value)
+        extra = getattr(task_config, "export_all_layouts", cfg.export_all_layouts.value)
+    else:
+        task_config = getattr(view.workspace.task, "subtitle_config", None)
+        need_translate = getattr(task_config, "need_translate", False)
+        extra = cfg.export_all_layouts.value
+    if main_output and extra and need_translate:
         all_layouts = True
     if not all_layouts and layout == "仅原文":
         if not finalizing or not any(seg.has_stale_translation and seg.review_status != "ignored"
                                      for seg in ASRData.from_json(view.model._data).segments):
             return True
     has_translation = any((seg.get("translated_subtitle") or "").strip() for seg in view.model._data.values())
-    if not (all_layouts or layout == "仅译文" or has_translation or getattr(task_config, "need_translate", False)):
+    if not (all_layouts or layout == "仅译文" or has_translation or need_translate):
         return True
     summary = output_review_summary(view)
     if not (summary.missing or summary.stale or summary.unverified or summary.risks):

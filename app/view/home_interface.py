@@ -331,6 +331,7 @@ class HomeInterface(QWidget):
         work_output_path: str = "",
         publish_output_path: str = "",
         batch_review: bool = False,
+        batch_config=None,
     ) -> bool:
         busy = self.busy_reason(media_path=video_path or None)
         if busy:
@@ -366,6 +367,7 @@ class HomeInterface(QWidget):
                                 duration=4000, parent=self)
                 return False
             batch_review = True
+            batch_config = task.subtitle_config
             video_path = key
             resolved_work = task.subtitle_output_path or resolved_work
             batch_layout = review_position.get("batch_layout")
@@ -381,6 +383,7 @@ class HomeInterface(QWidget):
             return False
         if batch_review:
             self.subtitle_workspace.batch_review_file_path = video_path
+            self.subtitle_workspace.batch_review_config = batch_config
             if batch_layout:
                 self.subtitle_review_interface._set_delivery_layout(batch_layout)
         self.open_subtitle_review()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import threading
+from time import perf_counter
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot
@@ -21,6 +22,7 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CheckBox,
+    ComboBox,
     FluentIcon as FIF,
     IndeterminateProgressBar,
     PrimaryPushButton,
@@ -46,6 +48,8 @@ from app.components.page_style import (
 from app.core.bk_asr.asr_data import ASRDataSeg
 from app.core.bk_asr.row_retranscriber import (
     MultiPassRowResult,
+    QWEN_FAST_MODE,
+    QWEN_SINGLE_MODE,
     RowRetranscribeResult,
     apply_multipass_context_ranking,
     audition_placeholder,
@@ -99,6 +103,8 @@ class RowRetranscribeThread(CancellableThread):
         custom_prompt: str = "",
         auto_chinese_gloss: bool = False,
         target_language: str = "",
+        qwen_only: bool = True,
+        whisper_only: bool = False,
     ):
         super().__init__()
         self.media_path = media_path
@@ -112,6 +118,8 @@ class RowRetranscribeThread(CancellableThread):
         self.custom_prompt = str(custom_prompt or "")
         self.auto_chinese_gloss = bool(auto_chinese_gloss)
         self.target_language = str(target_language or "")
+        self.qwen_only = bool(qwen_only)
+        self.whisper_only = bool(whisper_only)
         self._stop_event = threading.Event()
 
     def stop(self):
@@ -128,6 +136,8 @@ class RowRetranscribeThread(CancellableThread):
                 progress=lambda pct, msg: self.progress.emit(min(85, int(pct * 0.85)) if self.auto_chinese_gloss else pct, msg),
                 boost_audio=self.boost_audio,
                 include_merged=self.include_merged,
+                qwen_only=self.qwen_only,
+                **({"whisper_only": True} if self.whisper_only else {}),
                 **({"targets_override": self.targets_override} if self.targets_override is not None else {}),
             )
             check_cancelled()
@@ -141,6 +151,7 @@ class RowRetranscribeThread(CancellableThread):
                     stop_event=self._stop_event,
                     progress=self.progress.emit,
                     gloss_fn=gloss_candidates_batch_in_chinese,
+                    skip_agreed=self.qwen_only,
                 )
             check_cancelled()
             self.progress.emit(100, f"重听完成，共 {len(results)} 项结果")
@@ -151,7 +162,7 @@ class RowRetranscribeThread(CancellableThread):
 
 
 class RowRetranscribeDialog(QDialog):
-    """Dual-model local re-listening dialog for fixing misrecognized subtitle rows."""
+    """Local re-listening dialog for fixing misrecognized subtitle rows."""
 
     def __init__(
         self,
@@ -164,7 +175,8 @@ class RowRetranscribeDialog(QDialog):
         subtitle_config: Optional[SubtitleConfig] = None,
         custom_prompt: str = "",
         multipass_mode: bool = False,
-        auto_chinese_gloss: bool = True,
+        auto_chinese_gloss: bool = False,
+        deep_whisper: bool = False,
         target_language: str = "",
         cached_results: Optional[dict] = None,
         verification_spans=None,
@@ -186,6 +198,7 @@ class RowRetranscribeDialog(QDialog):
         cfg_lang = getattr(subtitle_config, "target_language", None) if subtitle_config is not None else None
         self._target_language = str(target_language or getattr(cfg_lang, "value", cfg_lang) or "简体中文").strip()
         self._default_multipass = bool(multipass_mode)
+        self._default_deep_whisper = bool(deep_whisper)
         self._default_auto_gloss = bool(auto_chinese_gloss and subtitle_config is not None)
         self._cached_results: dict = dict(cached_results or {})
         self._verification_spans = verification_spans
@@ -197,6 +210,8 @@ class RowRetranscribeDialog(QDialog):
         self.restored_from_cache: bool = False
         self.results: List[RowRetranscribeResult] = []
         self._multipass_details: List[Optional[MultiPassRowResult]] = []
+        self._raw_entries = []
+        self._started_at = 0.0
         self.retranslate_after_accept = False
         self._populating = False
         self._explicit_choices: set[int] = set()
@@ -224,10 +239,17 @@ class RowRetranscribeDialog(QDialog):
         header.setSpacing(10)
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        self.title_label = BodyLabel(self.tr("本地双模型重听识别"), self)
+        self.title_label = BodyLabel(
+            self.tr("本地双模型深度重听") if self._default_deep_whisper else self.tr("本地千问快速重听"),
+            self,
+        )
         setFont(self.title_label, 16, QFont.DemiBold)
         self.status_label = CaptionLabel(
-            self.tr(f"准备重听 {len(self.rows_payload)} 行原声（Whisper + Qwen3-ASR）…"),
+            self.tr(
+                f"准备重听 {len(self.rows_payload)} 行原声（Whisper + Qwen3-ASR 深度双模）…"
+                if self._default_deep_whisper
+                else f"准备千问快听 {len(self.rows_payload)} 行原声（常驻 Qwen3-ASR 单模，与原字幕交叉复核）…"
+            ),
             self,
         )
         self.status_label.setWordWrap(True)
@@ -248,20 +270,23 @@ class RowRetranscribeDialog(QDialog):
         tb.setContentsMargins(0, 0, 0, 0)
         tb.setSpacing(14)
 
-        self.multipass_relisten = CheckBox(self.tr("多路重听（标准+轻声+扩窗）"), self.toolbar_card)
-        self.multipass_relisten.setChecked(self._default_multipass)
-        self.multipass_relisten.setToolTip(
-            self.tr("同时以常规原声、轻声增强与前后扩窗±1秒三路复听，并自动降权与旧错文相同的复读")
-        )
-        tb.addWidget(self.multipass_relisten)
+        self.mode_selector = ComboBox(self.toolbar_card)
+        self.mode_selector.addItems([self.tr("千问快听"), self.tr("Whisper 补听"), self.tr("深度双模")])
+        self.mode_selector.setCurrentIndex(2 if self._default_deep_whisper else 0)
+        self.mode_selector.setToolTip(self.tr(
+            "默认只用千问，轻声自动增强。切换后点「重新识别」生效。深度双模会加跑 Whisper 和扩窗。"
+        ))
+        self.mode_selector.currentIndexChanged.connect(self._on_mode_selector_changed)
+        tb.addWidget(self.mode_selector)
 
         self.boost_relisten = CheckBox(self.tr("轻声增强"), self.toolbar_card)
-        self.boost_relisten.setToolTip(self.tr("单路模式下对低音量/轻声人声应用 FFmpeg speechnorm 增益"))
+        self.boost_relisten.setToolTip(self.tr("试听和单路补听时提高轻声音量。千问快听会自动增强轻声。"))
         tb.addWidget(self.boost_relisten)
 
         self.auto_chinese_checkbox = CheckBox(self.tr("自动出中文参考"), self.toolbar_card)
         self.auto_chinese_checkbox.setChecked(self._default_auto_gloss)
-        self.auto_chinese_checkbox.setToolTip(self.tr("重听完成后一次批量将所有新候选译成中文，方便不懂外语直接勾选"))
+        self.auto_chinese_checkbox.setToolTip(self.tr("仅在勾选时联网生成参考。也可快听后单独点击「生成中文参考」。"))
+        self.auto_chinese_checkbox.stateChanged.connect(self._sync_result_columns)
         tb.addWidget(self.auto_chinese_checkbox)
 
         target_is_zh = is_chinese_target_language(self._target_language)
@@ -305,7 +330,20 @@ class RowRetranscribeDialog(QDialog):
         self.clear_all_btn.setToolTip(self.tr("取消勾选当前所有重听结果行"))
         self.clear_all_btn.clicked.connect(self._clear_all_rows)
 
+        self.only_diff_checkbox = CheckBox(self.tr("仅看有差异"), self.toolbar_card)
+        self.only_diff_checkbox.setChecked(False)
+        self.only_diff_checkbox.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        self.only_diff_checkbox.setToolTip(self.tr("隐藏重听结果与原字幕完全一致的行，只保留有差异或待确认的行"))
+        self.only_diff_checkbox.stateChanged.connect(self._apply_row_visibility_filter)
+
         self.selection_count_label = CaptionLabel("", self.toolbar_card)
+
+        self.rescore_chinese_btn = TransparentPushButton(FIF.LANGUAGE, self.tr("生成中文参考"), self.toolbar_card)
+        self.rescore_chinese_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
+        setFont(self.rescore_chinese_btn, 12)
+        self.rescore_chinese_btn.setEnabled(False)
+        self.rescore_chinese_btn.setToolTip(self.tr("不重跑音频，仅对当前已识别出的新候选批量生成中文语境参考"))
+        self.rescore_chinese_btn.clicked.connect(self._trigger_manual_rescore)
 
         self.rerun_btn = TransparentPushButton(FIF.SYNC, self.tr("重新识别"), self.toolbar_card)
         self.rerun_btn.setFixedHeight(COMPACT_CONTROL_HEIGHT)
@@ -316,8 +354,10 @@ class RowRetranscribeDialog(QDialog):
 
         sel_row.addWidget(self.select_all_btn)
         sel_row.addWidget(self.clear_all_btn)
+        sel_row.addWidget(self.only_diff_checkbox)
         sel_row.addWidget(self.selection_count_label)
         sel_row.addStretch(1)
+        sel_row.addWidget(self.rescore_chinese_btn)
         sel_row.addWidget(self.rerun_btn)
         tb_outer.addLayout(sel_row)
         layout.addWidget(self.toolbar_card)
@@ -332,7 +372,7 @@ class RowRetranscribeDialog(QDialog):
             self.tr("Whisper 重听"),
             self.tr("Qwen3-ASR 重听"),
             self.tr("最终采用原文（双击可编辑）"),
-            self.tr("中文参考（自动）"),
+            self.tr("中文参考（自动）") if self._default_auto_gloss else self.tr("中文参考（按需）"),
         ])
         apply_table_polish(self.table, radius=RADIUS_MD)
         self.table.setAlternatingRowColors(True)
@@ -435,6 +475,77 @@ class RowRetranscribeDialog(QDialog):
         )
         self._listen_shortcut = QShortcut(QKeySequence("Alt+P"), self)
         self._listen_shortcut.activated.connect(self._listen_selected)
+        self._sync_result_columns()
+
+    def _on_mode_selector_changed(self, _index: int = 0) -> None:
+        self._sync_result_columns()
+        if (
+            self.worker is None
+            and self._active_run_mode
+            and self._current_cache_mode() != self._active_run_mode
+        ):
+            self.status_label.setText(
+                self.tr(f"已切换为「{self.mode_selector.currentText()}」，点击「重新识别」即可按新模式运行")
+            )
+
+    def _sync_result_columns(self, *_args) -> None:
+        hdr_item = self.table.horizontalHeaderItem(6)
+        if hdr_item is not None:
+            hdr_item.setText(
+                self.tr("中文参考（自动）")
+                if self.auto_chinese_checkbox.isChecked()
+                else self.tr("中文参考（按需）")
+            )
+        mode = self._active_run_mode or self._current_cache_mode()
+        has_whisper = any(bool(r.whisper_text) for r in self.results)
+        has_qwen = any(bool(r.qwen_text) for r in self.results)
+        hide_whisper = mode.startswith("qwen_") and not has_whisper
+        hide_qwen = mode.startswith("whisper_only") and not has_qwen
+        self.table.setColumnHidden(3, hide_whisper)
+        self.table.setColumnHidden(4, hide_qwen)
+        self.adopt_whisper_btn.setVisible(not hide_whisper)
+        self.adopt_qwen_btn.setVisible(not hide_qwen)
+
+    def _row_has_diff(self, row: int) -> bool:
+        if not (0 <= row < len(self.results)):
+            return False
+        item = self.results[row]
+        if item.is_merged or not item.decode_succeeded:
+            return True
+        cur = (item.current_text or "").strip()
+        seen_any = False
+        for candidate in (item.recommended_text, item.qwen_text, item.whisper_text):
+            cleaned = (candidate or "").strip()
+            if cleaned:
+                seen_any = True
+                if cleaned != cur:
+                    return True
+        mp = self._multipass_details[row] if row < len(self._multipass_details) else None
+        if mp is not None:
+            for cand in mp.candidates:
+                cleaned = (cand.text or "").strip()
+                if cleaned:
+                    seen_any = True
+                    if cleaned != cur and not cand.matches_rejected:
+                        return True
+        return not seen_any
+
+    def _apply_row_visibility_filter(self, *_args) -> None:
+        only_diff = self.only_diff_checkbox.isChecked()
+        for row in range(self.table.rowCount()):
+            if not only_diff:
+                self.table.setRowHidden(row, False)
+                continue
+            chk = self.table.item(row, 0)
+            is_checked = chk is not None and chk.checkState() == Qt.Checked
+            self.table.setRowHidden(row, (not is_checked) and (not self._row_has_diff(row)))
+        cur = self.table.currentRow()
+        if only_diff and 0 <= cur < self.table.rowCount() and self.table.isRowHidden(cur):
+            first_visible = next((r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)), -1)
+            if first_visible >= 0:
+                self.table.selectRow(first_visible)
+                self._update_row_actions(first_visible)
+        self._sync_apply_enabled()
 
     def _apply_theme_style(self):
         self.setStyleSheet(
@@ -444,9 +555,16 @@ class RowRetranscribeDialog(QDialog):
         self.selection_count_label.setStyleSheet(f"color: {muted};")
 
     def _current_cache_mode(self) -> str:
-        if self.multipass_relisten.isChecked():
-            return "multipass"
-        return "single_boost" if self.boost_relisten.isChecked() else "single"
+        choice = self.mode_selector.currentIndex()
+        if choice == 2:
+            return "multipass_dual"
+        if choice == 1:
+            base = "whisper_only"
+        elif self._default_multipass:
+            return QWEN_FAST_MODE
+        else:
+            base = QWEN_SINGLE_MODE
+        return base + ("_boost" if self.boost_relisten.isChecked() else "")
 
     @staticmethod
     def _rebind_cached_entry(
@@ -484,9 +602,9 @@ class RowRetranscribeDialog(QDialog):
             return MultiPassRowResult.from_dict(payload)
         return RowRetranscribeResult.from_dict(payload)
 
-    def _needs_rescoring(self, entry) -> bool:
+    def _needs_rescoring(self, entry, *, manual=False) -> bool:
         """Re-score cached entries whose saved scores are stale or were never scored yet."""
-        if self.subtitle_config is None or not self.auto_chinese_checkbox.isChecked() or not entry.decode_succeeded:
+        if self.subtitle_config is None or not entry.decode_succeeded or (not manual and not self.auto_chinese_checkbox.isChecked()):
             return False
         request = relisten_scoring_request(entry, self.subtitle_rows)
         if not request:
@@ -499,12 +617,15 @@ class RowRetranscribeDialog(QDialog):
 
     def _match_cached_payload(self, mode):
         cached, missing = [], []
-        expected = MultiPassRowResult if mode == "multipass" else RowRetranscribeResult
-        for target in relisten_targets(self.rows_payload, True):
+        is_mp = mode in (QWEN_FAST_MODE, "multipass", "multipass_dual")
+        expected = MultiPassRowResult if is_mp else RowRetranscribeResult
+        fast = mode.startswith("qwen_")
+        for target in relisten_targets(self.rows_payload, not mode.startswith("whisper_only"), selective=fast):
             key = relisten_span_key(target["start_ms"], target["end_ms"], target["current_text"],
                                     is_merged=target["is_merged"])
             hit = self._cached_results.get(f"{mode}|{key}")
-            if isinstance(hit, expected):
+            if (isinstance(hit, expected) and hit.decode_succeeded
+                    and (not target["is_merged"] or tuple(hit.member_spans) == tuple(target["member_spans"]))):
                 entry = self._rebind_cached_entry(hit, row_index=target["row_index"],
                                                   row_key=target["row_key"], source_rows=target["source_rows"])
                 # The key binds time and wording only. Scores also depend on the
@@ -513,7 +634,7 @@ class RowRetranscribeDialog(QDialog):
                     entry = self._without_scoring(entry)
                 cached.append(entry)
             elif target.get("audition_only"):
-                cached.append(audition_placeholder(target, multipass=mode == "multipass"))
+                cached.append(audition_placeholder(target, multipass=is_mp))
             else:
                 missing.append(target)
         return cached, missing
@@ -567,13 +688,26 @@ class RowRetranscribeDialog(QDialog):
             normalized.append(mp.to_row_result())
             mp_details.append(mp)
 
+        self._raw_entries = deduped
         self.results = normalized
         self._multipass_details = mp_details
         self.restored_from_cache = bool(from_cache)
         self._populate_table()
+        self._sync_result_columns()
+        self.rescore_chinese_btn.setEnabled(bool(self._multipass_details) and self.subtitle_config is not None)
+        has_any_gloss = any(
+            (mp is not None and any(c.chinese_gloss for c in mp.candidates))
+            for mp in self._multipass_details
+        )
+        gloss_hint = (
+            "结合最右侧「中文参考」与试听，勾选满意的行一键替换即可。"
+            if (has_any_gloss or self.auto_chinese_checkbox.isChecked())
+            else "需要译文对照时可点「生成中文参考」或下方「用中文对比」；勾选满意的行一键替换即可。"
+        )
         if self.results:
-            self.table.selectRow(0)
-            self._update_row_actions(0)
+            first_visible = next((r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)), 0)
+            self.table.selectRow(first_visible)
+            self._update_row_actions(first_visible)
             self.listen_btn.setEnabled(True)
             self.cancel_btn.setText(self.tr("关闭"))
             self.cancel_btn.setToolTip(
@@ -593,23 +727,33 @@ class RowRetranscribeDialog(QDialog):
             elif self._on_results_ready is not None:
                 self.status_label.setText(
                     self.tr(
-                        f"重听完成（共 {len(self.results)} 项，结果已自动保存，关闭弹窗或软件后下次无需重跑）。"
-                        "结合最右侧「中文参考」与试听，勾选满意的行一键替换即可。"
+                        f"重听完成（共 {len(self.results)} 项，结果已自动保存，关闭弹窗或软件后下次无需重跑）。{gloss_hint}"
                     )
                 )
             else:
                 self.status_label.setText(
-                    self.tr(f"重听完成（共 {len(self.results)} 项）。结合最右侧「中文参考」与试听，勾选满意的行一键替换即可。")
+                    self.tr(f"重听完成（共 {len(self.results)} 项）。{gloss_hint}")
                 )
         else:
             self.status_label.setText(self.tr("没有可重听的字幕行"))
         self._sync_apply_enabled()
 
-    def _start_rescore(self, cached: list, *, keep: Sequence = ()) -> bool:
+    def _trigger_manual_rescore(self) -> None:
+        if self.worker is not None or self.subtitle_config is None or not self._raw_entries:
+            return
+        # Keep the original result type, untouched rows and the user's offline preference.
+        self._rescore_attempted = False
+        if not self._start_rescore(self._raw_entries, force_all=True):
+            self.status_label.setText(self.tr("没有需要生成中文参考的新候选"))
+
+    def _start_rescore(self, cached: list, *, keep: Sequence = (), force_all: bool = False) -> bool:
         """Re-score cached readings whose saved context scores are stale. No audio is decoded."""
-        if self._rescore_attempted:
+        if self._rescore_attempted and not force_all:
             return False
-        stale = [entry for entry in cached if self._needs_rescoring(entry)]
+        stale = [
+            entry for entry in cached
+            if self._needs_rescoring(entry, manual=force_all)
+        ]
         if not stale:
             return False
         self._rescore_attempted = True
@@ -620,8 +764,9 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.show()
         self.busy_bar.start()
         self.rerun_btn.setEnabled(False)
+        self.rescore_chinese_btn.setEnabled(False)
         self.status_label.setText(
-            self.tr(f"已复用 {len(entries)} 项重听读数，其中 {len(stale)} 项语境评分已过期，正在按当前语境重新评分…")
+            self.tr(f"已复用 {len(entries)} 项重听读数，其中 {len(stale)} 项正在按当前语境生成中文参考…")
         )
         self.worker = RelistenRescoreThread(
             stale,
@@ -647,8 +792,10 @@ class RowRetranscribeDialog(QDialog):
         self.compare_result_label.hide()
         self.audio_player.stop()
 
+        self._started_at = perf_counter()
         mode = self._current_cache_mode()
         self._active_run_mode = mode
+        self._sync_result_columns()
         run_payload = list(self.rows_payload)
         targets_override = None
 
@@ -671,6 +818,7 @@ class RowRetranscribeDialog(QDialog):
         self.busy_bar.show()
         self.busy_bar.start()
         self.rerun_btn.setEnabled(False)
+        self.rescore_chinese_btn.setEnabled(False)
         self.select_all_btn.setEnabled(False)
         self.clear_all_btn.setEnabled(False)
         self.selection_count_label.setText("")
@@ -680,18 +828,29 @@ class RowRetranscribeDialog(QDialog):
         self.listen_group_btn.setEnabled(False)
         self.cancel_btn.setText(self.tr("取消"))
         self.cancel_btn.setToolTip("")
+        qwen_only = mode.startswith("qwen_")
+        whisper_only = mode.startswith("whisper_only")
+        self.title_label.setText(
+            self.tr("本地千问快速重听") if qwen_only else self.tr("Whisper 补听" if whisper_only else "本地双模型深度重听")
+        )
         if targets_override is not None:
             hits = sum(entry.decode_succeeded for entry in self._pending_cached_entries)
             merges = sum(t["is_merged"] for t in targets_override)
             detail = self.tr(f"（含 {merges} 个合并整段）") if merges else ""
             self.status_label.setText(self.tr(f"已复用 {hits} 项缓存，正补充重听 {len(targets_override)} 项{detail}…"))
+        elif whisper_only:
+            self.status_label.setText(self.tr("正在使用 Whisper 补听…"))
+        elif mode in (QWEN_FAST_MODE, "multipass_dual"):
+            self.status_label.setText(
+                self.tr("正在使用常驻 Qwen3-ASR 单模快速重听…")
+                if qwen_only
+                else self.tr("正在运行深度双模重听（Whisper + Qwen3-ASR + 扩窗）…")
+            )
         else:
             self.status_label.setText(
-                self.tr("正在运行多路重听（标准 + 轻声增强 + 扩窗）并准备中文参考…")
-                if self.multipass_relisten.isChecked()
-                else self.tr("正在提取原声并运行本地重听模型…")
+                self.tr("正在使用 Qwen3-ASR 快速重听…")
             )
-        if self.multipass_relisten.isChecked():
+        if mode in (QWEN_FAST_MODE, "multipass_dual"):
             self.worker = MultiPassRetranscribeThread(
                 self.media_path,
                 run_payload,
@@ -702,6 +861,7 @@ class RowRetranscribeDialog(QDialog):
                 targets_override=targets_override,
                 auto_chinese_gloss=self.auto_chinese_checkbox.isChecked(),
                 target_language=self._target_language,
+                qwen_only=qwen_only,
             )
         else:
             self.worker = RowRetranscribeThread(
@@ -709,12 +869,15 @@ class RowRetranscribeDialog(QDialog):
                 run_payload,
                 self.transcribe_config,
                 boost_audio=self.boost_relisten.isChecked(),
+                include_merged=not whisper_only,
+                whisper_only=whisper_only,
                 targets_override=targets_override,
                 subtitle_rows=self.subtitle_rows,
                 subtitle_config=self.subtitle_config,
                 custom_prompt=self.custom_prompt,
                 auto_chinese_gloss=self.auto_chinese_checkbox.isChecked(),
                 target_language=self._target_language,
+                qwen_only=qwen_only,
             )
         self.worker.progress.connect(self._on_retranscribe_progress)
         self.worker.finished.connect(self._on_finished)
@@ -773,7 +936,15 @@ class RowRetranscribeDialog(QDialog):
                 self.tr(f"已复用保存的重听读数，并按当前语境重新评分（共 {len(combined)} 项）。")
             )
             return
-        self._render_results(combined, from_cache=False, partial_cached_count=sum(r.decode_succeeded for r in pending))
+        hits = sum(r.decode_succeeded for r in pending)
+        self._render_results(combined, from_cache=False, partial_cached_count=hits)
+        if self._started_at and fresh_results:
+            decoded = sum(r.decode_succeeded for r in fresh_results)
+            seconds = perf_counter() - self._started_at
+            self.status_label.setText(
+                f"选中 {len(self.rows_payload)} 行 · 复用 {hits} 项 · 新识别 {decoded} 项 · "
+                f"未识别 {len(fresh_results) - decoded} 项 · 用时 {seconds:.1f} 秒"
+            )
 
     @staticmethod
     def _format_span(row_key: str, start_ms: int, end_ms: int) -> str:
@@ -842,6 +1013,7 @@ class RowRetranscribeDialog(QDialog):
         finally:
             self._populating = False
             self.table.setUpdatesEnabled(True)
+        self._apply_row_visibility_filter()
 
     def _format_row_chinese_gloss(self, row: int, item: RowRetranscribeResult) -> str:
         mp = self._multipass_details[row] if row < len(self._multipass_details) else None
@@ -869,7 +1041,7 @@ class RowRetranscribeDialog(QDialog):
                         lines.append(line)
             if lines:
                 return "\n".join(lines[:2])
-        return "—（点下方「用中文对比」）"
+        return "未生成（点上方「生成中文参考」或下方「用中文对比」）"
 
     def _on_item_changed(self, item: QTableWidgetItem):
         if self._populating or item is None:
@@ -911,10 +1083,13 @@ class RowRetranscribeDialog(QDialog):
         Prefers individual rows over overlapping merged spans to honor mutual exclusion,
         while still including standalone merged spans that have no individual counterparts.
         """
+        only_diff = self.only_diff_checkbox.isChecked()
         individual_rows: List[int] = []
         covered_source_rows: Set[int] = set()
         for row, item in enumerate(self.results):
             if row >= self.table.rowCount() or item.is_merged:
+                continue
+            if only_diff and self.table.isRowHidden(row):
                 continue
             text_item = self.table.item(row, 5)
             if text_item is not None and text_item.text().strip():
@@ -925,6 +1100,8 @@ class RowRetranscribeDialog(QDialog):
         selected: List[int] = list(individual_rows)
         for row, item in enumerate(self.results):
             if row >= self.table.rowCount() or not item.is_merged:
+                continue
+            if only_diff and self.table.isRowHidden(row):
                 continue
             text_item = self.table.item(row, 5)
             if text_item is None or not text_item.text().strip():
@@ -977,7 +1154,10 @@ class RowRetranscribeDialog(QDialog):
         self.select_all_btn.setEnabled(can_select_all)
         self.clear_all_btn.setEnabled(self.worker is None and has_checked)
         if self.results and self.worker is None:
-            self.selection_count_label.setText(self.tr(f"已选 {len(checked_rows)} / {len(selectable)} 项"))
+            diff_count = sum(1 for r in range(len(self.results)) if self._row_has_diff(r))
+            self.selection_count_label.setText(
+                self.tr(f"已选 {len(checked_rows)} / {len(selectable)} 项 · 有差异 {diff_count} 项")
+            )
         else:
             self.selection_count_label.setText("")
         self.apply_only_btn.setEnabled(has_checked)
@@ -1297,6 +1477,8 @@ class RelistenCandidateRow:
     category_priorities: Dict[str, str] = field(default_factory=dict)
     category_details: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     is_preselected: bool = False
+    skip_reason: str = ""
+    has_legacy_cache: bool = False
 
     def effective_priority(self, buckets: Optional[Set[str]] = None) -> Optional[str]:
         if buckets is None:
@@ -1481,10 +1663,10 @@ class BatchRelistenScopeDialog(QDialog):
         self.exclude_ignored_cb.stateChanged.connect(self._on_scope_filter_changed)
 
         self.skip_cached_cb = CheckBox(self.tr("仅选未缓存行"), self.filter_card)
-        self.skip_cached_cb.setChecked(False)
+        self.skip_cached_cb.setChecked(not self._has_preselected)
         self.skip_cached_cb.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         self.skip_cached_cb.setToolTip(
-            self.tr("自动取消勾选已有重听缓存的行，只勾选尚未重听的行")
+            self.tr("自动取消勾选已有千问快听缓存的行，只勾选尚未千问快听的行")
         )
         self.skip_cached_cb.stateChanged.connect(self._on_skip_cached_changed)
 
@@ -1539,7 +1721,7 @@ class BatchRelistenScopeDialog(QDialog):
         self.table.setColumnWidth(1, 72)
         self.table.setColumnWidth(2, 108)
         self.table.setColumnWidth(3, 132)
-        self.table.setColumnWidth(5, 84)
+        self.table.setColumnWidth(5, 96)
         self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.cellDoubleClicked.connect(self._toggle_visual_row)
         layout.addWidget(self.table, 1)
@@ -1650,7 +1832,7 @@ class BatchRelistenScopeDialog(QDialog):
             return True
         if self.skip_cached_cb.isChecked() and row.is_cached:
             return False
-        return True
+        return not row.skip_reason or (row.is_preselected and self._is_preselected_only())
 
     def _on_scope_filter_changed(self, *_args) -> None:
         self._refresh_table()
@@ -1732,13 +1914,30 @@ class BatchRelistenScopeDialog(QDialog):
                 self.table.setItem(r, 3, span_item)
 
                 summary = cand.display_summary(display_buckets)
+                if cand.skip_reason:
+                    summary = f"默认跳过（{cand.skip_reason}）  {summary}"
                 sum_item = QTableWidgetItem(summary)
                 sum_item.setToolTip(summary)
+                if cand.skip_reason:
+                    sum_item.setForeground(QBrush(DesignTokens.text_muted()))
                 self.table.setItem(r, 4, sum_item)
 
-                cache_item = QTableWidgetItem(self.tr("已有缓存") if cand.is_cached else self.tr("待重听"))
+                if cand.is_cached:
+                    status = "千问已缓存"
+                    status_tip = "已有千问快听缓存，选中后会直接复用，无需重新识别"
+                elif cand.skip_reason:
+                    status = "默认跳过"
+                    status_tip = f"自动跳过原因：{cand.skip_reason}（如需强行重听可手动勾选）"
+                elif cand.has_legacy_cache:
+                    status = "有旧记录"
+                    status_tip = "存在历史双模/单路重听记录；默认千问快听不会复用旧记录，勾选后会用千问重新识别"
+                else:
+                    status = "待重听"
+                    status_tip = "将使用默认千问快听识别此行"
+                cache_item = QTableWidgetItem(self.tr(status))
+                cache_item.setToolTip(self.tr(status_tip))
                 cache_item.setTextAlignment(Qt.AlignCenter)
-                self._style_cache_cell(cache_item, cand.is_cached)
+                self._style_cache_cell(cache_item, cand.is_cached, has_legacy_cache=cand.has_legacy_cache, skipped=bool(cand.skip_reason))
                 self.table.setItem(r, 5, cache_item)
         finally:
             self.table.setUpdatesEnabled(True)
@@ -1754,12 +1953,24 @@ class BatchRelistenScopeDialog(QDialog):
         item.setBackground(QBrush(palette["bg"]))
 
     @staticmethod
-    def _style_cache_cell(item: QTableWidgetItem, is_cached: bool) -> None:
+    def _style_cache_cell(
+        item: QTableWidgetItem,
+        is_cached: bool,
+        *,
+        has_legacy_cache: bool = False,
+        skipped: bool = False,
+    ) -> None:
         if is_cached:
             palette = DesignTokens.semantic("success")
             item.setForeground(QBrush(palette["text"]))
-        else:
+        elif skipped:
             item.setForeground(QBrush(DesignTokens.text_muted()))
+        elif has_legacy_cache:
+            palette = DesignTokens.semantic("info")
+            item.setForeground(QBrush(palette["text"]))
+        else:
+            palette = DesignTokens.semantic("accent")
+            item.setForeground(QBrush(palette["text"]))
 
     def _restyle_table_badges(self) -> None:
         display_buckets = None if self._is_preselected_only() else self._active_category_buckets()
@@ -1767,9 +1978,19 @@ class BatchRelistenScopeDialog(QDialog):
             prio_item = self.table.item(r, 1)
             if prio_item is not None:
                 self._style_priority_cell(prio_item, cand.effective_priority(display_buckets))
+            sum_item = self.table.item(r, 4)
+            if sum_item is not None:
+                sum_item.setForeground(
+                    QBrush(DesignTokens.text_muted() if cand.skip_reason else DesignTokens.text_primary())
+                )
             cache_item = self.table.item(r, 5)
             if cache_item is not None:
-                self._style_cache_cell(cache_item, cand.is_cached)
+                self._style_cache_cell(
+                    cache_item,
+                    cand.is_cached,
+                    has_legacy_cache=cand.has_legacy_cache,
+                    skipped=bool(cand.skip_reason),
+                )
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if self._populating or item.column() != 0:
@@ -1855,7 +2076,11 @@ class BatchRelistenScopeDialog(QDialog):
         total_vis = len(self._visible_rows)
         n_chosen = len(chosen)
         n_cached = sum(1 for c in chosen if c.is_cached)
+        n_legacy = sum(1 for c in chosen if c.has_legacy_cache and not c.is_cached)
         n_fresh = n_chosen - n_cached
+        n_skipped = sum(1 for c in self._visible_rows if c.skip_reason and not self._is_row_checked(c))
+        skip_part = f" · 已默认跳过 {n_skipped} 行" if n_skipped > 0 else ""
+        legacy_part = f" · 含 {n_legacy} 行旧记录将用千问重听" if n_legacy > 0 else ""
 
         pool = self._base_pool()
         has_categorized = any(c.category_priorities for c in pool)
@@ -1876,20 +2101,24 @@ class BatchRelistenScopeDialog(QDialog):
         if total_vis == 0:
             self.summary_label.setText(self.tr("当前筛选条件下没有可重听的字幕行，请勾选上方分类或优先级"))
         elif n_chosen == 0:
-            self.summary_label.setText(self.tr(f"当前列表共 {total_vis} 行，请至少勾选 1 行开始批量重听"))
+            self.summary_label.setText(
+                self.tr(f"当前 {total_vis} 行均未勾选{skip_part}，可手动勾选需要重听的行")
+            )
         elif n_fresh == 0:
             self.summary_label.setText(
-                self.tr(f"已选 {n_chosen} / {total_vis} 行（全部命中已保存缓存，将秒开查看结果）")
+                self.tr(f"已选 {n_chosen} / {total_vis} 行（全部命中千问快听缓存，秒开复用{skip_part}）")
             )
         elif n_cached > 0:
             extra = " · 数量较多，结果会自动保存，随时可取消" if n_fresh > 30 else ""
             self.summary_label.setText(
-                self.tr(f"已选 {n_chosen} / {total_vis} 行（需新重听 {n_fresh} 行 · 复用已保存缓存 {n_cached} 行{extra}）")
+                self.tr(
+                    f"已选 {n_chosen} / {total_vis} 行（需千问新听 {n_fresh} 行 · 复用缓存 {n_cached} 行{legacy_part}{skip_part}{extra}）"
+                )
             )
         else:
             extra = " · 数量较多，结果会自动保存，随时可取消" if n_fresh > 30 else ""
             self.summary_label.setText(
-                self.tr(f"已选 {n_chosen} / {total_vis} 行（将全部多路重听并自动保存结果{extra}）")
+                self.tr(f"已选 {n_chosen} / {total_vis} 行（千问快听，结果自动保存{legacy_part}{skip_part}{extra}）")
             )
 
     def selected_rows(self) -> List[int]:

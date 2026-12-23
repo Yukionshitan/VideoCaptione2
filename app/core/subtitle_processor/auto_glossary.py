@@ -39,7 +39,7 @@ from app.core.utils.logger import setup_logger
 
 logger = setup_logger("auto_glossary")
 
-AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v5"
+AUTO_GLOSSARY_CACHE_VERSION = "auto-glossary-v7"
 _CONFIRMED_GLOSSARY_LINE_RE = re.compile(r"^[\s\-*•・]*(.+?)(?:（([^）]+)）)?(?:\s*(?:->|→)\s*\S+)?$")
 _PERSON_NOTE_RE = re.compile(r"人名|角色|人物|姓名|称呼")
 _SUGGESTED_SECTION_RE = re.compile(r"全片高频|统一参考")
@@ -76,7 +76,11 @@ _KANJI_DOMAIN_RE = re.compile(r"(?<![一-龥々])([一-龥々]{2,4})(?![一-龥�
 _COUNTER_PREFIX_RE = re.compile(r"[0-9０-９一二三四五六七八九十百千万何]$")
 _KANJI_COUNTER_SUFFIXES = frozenset({"本目", "回目", "番目", "人目", "日目", "年目", "週目", "ヶ月", "か月", "時間"})
 _KANJI_TRUNCATED_OKURIGANA_RE = re.compile(r"^(?:[いくけろっ]|き(?![っ])|かっ|る|り|れ)")
+_SURNAME_OKURIGANA_TAIL_RE = re.compile(r"^(?:[いえくけろっ]|き(?![っ])|かっ|る|り|れ|すぎ|そう|っぽ|だっ|ない|ちゃ)")
 _KANJI_CHAR_RE = re.compile(r"[一-龥々]")
+_SHORT_MOAN_KANA_KEYS = frozenset({
+    "あい", "あう", "あえ", "いう", "うえ", "おい", "おう", "うん", "えい", "えう", "はい", "ふう", "へい",
+})
 _SURNAME_NON_GIVEN_PREFIXES = (
     "様", "君", "先生", "先輩", "店長", "社長", "部長", "殿", "氏", "達", "等",
     "家", "邸", "店", "社", "側", "中", "前", "後", "上", "下", "内", "外",
@@ -99,6 +103,8 @@ _GENERIC_NAME_STEMS = frozenset({
     "お疲れ", "おつかれ", "疲れ", "つかれ", "お帰り", "おかえり", "ご苦労", "ごくろう", "ご馳走", "ごちそう",
     "お待たせ", "おまたせ", "お邪魔", "おじゃま", "お世話", "おせわ",
     "たく", "すごくたく", "こっち向", "おっ", "びん", "プロデューサー", "マネージャー", "カメラマン",
+    "はい", "おい", "ほら", "ちょっと", "やば", "やばい", "だめ", "いく", "いっ",
+    "あっ", "うん", "うっ", "ええ", "おお", "ねえ", "なあ",
 })
 
 _GENERIC_KATAKANA = frozenset({
@@ -257,6 +263,10 @@ def _collect_surname_variants(
             tail = m.group(1)
             if not tail or any(tail.startswith(bad) for bad in _SURNAME_NON_GIVEN_PREFIXES):
                 continue
+            # Reject surname + truncated adjective/verb stem (e.g. 高橋遅えよ -> 高橋遅).
+            after = line[m.end() : m.end() + 2]
+            if after and _SURNAME_OKURIGANA_TAIL_RE.match(after):
+                continue
             full = f"{surname}{tail}"
             if full in _GENERIC_NAME_STEMS or full in _GENERIC_KANJI_NOUNS:
                 continue
@@ -386,6 +396,8 @@ def extract_recurring_terms(
             bucket.append(cleaned[:48])
 
     single_names = set()
+    honorific_genders: Dict[str, set[str]] = defaultdict(set)
+    embedded_name_hits: Counter = Counter()
     previous = ""
     for line in cleaned_lines:
         scan_line = strip_dnt_spans(line, dnt_list) if dnt_list else line
@@ -404,6 +416,7 @@ def extract_recurring_terms(
         # 1. Honorific-attached names (e.g. ユナちゃん / ゆなちゃん / 佐々木様 / 天神さん)
         # Track matched spans so step 2 does not double-count katakana names like タンナちゃん.
         name_spans_in_line: List[Tuple[int, int, str]] = []
+        compact_line_len = len(re.sub(r"[\s、。,.!?！？…ー「」『』()（）]+", "", scan_line))
         for m in _HONORIFIC_NAME_RE.finditer(scan_line):
             stem = _clean_name_stem(m.group(1))
             if len(stem) < 2 or len(stem) > 5:
@@ -413,6 +426,13 @@ def extract_recurring_terms(
                 continue
             if len(set(rkey)) == 1:  # e.g. ああちゃん / ええさん
                 continue
+            suffix = m.group(0)[len(m.group(1)):]
+            if suffix in ("くん", "君"):
+                honorific_genders[rkey].add("male")
+            elif suffix == "ちゃん":
+                honorific_genders[rkey].add("female")
+            if compact_line_len >= len(m.group(0)) + 2:
+                embedded_name_hits[rkey] += 1
             name_counts[rkey] += 1
             forms_by_key[rkey][stem] += 1
             name_spans_in_line.append((m.start(1), m.end(1), rkey))
@@ -533,6 +553,20 @@ def extract_recurring_terms(
         kata_counts.pop(other, None)
 
     name_keys = {k for k, cnt in name_counts.items() if cnt >= min_name_count} | single_names
+    # Drop isolated 2-kana moan/ASR artifacts (e.g. bare `アイ君` / `あいちゃん` with zero
+    # sentence context and either mixed male/female honorifics or vowel-moan phonetics).
+    filtered_name_keys = set()
+    for k in name_keys:
+        if (
+            len(k) == 2
+            and not _KANJI_CHAR_RE.search(k)
+            and all(not _KANJI_CHAR_RE.search(f) for f in forms_by_key[k])
+            and embedded_name_hits.get(k, 0) == 0
+            and ({"male", "female"} <= honorific_genders.get(k, set()) or k in _SHORT_MOAN_KANA_KEYS)
+        ):
+            continue
+        filtered_name_keys.add(k)
+    name_keys = filtered_name_keys
     name_forms_all = {f for k in name_keys for f in forms_by_key[k]}
 
     selected: List[Tuple[float, RecurringTerm]] = []
@@ -841,6 +875,22 @@ def _filter_and_validate_entries(
             for part in parts
         )
 
+    def _is_truncated_okurigana_alias(part: str, primary: str) -> bool:
+        if not part or part == primary or not primary or not part.startswith(primary):
+            return False
+        if not _KANJI_ONLY_RE.fullmatch(primary) or len(part) <= len(primary):
+            return False
+        pattern = re.compile(re.escape(part))
+        hits = 0
+        okurigana_hits = 0
+        for line in cleaned_lines:
+            for m in pattern.finditer(line):
+                hits += 1
+                after = line[m.end() : m.end() + 2]
+                if after and _SURNAME_OKURIGANA_TAIL_RE.match(after):
+                    okurigana_hits += 1
+        return hits > 0 and okurigana_hits == hits
+
     entries: List[Tuple[str, str, str]] = []
     seen = set()
     for item in raw_terms:
@@ -856,6 +906,13 @@ def _filter_and_validate_entries(
         if not _is_grounded(src):
             filtered["ungrounded"] += 1
             continue
+        parts = [p.strip() for p in re.split(r"[/／、,，]", src) if p.strip()]
+        if len(parts) >= 2:
+            primary = parts[0]
+            kept_parts = [p for p in parts if not _is_truncated_okurigana_alias(p, primary)]
+            if kept_parts and len(kept_parts) < len(parts):
+                src = " / ".join(kept_parts)
+                filtered["truncated_alias_stripped"] += len(parts) - len(kept_parts)
         if len(src) == 1 and _KANJI_ONLY_RE.fullmatch(src):
             if not any(t.category == "person_name" and src in t.forms for t in terms):
                 filtered["unanchored_single_name"] += 1

@@ -612,7 +612,7 @@ def _read_whisper_json_cues(path: Path, bounds) -> list[ASRDataSeg] | None:
 def _whisper_clips(engine, clips, progress):
     if not engine.repair_model:
         return
-    batch = 64 if "audio [audio ...]" in engine.program_info.help_text else 1
+    batch = 256 if "audio [audio ...]" in engine.program_info.help_text else 1
     for offset in range(0, len(clips), batch):
         check_cancelled()
         group = clips[offset:offset + batch]

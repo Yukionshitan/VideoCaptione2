@@ -864,7 +864,9 @@ class AgentReviewerAuditRegressionTests(_IsolatedCase):
             review.workspace.set_shadow_report(SimpleNamespace(evidence=[ev], audio_hash="", gap_dedup_summary={}))
             review.subtitle_table.clearSelection()
             review._refresh_queue()
-            self.assertEqual(review.queue_table.rowCount(), 2)
+            # Both underlying alerts exist, while unified "all" queue folds same-row duplicates into 1 card
+            self.assertEqual(len([it for it in review._all_items if not it.is_dismissed]), 2)
+            self.assertEqual(review.queue_table.rowCount(), 1)
             with patch("app.view.subtitle_review_interface.InfoBar.success"):
                 review.export_agent_review_pack()
                 self.assertTrue(review._local_worker.wait(3000))
