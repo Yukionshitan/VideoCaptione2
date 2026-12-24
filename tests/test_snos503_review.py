@@ -269,7 +269,7 @@ class ScreeningTests(unittest.TestCase):
             ui.workspace.semantic_report = scan_subtitles(
                 list(ui.model._data.values()), language=LANG, context=ui.workspace.active_project_context)
             ui._refresh_queue()
-            self.assertFalse(ui.semantic_export_btn.isHidden())
+            self.assertTrue(ui.semantic_export_action.isEnabled())
             ids = ui._agent_queue_selection(semantic_only=True)
             self.assertIn("heur-halluc:s1", ids)
             self.assertIn("gap:g", ids)

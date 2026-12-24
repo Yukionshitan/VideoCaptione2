@@ -235,7 +235,7 @@ class OutputReviewSummary:
         )
 
 
-def output_review_summary(view):
+def output_review_summary(view, *, queue=None):
     data, ws = view.model._data, view.workspace
     missing, stale, unverified = [], [], []
     for key, row in data.items():
@@ -257,8 +257,9 @@ def output_review_summary(view):
     service = getattr(ws, "review_service", None)
     # Include both review tabs, not just the current visible/filter-selected rows.
     risks = []
-    if service is not None:
-        for item in service.build_queue(scope="all"):
+    if queue is not None or service is not None:
+        items = queue if queue is not None else service.build_queue(scope="all")
+        for item in items:
             if item.is_dismissed or item.priority != "high":
                 continue
             if item.is_verification_region:

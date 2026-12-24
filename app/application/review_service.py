@@ -105,6 +105,11 @@ class ReviewService:
                 for it in items
                 if it.category in SOURCE_REVIEW_CATEGORIES or it.source in ("gap", "verifier")
             ]
+        if self.workspace.review_audit:
+            from app.core.subtitle_processor.review_detection import audit_alerts
+            items.extend(audit_alerts(self.model._data, self.workspace.review_audit,
+                                      self.workspace.dismissed_review_ids, self.workspace.effective_target_language()))
+            items.sort(key=review_sort_key)
         if self.workspace.semantic_report is not None:
             items.extend(semantic_items(
                 self.workspace.semantic_report, self.model._data,
@@ -123,7 +128,7 @@ class ReviewService:
 
     def review_snapshot(self):
         ws = self.workspace
-        if not (ws.pending_audio_review or ws.agent_advisories or ws.review_receipts):
+        if not (ws.pending_audio_review or ws.agent_advisories or ws.review_receipts or ws.review_audit):
             return {}
         return {
             "language": ws.effective_target_language() or "简体中文",
@@ -131,6 +136,7 @@ class ReviewService:
             "pack": str(ws.last_agent_pack_dir or ""),
             "pending": ws.pending_audio_review.copy(),
             "receipts": ws.review_receipts.copy(),
+            "audit": ws.review_audit.copy(),
             "advice": {k: dict(v, pack_dir=str(v.get("pack_dir") or ""))
                        for k, v in ws.agent_advisories.items() if v.get("manifest_item")},
         }
@@ -148,6 +154,8 @@ class ReviewService:
             return {k: v for k, v in entries.items() if isinstance(k, str) and isinstance(v, dict)}
 
         ws.review_receipts = records("receipts")
+        if isinstance(data.get("audit"), dict):
+            ws.review_audit = {k: v for k, v in data["audit"].items() if isinstance(k, str) and v in ("missed", "clean")}
         ws.pending_audio_review = {k: v for k, v in records("pending").items()
                                    if v.get("batch_id") and v.get("item_id") and v.get("segment_id") == k}
         if isinstance(data.get("pack"), str) and data["pack"]:
@@ -175,6 +183,20 @@ class ReviewService:
                 self.workspace.review_receipts[key] = dict(self.workspace.review_receipts[key], status="已忽略")
             self.workspace.review_metadata_dirty = True
         return advice
+
+    def resume_local_review(self) -> int:
+        """Release outstanding exports without accepting or dismissing any review item."""
+        ws = self.workspace
+        if ws.is_processing or not ws.pending_audio_review:
+            return 0
+        count = len(ws.pending_audio_review)
+        ws.pending_audio_review.clear()
+        ws.review_metadata_dirty = True
+        # Undoing a partial import must not put the project back into waiting mode.
+        if ws.agent_undo_snapshot is not None:
+            ws.agent_undo_snapshot["pending_audio_review"] = {}
+            ws.agent_undo_snapshot["metadata_dirty"] = True
+        return count
 
     def _bulk_rows(self, rows: Sequence[int]) -> Tuple[List[int], int]:
         """Bulk adoption must not invalidate a pending audio verdict on the same proposal."""

@@ -7,7 +7,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolated_app_data  # noqa: F401
 from qt_test_support import application
-from PyQt5.QtWidgets import QDialog, QTabWidget
+from PyQt5.QtWidgets import QDialog
 
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.bk_asr.hallucination_audit import VerificationRegion
@@ -108,7 +108,7 @@ class ReviewDeliveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             timed_suggestion(gap, dict(kind="insert", cues=valid), [demo()])
 
-    def test_character_and_panel(self):
+    def test_character_filter_reuses_queue_and_inspector(self):
         ui = SubtitleReviewInterface(review_scope="all")
         self.addCleanup(ui.deleteLater)
         self.addCleanup(ui.close)
@@ -116,9 +116,39 @@ class ReviewDeliveryTests(unittest.TestCase):
                              "2": dict(demo(), segment_id="s2", original_subtitle="神木さん",
                                        translated_subtitle="神木小姐", start_time=2100, end_time=2900)})
         self.assertEqual(set(character_warnings(ui.model._data, None, LANG)), {0, 1})
-        def inspect(dialog):
-            tabs = dialog.findChild(QTabWidget)
-            self.assertIn("人名与称呼 (2)", [tabs.tabText(i) for i in range(tabs.count())])
-        with patch.object(QDialog, "exec_", inspect):
-            ui._show_delivery()
+        with patch.object(QDialog, "exec_", side_effect=AssertionError("unexpected dialog")):
+            ui.delivery_filter.click()
+            names = next(a for a in ui.delivery_menu.actions() if a.text() == "人名与称呼 (2)")
+            names.trigger()
+            self.assertEqual(ui.queue_table.rowCount(), 2)
+            ui.queue_table.setCurrentCell(1, 2)
+            self.assertEqual(ui.subtitle_table.currentIndex().row(), 1)
+            self.assertIn("称呼不一", ui.detail_reason_label.text())
+            ui.workspace.review_receipts["batch/one"] = {
+                "title": "第一行", "action": "keep", "segment_id": "s1", "reason": "听音确认",
+            }
+            ui.delivery_filter.click()
+            history = next(a for a in ui.delivery_menu.actions() if a.text() == "裁决记录 (1)")
+            history.trigger()
+            self.assertEqual(ui._selected_queue_items(), [])
+            self.assertIn("听音确认", ui.detail_reason_label.text())
+            self.assertTrue(ui.detail_dismiss_btn.isHidden())
+            ui.filter_all_btn.click()
+            self.assertEqual(ui._queue_filter, "all")
+            self.assertTrue(ui.high_priority_only_checkbox.isEnabled())
         application.processEvents()
+
+    def test_inline_translation_action_rechecks_live_rows(self):
+        ui = SubtitleReviewInterface(review_scope="all")
+        self.addCleanup(ui.deleteLater)
+        self.addCleanup(ui.close)
+        ui.model.update_all({"1": dict(demo(), translated_subtitle=""),
+                             "2": dict(demo(), segment_id="s2", basis_status="source_changed")})
+        ui.delivery_filter.click()
+        actions = ui.delivery_menu.actions()
+        next(a for a in actions if a.text() == "缺译与过期 (2)").trigger()
+        self.assertEqual([it.row_index for it in ui._visible_items], [0, 1])
+        ui.model._data["1"]["translated_subtitle"] = "已补译"
+        with patch.object(ui, "retranslate_selected_rows") as translate:
+            next(a for a in actions if a.text() == "补翻缺译及过期行").trigger()
+            translate.assert_called_once_with([1])

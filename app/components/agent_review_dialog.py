@@ -171,7 +171,7 @@ class AgentReviewConfigDialog(QDialog):
         layout.addWidget(self.high_priority_checkbox)
 
         tip = CaptionLabel(
-            self.tr("提示：即使未安装 agy 命令行，也可使用「导出核查包」把音频切片直接交给桌面版 Antigravity 试听，再点「导入裁决」一键应用。"),
+            self.tr("Agent 为可选工具。未安装命令行时，可在「更多工具 → Agent 复核（可选）」中导出复核包，也可直接在审校页手动核查或批量重听。"),
             self,
         )
         tip.setWordWrap(True)

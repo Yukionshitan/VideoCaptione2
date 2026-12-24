@@ -2,15 +2,21 @@
 from collections import defaultdict
 from difflib import SequenceMatcher
 from itertools import combinations
+from functools import lru_cache
 import re
 
 from app.core.subtitle_processor.translation_alignment import japanese_text_reading
 
 
+@lru_cache(maxsize=2048)
+def _reading(name):
+    return japanese_text_reading(name)
+
+
 def name_groups(names):
     """Prefer a reviewable cluster over an automatic spelling or gender decision."""
     names = sorted({n for n in names if re.fullmatch(r"[\u3400-\u9fff]{2,5}", n)})
-    readings = {n: japanese_text_reading(n) for n in names}
+    readings = {n: _reading(n) for n in names}
     groups = []
     for a, b in combinations(names, 2):
         x, y = readings[a], readings[b]
@@ -32,24 +38,34 @@ def character_warnings(data, context, language):
                 for name in entry.source.split("/"):
                     terms[name.strip()] = entry.target
     hits = defaultdict(set)
-    titles = defaultdict(set)
+    titles = defaultdict(lambda: defaultdict(set))
+    relations = defaultdict(lambda: defaultdict(set))
     ages = defaultdict(lambda: defaultdict(set))
-    for index, row in enumerate(data.values()):
-        if row.get("review_status") == "ignored":
-            continue
-        src = row.get("original_subtitle") or ""
-        tr = row.get("translated_subtitle") or ""
-        for name in re.findall(r"(?:^|[、。！？\sぁ-ん])([一-鿿]{2,4})(?=さん|様|ちゃん|君)", src):
+    active = [(i, r.get("original_subtitle") or "", r.get("translated_subtitle") or "")
+              for i, r in enumerate(data.values()) if r.get("review_status") != "ignored"]
+    # Discover names before counting. Day and time expressions can touch a surname
+    # without a space (あの日沼田さん). Prefer an existing name after such a boundary.
+    for index, src, _ in active:
+        cleaned = re.sub(r"(?:あの|この|その)日|今日|昨日|明日|今朝|先日", " ", src)
+        for name in re.findall(r"(?:^|[、。！？\sぁ-ん])([一-鿿]{2,4})(?=さん|様|ちゃん|君)", cleaned):
             terms.setdefault(name, name)
-        for name, age in re.findall(r"([一-鿿]{2,5})[、，, ]*(\d{1,2})歳", src):
+        for name, age in re.findall(r"(?:^|[、。！？\s])([一-鿿]{2,5})[、，, ]*(\d{1,2})歳", src):
             ages[age][name].add(index)
+    for index, src, tr in active:
         for name, target in terms.items():
             if not name or name not in src:
                 continue
             hits[name].add(index)
+            if target and target in tr and "の" in src:
+                # Compare the same named person's explicit relation across scenes.
+                # Do not infer a speaker or gender from pronouns alone.
+                source_roles = re.findall(re.escape(name) + r"(?:さん|君|様)?の(父親|母親|兄|弟|姉|妹|夫|妻)(?=[はがをにのとで、。]|$)", src)
+                target_roles = re.findall(re.escape(target) + r"(?:先生|小姐|女士)?的(父亲|母亲|哥哥|弟弟|姐姐|妹妹|丈夫|妻子)", tr)
+                if len(source_roles) == len(target_roles) == 1:
+                    relations[(name, source_roles[0])][target_roles[0]].add(index)
             for title in ("先生", "小姐", "女士"):
                 if target and target + title in tr:
-                    titles[name].add(title)
+                    titles[name][title].add(index)
     findings = defaultdict(list)
     def warn(indices, label):
         for idx in indices:
@@ -58,13 +74,19 @@ def character_warnings(data, context, language):
         warn(set.union(*(hits[n] for n in group)), "疑似同名异写 · " + " / ".join(sorted(group)))
     for name, variants in titles.items():
         if "先生" in variants and len(variants) > 1:
-            warn(hits[name], f"{name} 称呼不一 · " + " / ".join(sorted(variants)))
+            warn(set.union(*variants.values()), f"{name} 称呼不一 · " + " / ".join(sorted(variants)))
+    for (name, role), variants in relations.items():
+        if len(variants) > 1:
+            warn(set.union(*variants.values()), f"{name}の{role} 关系译法不一 · " + " / ".join(sorted(variants)))
     for age, people in ages.items():
         if len(people) > 1:
-            warn(set.union(*people.values()), f"同为 {age} 岁的自我介绍，请核对姓名 · " + " / ".join(people))
-            relatives = {name for name in hits if any(full.startswith(name) and full != name for full in people)}
-            if len(relatives) > 1:
-                warn(set.union(*(hits[n] for n in relatives)), "自我介绍中的姓氏需要核对 · " + " / ".join(sorted(relatives)))
+            # Age alone is insufficient. Repeated self-introductions often
+            # have a common character even if the name reading is ambiguous.
+            for a, b in combinations(people, 2):
+                if not (a[:2] == b[:2] or name_groups((a, b))
+                        or len(a) >= 3 and len(b) >= 3 and a[1] == b[1]):
+                    continue
+                warn(people[a] | people[b], f"同为 {age} 岁的自我介绍，请核对姓名 · {a} / {b}")
     return findings
 
 

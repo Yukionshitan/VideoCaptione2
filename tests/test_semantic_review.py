@@ -20,7 +20,7 @@ from PyQt5.QtWidgets import QApplication
 
 from app.core.bk_asr.asr_data import ASRData  # noqa: F401
 from app.core.bk_asr.asr_evidence import ASRVerificationEvidence
-from app.components.subtitle_edit_controls import output_review_summary
+from app.components.subtitle_edit_controls import confirm_subtitle_output, output_review_summary
 from app.components.subtitle_table_model import SubtitleTableModel
 from app.core.subtitle_workspace import SubtitleWorkspace
 from app.core.bk_asr.row_retranscriber import (
@@ -262,14 +262,13 @@ class SemanticTests(unittest.TestCase):
         ui, pack, _ = self._review_package()
         ws = ui.workspace
         original = ws.semantic_report
-        ui.semantic_import_btn.show()
         with patch("app.view.subtitle_review_interface.InfoBar"):
             self.assertTrue(ui.import_agent_decisions(str(pack.decisions_path)))
         summary = output_review_summary(ui)
         self.assertEqual((summary.covered, summary.total, summary.risks), (1, 1, ()))
         self.assertFalse(ui._semantic_incomplete())
         self.assertNotIn("复核包已导出", ui.guide_step2_label.text())
-        self.assertTrue(ui.semantic_export_btn.isHidden())
+        self.assertFalse(ui.semantic_export_action.isEnabled())
         saved = serialize_semantic_report(ws.semantic_report)
         rows = list(ui.model._data.values())
         self.assertIsNone(restore_semantic_report(saved, rows, "英语", ws.active_project_context))
@@ -300,6 +299,63 @@ class SemanticTests(unittest.TestCase):
             self.assertTrue(ui.edit_service.undo_last_edit())
             self.assertEqual(ui.model.rowCount(), 1)
             self.assertIn(decision.item_id, ui.workspace.agent_advisories)
+
+    def test_review_and_delivery_without_agent(self):
+        ui = SubtitleReviewInterface(review_scope="all")
+        self.addCleanup(ui.deleteLater)
+        self.addCleanup(ui.close)
+        ws = ui.workspace
+        ws.target_language = LANG
+        with (patch.object(ui, "export_agent_review_pack") as export,
+              patch.object(ui, "start_agent_cli_review") as run_cli,
+              patch.object(ui, "import_agent_decisions") as load):
+            ui.model.update_all({"1": row(1, "ハナです", "小花")})
+            ui._refresh_queue()
+            self.assertIn("可选", ui.agent_menu.title())
+            self.assertIn(ui.semantic_export_action, ui.agent_menu.actions())
+            self.assertIn(ui.agent_import_action, ui.agent_menu.actions())
+            self.assertNotIn("Agent", ui.guide_step2_label.text())
+            self.assertTrue(confirm_subtitle_output(ui, all_layouts=True))
+            ws.semantic_report = scan_subtitles(
+                list(ui.model._data.values()), language=LANG, context=ws.active_project_context,
+                client=client(lambda **kw: response([dict(id=1, kind="name", reason="核对人名")]))
+            )
+            ui._refresh_queue()
+            self.assertIn("批量重听", ui.guide_step2_label.text())
+            self.assertNotIn("Agent", ui.guide_step2_label.text())
+            self.assertFalse(ui.resume_local_action.isEnabled())
+            self.assertEqual(ui._build_batch_relisten_candidates()[0][0].skip_reason, "")
+            ui._set_queue_filter("semantic")
+            ui.queue_table.selectRow(0)
+            ui.detail_dismiss_btn.click()
+            ui._refresh_queue()
+            self.assertFalse(output_review_summary(ui).risks)
+            self.assertTrue(confirm_subtitle_output(ui, all_layouts=True))
+            self.assertFalse(ws.pending_audio_review)
+            self.assertFalse(ws.review_receipts)
+            export.assert_not_called()
+            run_cli.assert_not_called()
+            load.assert_not_called()
+
+    def test_resume_local_review_releases_export_without_resolving_or_editing_rows(self):
+        ui, pack, _ = self._review_package(correction="花です")
+        ws = ui.workspace
+        with patch("app.view.subtitle_review_interface.InfoBar"), patch.object(ui, "_finish_local_worker", return_value=True):
+            ui._on_agent_pack_exported(pack)
+            self.assertIn("等待裁决", ui._build_batch_relisten_candidates()[0][0].skip_reason)
+            self.assertEqual(ui.review_service.count_bulk_adopt_skipped([0]), 1)
+            ws.review_metadata_dirty = False
+            ui.resume_local_action.trigger()
+            self.assertFalse(ui.resume_local_action.isEnabled())
+            self.assertTrue(ws.review_metadata_dirty)
+            self.assertFalse(ui.review_service.review_snapshot().get("pending"))
+            self.assertEqual(ui._build_batch_relisten_candidates()[0][0].skip_reason, "")
+            self.assertEqual(ui.review_service.count_bulk_adopt_skipped([0]), 0)
+            self.assertEqual(ui.model._data["1"]["original_subtitle"], "ハナです")
+            self.assertTrue(output_review_summary(ui).risks)
+            self.assertTrue(pack.decisions_path.is_file())
+            self.assertTrue(ui.import_agent_decisions(str(pack.decisions_path)))
+            self.assertEqual(ui.model._data["1"]["translated_subtitle"], "小花")
 
     def test_bulk_adoption_waits_for_exported_audio_and_reimport_is_idempotent(self):
         ui, pack, _ = self._review_package(correction="花です")
@@ -463,7 +519,7 @@ class SemanticTests(unittest.TestCase):
         self.assertEqual(ui.model._data["1"]["translated_subtitle"], "花")
         self.assertFalse(ui.workspace.agent_advisories[item.item_id]["can_unlock_adopt"])
 
-    def test_qt_button_to_wav_export_import_protected_advice_and_undo(self):
+    def test_qt_menu_to_wav_export_import_protected_advice_and_undo(self):
         with tempfile.TemporaryDirectory() as tmp, (
             patch("app.view.subtitle_review_interface.InfoBar.success")
         ), patch.object(QApplication, "clipboard", return_value=None):
@@ -503,11 +559,11 @@ class SemanticTests(unittest.TestCase):
                 self.assertEqual(ui.workspace.semantic_report.scanned, 4)
                 self.assertEqual(ui._queue_filter, "semantic")
                 self.assertEqual(ui.queue_table.rowCount(), 3)
-                self.assertFalse(ui.semantic_export_btn.isHidden())
+                self.assertTrue(ui.semantic_export_action.isEnabled())
                 self.assertTrue(ui.semantic_cli_action.isEnabled())
                 ui.subtitle_table.selectAll()
                 with patch.object(ui, "_resolve_audition_media", return_value=str(media)):
-                    ui.semantic_export_btn.click()
+                    ui.semantic_export_action.trigger()
                     self.assertTrue(ui._local_worker.wait(10000))
                     application.processEvents()
                 folder = Path(ui.workspace.last_agent_pack_dir)
@@ -523,19 +579,25 @@ class SemanticTests(unittest.TestCase):
                              confidence="high", reason="测试裁决")
                         for i, tr in enumerate(["小兔", "胡萝卜", "没问题"], 1)
                     ])), encoding="utf-8")
-                self.assertFalse(ui.semantic_import_btn.isHidden())
+                self.assertTrue(ui.resume_local_action.isEnabled())
                 application.processEvents()
-                for btn in (ui.semantic_scan_btn, ui.semantic_export_btn, ui.semantic_import_btn):
+                for btn in (ui.semantic_scan_btn, ui.batch_relisten_button, ui.bulk_review_btn):
                     self.assertTrue(ui.command_bar.rect().contains(btn.geometry()))
-                ui.semantic_import_btn.click()
+                ui.agent_import_action.trigger()
                 # The fourth (translation note) item has no decision in this partial file.
-                self.assertFalse(ui.semantic_import_btn.isHidden())
+                self.assertTrue(ui.resume_local_action.isEnabled())
                 self.assertEqual(ui.model._data["1"]["translated_subtitle"], "沙莉")
                 self.assertFalse(ui.workspace.agent_advisories["semantic:s1"]["adoptable"])
                 self.assertTrue(ui.workspace.agent_advisories["semantic:s1"]["can_unlock_adopt"])
                 self.assertEqual(ui.model._data["2"]["translated_subtitle"], "胡萝卜")
                 self.assertEqual(ui.model._data["3"]["translated_subtitle"], "没问题")
+                with patch("app.view.subtitle_review_interface.InfoBar.info"):
+                    ui.resume_local_action.trigger()
+                self.assertFalse(ui.resume_local_action.isEnabled())
+                self.assertIn("semantic:s1", ui.workspace.agent_advisories)
+                self.assertTrue(ui.workspace.review_receipts)
                 self.assertTrue(ui.undo_last_agent_review())
+                self.assertFalse(ui.workspace.pending_audio_review)
                 self.assertEqual(ui.model._data["2"]["translated_subtitle"], "人参")
                 self.assertEqual(ui.model._data["3"]["translated_subtitle"], "大丈夫です")
                 self.assertEqual(ui.queue_table.rowCount(), 3)

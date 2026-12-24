@@ -209,9 +209,9 @@ def humanize_verifier_evidence(
             return (PRIORITY_HIGH, "行内疑似漏句", "单词时间戳异常拉长，复听出现额外对白。请逐句核对并重新切分。")
         if "intra_cue_word_gap" in codes:
             return (
-                PRIORITY_HIGH,
+                PRIORITY_HIGH if ev.secondary_text else PRIORITY_MEDIUM,
                 f"句内存在超长静音断层（总跨度 {dur_s:.1f} 秒）",
-                "这条字幕内部词与词之间夹着数秒空白静音，时间轴大概率提前出现或拖尾。请试听核对声音起止位置并收缩时间。",
+                "词时间戳之间有长间隔，可能是正常停顿。请核对间隔内有无其他对白，以及人声起止时间。",
             )
         if dur_ms >= OVERLONG_ALIGNMENT_MS:
             return (
@@ -264,6 +264,7 @@ class ReviewQueueItem:
     review_with_audio: bool = False
     review_context_hash: str | None = None
     text_only_issue: bool = False
+    related_rows: tuple[int, ...] = ()
 
     @property
     def acoustic_gap(self) -> bool:
@@ -327,7 +328,11 @@ def has_relisten_evidence(item: ReviewQueueItem, row=None) -> bool:
     if item.source in ("manual", "agent", "gap"):
         return False
     if item.source == "semantic":
-        return item.priority == PRIORITY_HIGH and not item.text_only_issue
+        return not item.text_only_issue and (
+            item.priority == PRIORITY_HIGH or any(label in item.title for label in (
+                "长段短句", "问答衔接存疑", "词跨字幕边界",
+            ))
+        )
     if item.category == CATEGORY_TRANSLATION:
         from app.core.subtitle_processor.translation_alignment import is_high_risk_correction_note
         # A source-locked correction may have only a note, without a surviving candidate.
@@ -361,6 +366,19 @@ def relisten_skip_reason(row: dict, *, has_evidence: bool) -> str:
     if not has_evidence:
         return "无明确原声疑点"
     return ""
+
+
+def review_method(item):
+    if item.source == "receipt":
+        return "历史记录"
+    if any(word in item.title for word in ("姓名线索", "称呼不一", "人名称呼", "主客体")):
+        return "结合画面"
+    if item.text_only_issue:
+        return "核对文本"
+    if (item.category in (CATEGORY_MISSING, CATEGORY_RECOGNITION, CATEGORY_ALIGNMENT)
+            or has_relisten_evidence(item) or item.source == "semantic" and not item.text_only_issue):
+        return "核对原声"
+    return "核对文本"
 
 
 def merge_repetition_alerts(items, model_data):
@@ -465,6 +483,8 @@ def deduplicate_row_alerts(
         merged_by_id[primary.item_id] = replace(
             primary,
             priority=best_priority,
+            text_only_issue=all(it.text_only_issue for it in group),
+            related_rows=tuple(sorted({idx for it in group for idx in it.related_rows})),
             plain_reason="\n".join(reasons),
             candidate_a_label=cand_a_label,
             candidate_a_text=cand_a_text,

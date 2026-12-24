@@ -34,7 +34,7 @@ class SemanticScanThread(CancellableThread):
     error = pyqtSignal(str)
 
     def __init__(self, rows, *, language, context, readings, config, previous=None,
-                 cache_scope=None, stretched_words=None):
+                 cache_scope=None, stretched_words=None, boundary_words=None, auto_listen=False):
         super().__init__()
         self.rows = rows
         self.language = language
@@ -43,6 +43,8 @@ class SemanticScanThread(CancellableThread):
         self.previous = previous
         self.cache_scope = cache_scope
         self.stretched_words = stretched_words
+        self.boundary_words = boundary_words
+        self.auto_listen = auto_listen
         self.config = config
 
     @cancellable_run
@@ -51,6 +53,7 @@ class SemanticScanThread(CancellableThread):
             report = scan_subtitles(
                 self.rows, language=self.language, context=self.context, readings=self.readings,
                 previous=self.previous, cache_scope=self.cache_scope, stretched_words=self.stretched_words,
+                boundary_words=self.boundary_words,
                 config=self.config, stop_event=self.cancel_token.event, progress=self.progress.emit,
             )
             check_cancelled()
