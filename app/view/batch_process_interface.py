@@ -1,7 +1,7 @@
 import json
 from copy import copy
 from dataclasses import asdict
-from PyQt5.QtCore import Qt, QUrl, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication,
     QWidget,
@@ -100,6 +100,7 @@ class BatchProcessInterface(QWidget):
         self._home_conflict_checker = None
         self._queue_path = APPDATA_PATH / "batch_queue.json"
         self._restoring_queue = False
+        self._closing = False
 
         self.init_ui()
         self.setup_connections()
@@ -586,7 +587,7 @@ class BatchProcessInterface(QWidget):
         )
 
     def _save_queue(self):
-        if self._restoring_queue:
+        if self._restoring_queue or self._closing:
             return
         rows = []
         for row in range(self.task_table.rowCount()):
@@ -668,9 +669,21 @@ class BatchProcessInterface(QWidget):
         finally:
             self._restoring_queue = False
 
-    def closeEvent(self, event):
+    def begin_shutdown(self):
+        if self._closing:
+            return
+        # A queued checkpoint after stop_all() must not replace the last
+        # recoverable snapshot with the now empty scheduler state.
         self._save_queue()
-        self.batch_thread.stop_all()
+        self._closing = True
+        self.batch_thread.stop_all(wait_for_scheduler=False)
+
+    def closeEvent(self, event):
+        self.begin_shutdown()
+        if not self.batch_thread.wait(0):
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
         super().closeEvent(event)
 
     def _show_task_error(self, file_path):

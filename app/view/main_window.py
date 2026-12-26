@@ -19,6 +19,8 @@ from app.core.storage.review_cleanup import cleanup_review_files, managed_agent_
 from app.core.subtitle_media import prune_stale_links
 from app.core.storage.constants import CACHE_CONFIG
 from app.core.utils.cancellation import terminate_tracked_processes
+from app.qt_runtime import enable_gui_fault_log
+from app.thread.cancellable_thread import CancellableThread
 from app.view.batch_process_interface import BatchProcessInterface
 from app.view.glossary_interface import GlossaryInterface
 from app.view.home_interface import HomeInterface
@@ -32,7 +34,9 @@ LOGO_PATH = ASSETS_PATH / "logo.png"
 class MainWindow(FluentWindow):
 
     def __init__(self):
+        enable_gui_fault_log()
         super().__init__()
+        self._close_on_ready = False
         self.initWindow()
 
         # 创建子界面
@@ -61,6 +65,14 @@ class MainWindow(FluentWindow):
 
         # 后台静默清理过期缓存与孤立证据
         self._start_background_cache_cleanup()
+        self._exit_confirmed = False
+        self._pages_closed = False
+        self._close_retry = QTimer(self)
+        self._close_retry.setSingleShot(True)
+        self._close_retry.timeout.connect(self.close)
+        QApplication.instance().aboutToQuit.connect(self._finish_shutdown)
+        if self._close_on_ready:
+            self._close_retry.start(0)
 
         # 注册退出处理， 清理进程
         import atexit
@@ -335,42 +347,63 @@ class MainWindow(FluentWindow):
         if hasattr(self, "homeInterface"):
             self.homeInterface.subtitle_review_interface.sync_compact_layout()
 
+    def _begin_shutdown(self):
+        if self._exit_confirmed:
+            return
+        self._exit_confirmed = True
+        self._task_timer.stop()
+        self.setEnabled(False)
+        self.batchProcessInterface.begin_shutdown()
+        self.settingInterface.stop_background_tasks()
+        self.subtitleStyleInterface.stop_background_tasks()
+        self.homeInterface.begin_shutdown()
+
+    def _shutdown_pending(self, *, wait=False):
+        # Check the producer first: it may still be constructing a worker
+        # inside a slow media probe when stop_all() returns.
+        scheduler = self.batchProcessInterface.batch_thread
+        scheduler_done = scheduler.wait() if wait else scheduler.wait(0)
+        workers_pending = CancellableThread.stop_pending(wait=wait)
+        ocr_pending = self.homeInterface.transcription_interface.ocr_shutdown_pending(wait=wait)
+        if wait:
+            self._cleanup_thread.join()
+        return not scheduler_done or workers_pending or ocr_pending or self._cleanup_thread.is_alive()
+
+    def _finish_shutdown(self):
+        # A direct QApplication.quit() can bypass closeEvent entirely.
+        self._begin_shutdown()
+        self._shutdown_pending(wait=True)
+        self._close_pages()
+
+    def _close_pages(self):
+        if self._pages_closed:
+            return
+        self._pages_closed = True
+        for page in (self.homeInterface, self.glossaryInterface, self.logInterface,
+                     self.batchProcessInterface, self.subtitleStyleInterface, self.settingInterface):
+            page.close()
+
     def closeEvent(self, event):
-        if not getattr(self, "_exit_confirmed", False):
+        # The splash screen pumps events before all task owners exist.
+        if not hasattr(self, "_close_retry"):
+            self._close_on_ready = True
+            event.ignore()
+            return
+        if not self._exit_confirmed:
             if not self._confirm_subtitle_close():
                 event.ignore()
                 return
-            self._exit_confirmed = True
-            if hasattr(self, "_task_timer"):
-                self._task_timer.stop()
-            self.setEnabled(False)
-            for name in ("settingInterface", "subtitleStyleInterface"):
-                page = getattr(self, name, None)
-                if page is not None:
-                    page.stop_background_tasks()
-        # A running HTTP call cannot be forcibly interrupted. Keep Qt alive
-        # to deliver completion signals without blocking the GUI event loop.
-        from app.thread.cancellable_thread import AuxiliaryThread
-        if AuxiliaryThread.stop_pending() or any(w is not None and w.isRunning() for w in (
-                getattr(getattr(self, "settingInterface", None), "connection_thread", None),
-                getattr(getattr(self, "subtitleStyleInterface", None), "preview_thread", None))):
+            self._begin_shutdown()
+        if self._shutdown_pending():
             event.ignore()
-            QTimer.singleShot(100, self.close)
+            self.setWindowTitle(self.tr("正在停止后台任务，请稍候…"))
+            if not self._close_retry.isActive():
+                self._close_retry.start(100)
             return
+        self._close_retry.stop()
         super().closeEvent(event)
         if event.isAccepted():
-            if hasattr(self, "homeInterface"):
-                self.homeInterface.close()
-            if hasattr(self, "glossaryInterface"):
-                self.glossaryInterface.close()
-            if hasattr(self, "logInterface"):
-                self.logInterface.close()
-            if hasattr(self, "batchProcessInterface"):
-                self.batchProcessInterface.close()
-            if hasattr(self, "subtitleStyleInterface"):
-                self.subtitleStyleInterface.close()
-            if hasattr(self, "settingInterface"):
-                self.settingInterface.close()
+            self._close_pages()
             QApplication.quit()
 
     def _save_workspace_for_exit(self, home) -> bool:
@@ -510,12 +543,12 @@ class MainWindow(FluentWindow):
                     pass
 
     def _start_background_cache_cleanup(self):
-        thread = threading.Thread(
+        self._cleanup_thread = threading.Thread(
             target=self._run_startup_cache_cleanup,
             name="startup-cache-cleanup",
             daemon=True,
         )
-        thread.start()
+        self._cleanup_thread.start()
 
     def stop(self):
         # 仅终止应用登记的任务子进程，避免误杀系统打开的浏览器或文件夹等无关进程

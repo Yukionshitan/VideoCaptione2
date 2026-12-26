@@ -1,6 +1,7 @@
 """Keep cancelled workers alive until their native QThread actually finishes."""
 from functools import wraps
 
+from PyQt5 import sip
 from PyQt5.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
 
 from app.core.utils.cancellation import CancellationToken, TaskCancelled, cancellation_scope
@@ -13,7 +14,10 @@ _running_threads = set()
 class _ThreadRegistry(QObject):
     @pyqtSlot()
     def release(self):
-        _running_threads.discard(self.sender())
+        worker = self.sender()
+        # A queued notification can belong to a previous run of this object.
+        if worker is not None and not worker.isRunning():
+            _running_threads.discard(worker)
 
 
 # Imported on the application thread. Batch workers are constructed inside a
@@ -67,16 +71,29 @@ class CancellableThread(QThread):
         self.cancel_token.cancel(async_kill=True)
         self.requestInterruption()
 
+    @classmethod
+    def stop_pending(cls, *, wait=False):
+        """Cancel the entire snapshot before joining any one worker.
+
+        Poll with wait(0) during normal close. Only block if Qt is already
+        leaving its event loop and another timer tick is impossible.
+        """
+        workers = []
+        for worker in tuple(_running_threads):
+            if not isinstance(worker, cls):
+                continue
+            if sip.isdeleted(worker):
+                _running_threads.discard(worker)
+                continue
+            if worker.isRunning() and not worker.cancel_token.event.is_set():
+                worker.stop()
+            workers.append(worker)
+        if wait:
+            for worker in workers:
+                worker.wait()
+            return False
+        return any(not worker.wait(0) for worker in workers)
+
 
 class AuxiliaryThread(CancellableThread):
-    """Short-lived UI workers that must drain before the Qt event loop exits."""
-
-    @staticmethod
-    def stop_pending():
-        pending = False
-        for thread in tuple(_running_threads):
-            if isinstance(thread, AuxiliaryThread) and thread.isRunning():
-                if not thread.cancel_token.event.is_set():
-                    thread.stop()
-                pending = True
-        return pending
+    """Short-lived UI workers registered alongside the main task workers."""

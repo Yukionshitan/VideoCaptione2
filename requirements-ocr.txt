@@ -1,0 +1,11 @@
+# Windows x64 / CPython 3.11. Use the CUDA 12.8 wheel, never a CPU build.
+# This optional component is installed separately from the ASR and GUI packages.
+torch==2.9.1+cu128
+transformers==4.57.6
+av==18.1.1
+numpy==2.4.6
+scipy==1.17.1
+Pillow==12.3.0
+safetensors==0.8.0
+tokenizers==0.22.2
+huggingface-hub==0.36.2

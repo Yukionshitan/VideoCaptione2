@@ -5,6 +5,7 @@ import sys
 import tempfile
 from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,17 @@ if claimed and len(sys.argv) == 4:
 
 @unittest.skipUnless(os.name == "nt", "The packaged launcher is Windows-only")
 class SingleInstanceTests(unittest.TestCase):
+    def test_no_enumerable_windows_still_uses_the_mutex(self):
+        from app import single_instance as guard
+
+        error = guard.win32gui.error(guard.winerror.ERROR_FILE_NOT_FOUND, "EnumWindows", "no desktop")
+        with patch.object(guard.win32gui, "EnumWindows", side_effect=error):
+            self.assertIsNone(guard._find_running_window("test.exe"))
+        denied = guard.win32gui.error(guard.winerror.ERROR_ACCESS_DENIED, "EnumWindows", "denied")
+        with patch.object(guard.win32gui, "EnumWindows", side_effect=denied):
+            with self.assertRaises(guard.win32gui.error):
+                guard._find_running_window("test.exe")
+
     def test_second_process_exits_and_launch_is_available_after_owner_exits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

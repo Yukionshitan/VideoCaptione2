@@ -62,7 +62,13 @@ def _find_running_window(executable: str) -> int | None:
             pass
         return True
 
-    win32gui.EnumWindows(visit, None)
+    try:
+        win32gui.EnumWindows(visit, None)
+    except win32gui.error as exc:
+        # Some Windows desktops have no enumerable windows at startup.
+        # Activation is best-effort. The install mutex still owns the launch.
+        if exc.winerror != winerror.ERROR_FILE_NOT_FOUND:
+            raise
     return match
 
 

@@ -1,43 +1,37 @@
 """Non-modal GPU OCR job. Loaded only from the transcription page."""
 import json
-import os
 from pathlib import Path
 
-from PyQt5.QtCore import QObject, QProcess, pyqtSignal
+from PyQt5.QtCore import QObject, QProcess, QProcessEnvironment, pyqtSignal
 
 from app.config import MODEL_PATH
 from app.core.subtitle_media import remember_media
 from app.core.task_factory import TaskFactory
 from app.core.utils.logger import setup_logger
-from scripts.ocr_export import export
+from scripts.ocr_export import consolidate, export
+from scripts.ocr_layout import OcrOptions
+from scripts.ocr_runtime import model_path, package_path
 
 ROOT = Path(__file__).resolve().parents[1]
 logger = setup_logger(__name__)
 
 
 def default_model():
-    override = os.environ.get("VIDEOCAPTIONER_MANGA_OCR_MODEL")
-    local = MODEL_PATH / "manga_ocr"
-    if override or local.is_dir():
-        return Path(override or local)
-    # Optional external weights, machine-specific and excluded from Git.
-    try:
-        location = (ROOT / ".ocr-model.local").read_text(encoding="utf-8-sig").strip()
-    except (OSError, UnicodeError):
-        return local
-    return Path(location) if location else local
+    return model_path(ROOT, MODEL_PATH)
 
 
 class OcrJob(QObject):
     progress = pyqtSignal(int, str)
     detail = pyqtSignal(str)
     completed = pyqtSignal(object)
+    previewed = pyqtSignal(object)
     error = pyqtSignal(str)
     cancelled = pyqtSignal()
 
-    def __init__(self, task, model, parent=None):
+    def __init__(self, task, model, parent=None, *, options=None):
         super().__init__(parent)
         self.task = task
+        self.options = options or OcrOptions()
         self.model = Path(model)
         self.duration = 0
         self.rows = []
@@ -58,10 +52,22 @@ class OcrJob(QObject):
                 and any((self.model / f).is_file() for f in ("pytorch_model.bin", "model.safetensors"))):
             self.fail("模型目录缺少 MangaOCR 权重、配置或字典，请在转录页修改路径")
             return
+        packages = package_path(ROOT)
+        missing = [pkg for pkg in ("torch", "av", "PIL", "scipy", "numpy", "transformers")
+                   if not (packages / pkg).is_dir()]
+        if missing:
+            self.fail(f"OCR GPU 组件缺少 {', '.join(missing)}，请检查 {packages}。语音转录仍可单独使用")
+            return
+        env = QProcessEnvironment.systemEnvironment()
+        for key in ("PYTHONHOME", "PYTHONPATH"):
+            env.remove(key)
+        env.insert("HF_HUB_OFFLINE", "1")
+        env.insert("HF_HUB_DISABLE_TELEMETRY", "1")
+        self.process.setProcessEnvironment(env)
         self.progress.emit(0, "正在初始化 NVDEC")
         self.process.start(str(ROOT / "runtime/python.exe"), [
-            "-B", "-X", "utf8", str(ROOT / "scripts/ocr_worker.py"),
-            str(self.task.file_path), str(self.model), "manga"])
+            "-B", "-X", "utf8", "-X", "faulthandler", str(ROOT / "scripts/ocr_worker.py"),
+            str(self.task.file_path), str(self.model), "manga", self.options.encode()])
 
     def stop(self):
         if not self.done:
@@ -105,7 +111,10 @@ class OcrJob(QObject):
                 logger.info("MangaOCR CUDA FP16 + NVDEC · %s", self.device)
             elif line.startswith("NVDEC ") and line[6:].isdigit():
                 sec = int(line[6:]) // 1000
-                pct = min(99, int(100 * sec / self.duration)) if self.duration else 0
+                if self.options.preview_ms is not None:
+                    pct = max(0, min(99, (int(line[6:]) - self.options.preview_ms) // 80))
+                else:
+                    pct = min(99, int(100 * sec / self.duration)) if self.duration else 0
                 self.progress.emit(pct, f"硬字幕 OCR · {sec // 60:02d}:{sec % 60:02d} · {len(self.rows)} 条")
             else:
                 self.errors.extend(raw + b"\n")
@@ -126,14 +135,26 @@ class OcrJob(QObject):
                 raise ValueError(self.invalid or "OCR 结果不完整")
             if status != QProcess.NormalExit or code:
                 error = (self.errors + self.pending).decode("utf8", "replace").strip()
-                logger.error("GPU OCR 进程失败：%s", error)
+                logger.error("GPU OCR 进程失败 (exit=0x%08X)：%s", code & 0xffffffff, error)
                 detail = error.splitlines()[-1] if error else self.process.errorString()
+                if "out of memory" in detail.lower():
+                    detail = "显存不足，请关闭占用显存的程序后重试。"
+                elif any(key in detail.lower() for key in (
+                        "no stream is compatible", "avcodec_send_packet", "cuda_error",
+                        "nvcuda", "cuda driver", "no cuda", "av_hwdevice_ctx_create")):
+                    detail = "NVDEC 无法解码此视频，请检查显卡、驱动和视频编码。"
                 raise RuntimeError("GPU OCR 失败，未回退 CPU。\n" + detail[:400])
             if self.rows and not self.device:
                 raise RuntimeError("未收到 MangaOCR CUDA 设备信息，已停止导出")
+            if self.options.preview_ms is not None:
+                rows = consolidate(self.rows) if self.rows else []
+                self.done = True
+                self.previewed.emit(rows)
+                self.deleteLater()
+                return
             video = Path(self.task.file_path)
             dest = TaskFactory.work_project_dir(str(video)) / "subtitle" / (video.stem + ".ocr.srt")
-            output, count, review = export(self.rows, dest, gpu=self.device)
+            output, count, review = export(self.rows, dest, gpu=self.device, options=self.options)
             self.task.output_path = str(output)
             remember_media(output, video)
             self.detail.emit(f"{self.device} · 共 {count} 条，低分 {review} 条")

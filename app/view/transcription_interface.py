@@ -28,7 +28,6 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     IndeterminateProgressRing,
-    LineEdit,
     PrimaryPushButton,
     ProgressRing,
     PushButton,
@@ -41,6 +40,7 @@ from qfluentwidgets import (
 
 from app.common.config import cfg
 from app.common.signal_bus import signalBus
+from app.components.ocr_panel import OcrPanel
 from app.components.LanguageSettingDialog import LanguageSettingDialog
 from app.components.page_style import (
     CONTROL_HEIGHT,
@@ -355,7 +355,7 @@ class VideoInfoCard(CardWidget):
                 parent=self,
             )
 
-    def start_transcription(self, need_create_task=True):
+    def start_transcription(self, need_create_task=True, *, trial=False):
         """开始转录过程"""
         if self.transcription_interface.is_processing:
             return
@@ -382,7 +382,7 @@ class VideoInfoCard(CardWidget):
 
         try:
             if getattr(self.transcription_interface, "use_ocr", False):
-                self.start_ocr(need_create_task)
+                self.start_ocr(need_create_task, trial=trial)
                 return
             if need_create_task:
                 if self.video_info is None:
@@ -418,17 +418,24 @@ class VideoInfoCard(CardWidget):
         except Exception as error:
             self.on_transcript_error(str(error))
 
-    def start_ocr(self, manual):
+    def start_ocr(self, manual, *, trial=False):
         from scripts.ocr_app import OcrJob
 
         page = self.transcription_interface
+        page.ocr_card.stop()
+        options = page.ocr_card.settings(trial)
+        task = self.task
         if manual:
             if not self.video_info:
                 raise ValueError("请先加载视频")
-            self.task = TranscribeTask(file_path=self.video_info.file_path, use_ocr=True, need_next_task=True)
-            page.task = self.task
+            task = TranscribeTask(file_path=self.video_info.file_path, use_ocr=True, need_next_task=True)
+            if not trial:
+                self.task = page.task = task
         page.ocr_device.setText("正在初始化 NVIDIA GPU…")
-        self.ocr_job = OcrJob(self.task, page.ocr_path.text().strip(), self)
+        page.ocr_card.result.setToolTip("")
+        page.ocr_card.result.setText("试识别中…" if trial else "识别完成后进入原文核查")
+        self.ocr_job = OcrJob(task, page.ocr_path.text().strip(), self, options=options)
+        self.ocr_job.previewed.connect(self.on_ocr_preview)
         self.ocr_job.progress.connect(self.on_transcript_progress)
         self.ocr_job.detail.connect(page.ocr_device.setText)
         self.ocr_job.completed.connect(self.on_transcript_finished)
@@ -439,13 +446,25 @@ class VideoInfoCard(CardWidget):
             return
         self.launch_ocr()
 
+    def on_ocr_preview(self, rows):
+        panel = self.transcription_interface.ocr_card
+        self._finish_transcription(self.tr("开始转录"))
+        self.on_transcript_progress(100, "试识别完成 · 未保存")
+        if not rows:
+            panel.device.setText("未找到字幕")
+            panel.result.setText("此片段未读出字幕。请调整时间、区域或文字样式后重试。")
+            return
+        result = "  /  ".join(row["text"].replace("\n", " ") for row in rows)
+        panel.result.setText(result[:180] + ("…" if len(result) > 180 else ""))
+        panel.result.setToolTip(result)
+
     def launch_ocr(self):
         info = self.video_info
-        if not info or Path(info.file_path).absolute() != Path(self.task.file_path).absolute():
+        if not info or Path(info.file_path).absolute() != Path(self.ocr_job.task.file_path).absolute():
             self.ocr_job.fail("视频信息与当前任务不匹配，请重新选择视频")
             return
-        if (info.width, info.height) != (1280, 720):
-            self.ocr_job.fail("硬字幕 OCR 仅支持 1280 × 720 视频，请更换文件或切换语音引擎")
+        if not info.width or not info.height:
+            self.ocr_job.fail("硬字幕 OCR 需要视频画面。音频文件请切换到语音引擎")
             return
         self.ocr_job.duration = info.duration_seconds or 0
         self.ocr_job.start()
@@ -519,6 +538,7 @@ class VideoInfoCard(CardWidget):
 
     def on_transcript_cancelled(self):
         if self.ocr_job is not None:
+            self.transcription_interface.ocr_card.result.clear()
             self.transcription_interface.ocr_device.setText("已取消 · 未导出字幕")
         self._finish_transcription(self.tr("重新转录"))
         self.progress_ring.setValue(0)
@@ -528,6 +548,7 @@ class VideoInfoCard(CardWidget):
 
     def on_transcript_error(self, error):
         if getattr(self.transcription_interface, "use_ocr", False):
+            self.transcription_interface.ocr_card.result.clear()
             self.transcription_interface.ocr_device.setText("识别失败，请查看上方错误信息")
         self._finish_transcription(self.tr("重新转录"))
         self._set_progress_busy(False)
@@ -622,21 +643,10 @@ class TranscriptionInterface(QWidget):
         self.transcription_setting_card.setMinimumHeight(220)
         self.main_layout.addWidget(self.transcription_setting_card, 1)
 
-        self.ocr_card = CardWidget(self)
-        layout = QVBoxLayout(self.ocr_card)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
-        layout.addWidget(BodyLabel("日文硬字幕 · MangaOCR", self.ocr_card))
-        hint = CaptionLabel("仅本次视频 · 1280 × 720 底部靠左的白描边字幕 · 完成后进入原文核查", self.ocr_card)
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        self.ocr_device = BodyLabel("", self.ocr_card)
-        self.ocr_device.setWordWrap(True)
-        layout.addWidget(self.ocr_device)
-        layout.addWidget(CaptionLabel("本地模型目录", self.ocr_card))
-        self.ocr_path = LineEdit(self.ocr_card)
-        layout.addWidget(self.ocr_path)
-        layout.addStretch()
+        self.ocr_card = OcrPanel(self)
+        self.ocr_device = self.ocr_card.device
+        self.ocr_path = self.ocr_card.path
+        self.ocr_card.try_button.clicked.connect(lambda: self.video_info_card.start_transcription(trial=True))
         self.main_layout.addWidget(self.ocr_card, 1)
         self.ocr_card.hide()
 
@@ -719,14 +729,16 @@ class TranscriptionInterface(QWidget):
         self.model_button.setIcon(FluentIcon.VIDEO if self.use_ocr else FluentIcon.MICROPHONE)
         self.page_header.title_label.setText(self.tr("硬字幕转录" if self.use_ocr else "语音转录"))
         self.video_info_card.empty_hint_label.setText(
-            self.tr("拖入 1280 × 720 视频") if self.use_ocr else self.tr("支持常见音视频格式，可直接拖入")
+            self.tr("拖入带日文硬字幕的视频") if self.use_ocr else self.tr("支持常见音视频格式，可直接拖入")
         )
         if self.use_ocr:
             from scripts.ocr_app import default_model
+            self.ocr_card.set_media(self.video_info_card.video_info)
             if not self.ocr_path.text():
                 self.ocr_path.setText(str(default_model()))
             self.ocr_device.setText("NVIDIA GPU · CUDA FP16 + NVDEC")
             return
+        self.ocr_card.stop()
         self.transcription_setting_card.on_model_changed(model_name)
         for model in TranscribeModelEnum:
             if model.value == model_name:
@@ -785,6 +797,8 @@ class TranscriptionInterface(QWidget):
         if (self.use_ocr and getattr(self.task, "use_ocr", False)
                 and self.task.file_path != file_path):
             self._set_value()
+        if self.use_ocr or self.ocr_card.media is not None:
+            self.ocr_card.set_media(None)
         self.video_info_card.video_info = None
         self.video_info_card.start_button.setEnabled(False)
         for previous in tuple(self._info_threads):
@@ -802,6 +816,8 @@ class TranscriptionInterface(QWidget):
         if self.video_info_thread is not None and self.sender() is self.video_info_thread:
             try:
                 self.video_info_card.update_info(info)
+                if self.use_ocr:
+                    self.ocr_card.set_media(info)
                 if self.video_info_card.ocr_job is not None:
                     self.video_info_card.launch_ocr()
             except OSError as error:
@@ -823,7 +839,7 @@ class TranscriptionInterface(QWidget):
         self.open_file_action.setEnabled(not processing)
         self.model_button.setEnabled(not processing)
         self.transcription_setting_card.setEnabled(not processing)
-        self.ocr_path.setEnabled(not processing)
+        self.ocr_card.setEnabled(not processing)
 
     def _on_video_info_error(self, error_msg):
         """处理视频信息提取错误"""
@@ -893,9 +909,26 @@ class TranscriptionInterface(QWidget):
                     parent=self,
                 )
 
-    def closeEvent(self, event):
-        self.video_info_card.stop()
+    def begin_shutdown(self):
+        # Invalidate already queued probe results before they can start OCR.
         self.video_info_thread = None
+        self.ocr_card.stop()
+        job = self.video_info_card.ocr_job
+        if job is not None:
+            job.stop()
+
+    def ocr_shutdown_pending(self, *, wait=False):
+        job = self.video_info_card.ocr_job
+        if job is None or job.process.state() == QProcess.NotRunning:
+            return False
+        if wait:
+            job.process.waitForFinished(-1)
+        return job.process.state() != QProcess.NotRunning
+
+    def closeEvent(self, event):
+        self.video_info_thread = None
+        self.ocr_card.stop()
+        self.video_info_card.stop()
         for thread in tuple(self._info_threads):
             thread.stop()
         super().closeEvent(event)

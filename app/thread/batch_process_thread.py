@@ -195,6 +195,8 @@ class BatchProcessThread(QThread):
                 continue
             try:
                 lane, stage = self._prepare_entry_stage(task)
+                if not self._active(task):
+                    continue
                 logger.debug(
                     "批处理任务入队 file=%s lane=%s stage=%s",
                     task.file_path,
@@ -444,6 +446,8 @@ class BatchProcessThread(QThread):
         """Register ownership, wire generation-bound signals on GUI QObject, and start a worker."""
         batch_task.current_thread = thread
         self._track_thread(batch_task, thread, generation=generation)
+        if not self._active(batch_task):
+            return
         if connect_skipped_summary and hasattr(thread, "skipped_summary"):
             thread.skipped_summary.connect(
                 partial(
@@ -1144,7 +1148,7 @@ class BatchProcessThread(QThread):
                         self.task_queue.queue.remove(queued_task)
         self.scheduler.cancel(file_path, retiring_worker=retiring)
 
-    def stop_all(self):
+    def stop_all(self, *, wait_for_scheduler=True):
         self.is_running = False
         retiring_by_lane: Dict[ResourceLane, list] = {}
         for task in list(self.current_tasks.values()):
@@ -1153,9 +1157,10 @@ class BatchProcessThread(QThread):
             if lane is not None and task.current_thread is not None:
                 retiring_by_lane.setdefault(lane, []).append(task.current_thread)
         self.scheduler.cancel_all(retiring_workers=retiring_by_lane)
-        # The queue loop wakes immediately on cancel_all; never wait for media/API work
-        # on the GUI thread. CancellableThread retains still-running workers.
-        self.wait(500)
+        # The normal "clear queue" operation still waits briefly for the loop.
+        # Application shutdown polls the scheduler separately until it has exited.
+        if wait_for_scheduler:
+            self.wait(500)
         # 停止所有线程
         with self._thread_lock:
             threads = list(self.threads)

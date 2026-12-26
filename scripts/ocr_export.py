@@ -1,4 +1,4 @@
-"""Optional fixed-layout OCR adapter. No model dependencies in the GUI process."""
+"""Validate and publish OCR results without model dependencies in the GUI process."""
 import json
 import unicodedata
 from difflib import SequenceMatcher
@@ -51,7 +51,7 @@ def consolidate(rows):
                 continue
         cues.append(row)
     if not cues:
-        raise ValueError("未识别到字幕，请确认视频使用 720p 底部白描边预设")
+        raise ValueError("未识别到字幕。请在有字幕的片段试识别，检查选区和文字样式")
     # A transient second-line digit over an otherwise unchanged cue can come
     # from the moving background. Require matching text on both sides.
     merged = []
@@ -74,7 +74,7 @@ def consolidate(rows):
 _PARENS = str.maketrans("()", "（）")
 
 
-def export(rows, requested, *, backend="manga", gpu=""):
+def export(rows, requested, *, backend="manga", gpu="", options=None):
     from app.core.bk_asr.asr_data import ASRData, ASRDataSeg, reserve_srt_output
 
     if backend != "manga":
@@ -102,7 +102,8 @@ def export(rows, requested, *, backend="manga", gpu=""):
         break
     try:
         with file:
-            json.dump(dict(model=model, device=device, gpu=gpu, decoder="NVDEC", sample_ms=200, cues=cues),
+            json.dump(dict(model=model, device=device, gpu=gpu, decoder="NVDEC", sample_ms=200,
+                           settings=json.loads(options.encode()) if options else {}, cues=cues),
                       file, ensure_ascii=False, indent=2)
         data.to_srt(layout="仅原文", save_path=str(output))
     except BaseException:

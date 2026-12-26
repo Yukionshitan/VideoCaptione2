@@ -15,6 +15,7 @@ __pycache__/
 # Packaged runtime, executables & bundled binaries
 runtime/
 runtime-gpu/
+runtime-ocr/
 resource/bin/
 *.exe
 *.dat

@@ -1,6 +1,28 @@
-"""Configure the platform plugin shipped with the Windows distribution."""
+"""Qt platform and native fault diagnostics for the desktop app."""
+from datetime import datetime
+import faulthandler
 import os
 from pathlib import Path
+
+
+def enable_gui_fault_log():
+    """Keep a separate descriptor alive through Qt teardown and app.log rotation."""
+    if faulthandler.is_enabled():
+        return
+    from app.config import LOG_PATH, VERSION
+
+    try:
+        path = LOG_PATH / "native-crash.log"
+        if path.exists() and path.stat().st_size >= 2 * 1024 * 1024:
+            path.replace(path.with_suffix(".log.1"))
+        stream = path.open("a", encoding="utf-8")
+        print(datetime.now().isoformat(timespec="seconds"), VERSION, "GUI",
+              f"pid={os.getpid()}", file=stream, flush=True)
+        # faulthandler retains the file object until disabled.
+        faulthandler.enable(file=stream, all_threads=True)
+    except (OSError, RuntimeError, ValueError):
+        # Diagnostics are optional on a read-only or locked installation.
+        return
 
 
 def configure_qt_platform():

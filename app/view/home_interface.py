@@ -671,6 +671,16 @@ class HomeInterface(QWidget):
         if hasattr(target, "retranslate_selected_rows"):
             target.retranslate_selected_rows(row_indices)
 
+    def begin_shutdown(self):
+        # Keep receiving worker cleanup signals, but never chain a queued
+        # result into the next page once the user has confirmed exit.
+        for page in (self.task_creation_interface, self.transcription_interface,
+                     self.asr_review_interface, self.subtitle_optimization_interface,
+                     self.subtitle_review_interface, self.video_synthesis_interface):
+            page.blockSignals(True)
+        self.task_creation_interface.cancel_downloads()
+        self.transcription_interface.begin_shutdown()
+
     def closeEvent(self, event):
         # 关闭事件，关闭所有子界面并清理共享播放器
         try:
