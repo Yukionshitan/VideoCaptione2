@@ -19,7 +19,7 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from openai import OpenAI
+from app.core.utils.openai_compat import OpenAI
 
 from app.config import CACHE_PATH
 from app.core.storage.cache_manager import CacheManager

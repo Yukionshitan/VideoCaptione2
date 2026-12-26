@@ -1,7 +1,7 @@
 import os
 from typing import Optional
 
-from openai import OpenAI
+from app.core.utils.openai_compat import OpenAI
 
 from ..utils.logger import setup_logger
 from .asr_data import ASRData, ASRDataSeg, TIMING_ORIGIN_REAL_WORD, TIMING_ORIGIN_UNKNOWN

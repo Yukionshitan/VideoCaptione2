@@ -475,6 +475,12 @@ class HomeInterface(QWidget):
             self._show_busy_message(busy)
             return
         downloaded_sub = self.task_creation_interface.consume_downloaded_subtitle(file_path)
+        if self.task_creation_interface.ocr_selected:
+            from app.core.entities import TranscribeTask
+            self.task_creation_interface.set_ocr_selected(False)
+            self._start_stage(self.transcription_interface, lambda path, **kw: TranscribeTask(
+                file_path=path, use_ocr=True, **kw), file_path)
+            return
         extra = {"downloaded_subtitle_path": downloaded_sub} if downloaded_sub else {}
         self._start_stage(self.transcription_interface, TaskFactory.create_transcribe_task, file_path, **extra)
 
@@ -506,6 +512,9 @@ class HomeInterface(QWidget):
             return
         self._pending_transcription_result = None
         mode = str(cfg.asr_review_mode.value or "smart").strip().lower()
+        task = self.transcription_interface.task
+        if getattr(task, "use_ocr", False) and task.output_path == file_path:
+            mode = "pro"
         if mode == "pro":
             self.stackedWidget.setCurrentWidget(self.asr_review_interface)
             self._sync_workflow_tabs()

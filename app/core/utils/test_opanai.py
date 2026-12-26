@@ -1,4 +1,4 @@
-import openai
+from app.core.utils import openai_compat as openai
 
 from app.core.subtitle_processor.rate_limit import normalize_llm_credentials
 

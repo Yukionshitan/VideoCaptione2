@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import anyio
 from anyio.from_thread import start_blocking_portal
-from openai import AsyncOpenAI
+from app.core.utils.openai_compat import AsyncOpenAI
 
 
 class TranslationClient:

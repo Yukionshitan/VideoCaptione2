@@ -24,7 +24,10 @@ resource/bin/
 
 # Local user data, settings (may contain API keys), caches, logs & models
 AppData/
+/.ocr-model.local
 work-dir/
+# Local subtitle review projects (media transcripts and editor drafts)
+/[0-9]*-review/
 debug.log
 *.log
 *.db

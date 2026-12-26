@@ -194,6 +194,16 @@ tests/                        # 590+ 项自动化单元与集成测试
 .\runtime\python.exe _pystand_static.int
 ```
 
+### 可选的日文硬字幕 OCR
+
+在「创建任务」的识别预设或「语音转录」的识别引擎里选「硬字幕 OCR」。任务使用当前视频，进度和取消操作都在转录页。识别完成后进入原文核查，确认后再翻译。这个选项只作用于单个视频，不更改默认语音引擎。
+
+- 当前预设匹配 1280 × 720、8 位、底部靠左的白描边日文字幕，最多两行，每 200 毫秒采样一次。居中或其他位置的字幕可能漏识别。
+- 视频使用 NVIDIA NVDEC 解码，MangaOCR 使用 CUDA FP16 推理。两者都不回退到 CPU。分组、部分预处理及文件读写仍使用 CPU。
+- 本地模型目录应包含 `config.json`、`vocab.txt` 和 `model.safetensors` 或 `pytorch_model.bin`。可在转录页编辑目录。默认依次查找环境变量 `VIDEOCAPTIONER_MANGA_OCR_MODEL`、`AppData/models/manga_ocr/`、项目根目录 `.ocr-model.local` 内的单行路径。权重和本机路径不随代码提交。
+- 识别子进程用内置 Python 加载 `runtime-gpu/Lib/site-packages`。本机验证组合为 Python 3.11、PyAV 18.1.1、PyTorch 2.9.1+cu128、Transformers 4.57.6、NumPy、SciPy 和 Pillow。其他环境需确保 Python ABI 兼容，PyAV 支持 CUDA 设备帧及 DLPack。
+- 工程的 `subtitle/` 目录保存 `*.ocr.srt` 和配套的 `*.srt.ocr.json`。后者记录显卡、解码器、时间轴和评分。重跑会使用新文件名，保留已有结果。
+
 ### 运行全量单元测试
 
 测试会自动隔离到临时数据目录，不会修改本地 `AppData/` 或 `work-dir/`：

@@ -628,6 +628,8 @@ class TranscribeTask:
     downloaded_subtitle_path: Optional[str] = None
 
     transcribe_config: Optional[TranscribeConfig] = None
+    # Per-video override only. Never persisted as the user's ASR engine.
+    use_ocr: bool = False
 
 
 @dataclass

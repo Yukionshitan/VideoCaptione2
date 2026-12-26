@@ -13,7 +13,7 @@ from pathlib import Path
 from app import config as app_config
 from app.core.utils.atomic_io import atomic_write_json
 
-from openai import OpenAI
+from app.core.utils.openai_compat import OpenAI
 
 from app.core.bk_asr.gap_verifier import is_non_dialogue_stage_tag
 from app.core.bk_asr.row_retranscriber import RELISTEN_DISPLAY_MODES

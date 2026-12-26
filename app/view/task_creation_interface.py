@@ -424,6 +424,7 @@ class TaskCreationInterface(QWidget):
 
         self._setup_resume_card()
         self._setup_dropzone_card()
+        self.ocr_selected = False
         self._setup_preset_quick_bar()
         self._setup_recent_section()
 
@@ -606,7 +607,7 @@ class TaskCreationInterface(QWidget):
         )
         self.asr_preset_button.setFixedHeight(COMPACT_CONTROL_HEIGHT)
         setFont(self.asr_preset_button, 12)
-        self.asr_preset_button.setToolTip(self.tr("点击快捷切换语音识别引擎或 FasterWhisper 场景预设"))
+        self.asr_preset_button.setToolTip(self.tr("选择语音识别引擎、场景预设或本次视频的硬字幕 OCR"))
         bar_layout.addWidget(self.asr_preset_button)
 
         bar_layout.addWidget(VerticalSeparator(self.preset_bar, 16))
@@ -781,13 +782,13 @@ class TaskCreationInterface(QWidget):
                 asr_label = f"ASR · {preset_name}"
         else:
             asr_label = f"ASR · {model_enum.value.replace(' ✨', '')}"
-        self.asr_preset_button.setText(asr_label)
+        self.asr_preset_button.setText("硬字幕 OCR" if self.ocr_selected else asr_label)
         self.asr_preset_button.adjustSize()
 
         asr_menu = RoundMenu(parent=self)
         for preset_name in FASTER_WHISPER_PRESETS:
             is_active = (
-                model_enum == TranscribeModelEnum.FASTER_WHISPER
+                not self.ocr_selected and model_enum == TranscribeModelEnum.FASTER_WHISPER
                 and cfg.faster_whisper_preset.value == preset_name
             )
             prefix = "✓ " if is_active else "    "
@@ -796,11 +797,14 @@ class TaskCreationInterface(QWidget):
             asr_menu.addAction(action)
         asr_menu.addSeparator()
         for engine in TranscribeModelEnum:
-            is_active = model_enum == engine
+            is_active = not self.ocr_selected and model_enum == engine
             prefix = "✓ " if is_active else "    "
             action = Action(text=f"{prefix}引擎 · {engine.value}")
             action.triggered.connect(lambda _checked=False, e=engine: self.select_asr_model(e))
             asr_menu.addAction(action)
+        action = Action(text=("✓ " if self.ocr_selected else "    ") + "硬字幕 OCR · MangaOCR")
+        action.triggered.connect(lambda: self.set_ocr_selected(True))
+        asr_menu.addAction(action)
         self._replace_preset_menu(self.asr_preset_button, asr_menu)
 
         # 2. LLM service summary + dropdown menu
@@ -850,15 +854,21 @@ class TaskCreationInterface(QWidget):
             tr_menu.addAction(clear_prompt_action)
         self._replace_preset_menu(self.translate_quick_button, tr_menu)
 
+    def set_ocr_selected(self, selected):
+        self.ocr_selected = selected
+        self._refresh_preset_bar()
+
     def select_asr_preset(self, preset_name: str):
         if preset_name not in FASTER_WHISPER_PRESETS:
             return
+        self.ocr_selected = False
         cfg.set(cfg.transcribe_model, TranscribeModelEnum.FASTER_WHISPER)
         signalBus.transcription_model_changed.emit(TranscribeModelEnum.FASTER_WHISPER.value)
         cfg.set(cfg.faster_whisper_preset, preset_name)
         self._refresh_preset_bar()
 
     def select_asr_model(self, model: TranscribeModelEnum):
+        self.ocr_selected = False
         cfg.set(cfg.transcribe_model, model)
         signalBus.transcription_model_changed.emit(model.value)
         self._refresh_preset_bar()
@@ -1108,6 +1118,8 @@ class TaskCreationInterface(QWidget):
     def _update_download_ui(self):
         running = self.is_downloading
         self.start_button.setEnabled(not running)
+        # The selected engine belongs to the video that is downloading.
+        self.asr_preset_button.setEnabled(not running)
         self.open_subtitle_button.setVisible(not running)
         self.search_input.setEnabled(not running)
         self.cancel_download_button.setVisible(running)
@@ -1242,7 +1254,7 @@ class TaskCreationInterface(QWidget):
             TranscribeModelEnum.WHISPER_API,
             TranscribeModelEnum.FASTER_WHISPER,
         ]
-        if need_language_settings and not self.show_language_settings():
+        if not self.ocr_selected and need_language_settings and not self.show_language_settings():
             return
 
         if os.path.isfile(search_input):
